@@ -1,0 +1,26 @@
+name: Repository foundation checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-only-path-policy:
+    name: Local-only path policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4 ref, 2026-12-01
+        with:
+          persist-credentials: false
+      - name: Verify tracked paths
+        run: python3 infra/check_repository_foundation.py
+      - name: Check selected credential patterns in tracked blobs
+        run: python3 infra/check_tracked_credentials.py
+      - name: Report non-executed gates
+        run: |
+          echo "Bootstrap only: no app, full governance, specification, model, deployment or comprehensive secret scan verified."
