@@ -18,3 +18,5 @@ This is a clean repository foundation. Product design approval, application impl
 Internal requirements, design documents, private agent instructions, data, secrets, and audit archives are held locally outside the tracked repository. The initial workflow checks tracked paths and selected credential patterns, not full governance or application acceptance. The private instructor toolkit and specification remain local-only. A green foundation check does not certify any application, security implementation, model, or production deployment.
 
 Use short-lived branches, scoped commits, evidence-backed pull requests, and independent human review, with stronger authorization for changes to sensitive boundaries. Do not weaken acceptance criteria or tests to obtain a green result.
+
+<!-- Temporary CI smoke test - do not merge -->
