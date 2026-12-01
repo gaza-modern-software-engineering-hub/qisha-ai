@@ -7,6 +7,32 @@ from urllib.parse import urlsplit
 
 EXPECTED_ORIGIN = "github.com/gaza-modern-software-engineering-hub/qisha-ai"
 
+# Exact normalized Git index paths, SHA-256, byte length and format.
+# Replace a pin only after an explicit human review of the new artifact.
+REVIEWED_SHOWCASE = {
+    "assets/branding/qisha-logo.png": (
+        "15033dda3605b5f5bc118a718a1a92477ede7e76fcff4060e05c685e841b2c0e", 12366, "png",
+    ),
+    "assets/readme/qisha-capabilities.png": (
+        "3d1455ef85793120c02f7861411ff00646728d03efd46051d63b853c15744af8", 64511, "png",
+    ),
+    "assets/readme/qisha-engineering-workflow.png": (
+        "e1ed5115dceb07f3367e9977f53f6d46d7d974407e9c6c44b25ee041062916ad", 32682, "png",
+    ),
+    "assets/readme/qisha-hero.png": (
+        "c9f713d7e4c37236d743469eb09b83bea3759c85457a9c128aa022f6ed20c766", 60546, "png",
+    ),
+    "assets/readme/qisha-workflow.png": (
+        "e8496f4ca15fb2c20926a3b3579058cf3816895aa0519761966e9ca4030e96c1", 48128, "png",
+    ),
+    "project-overview/QISHA_Concept_and_Problem.pdf": (
+        "e65f0b198c335dc9b01645371f27f4efaa93c4106ab11e0892964041d341fb02", 127181, "pdf",
+    ),
+    "project-overview/QISHA_Project_Presentation.pptx": (
+        "53cc5b783f28ab982da1e6758c35ce3b1d3a9d7d960fecc148b418ce7232a4b3", 75706, "pptx",
+    ),
+}
+
 def git(prefix, *args):
     return subprocess.run([*prefix, *args], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, check=True).stdout
@@ -42,7 +68,8 @@ def prohibited(name):
                               ".pth", ".onnx", ".safetensors", ".pem", ".key",
                               ".p12", ".pfx", ".kdbx", ".sqlite", ".sqlite3", ".db",
                               ".ipynb"}:
-        return "archive, private document, model, key, data store or notebook"
+        if p.suffix.casefold() not in {".pdf", ".pptx"} or name not in REVIEWED_SHOWCASE:
+            return "archive, private document, model, key, data store or notebook"
     if basename in {"id_rsa", "id_ed25519", "credentials.json", "secrets.json"}:
         return "credentials"
     return None

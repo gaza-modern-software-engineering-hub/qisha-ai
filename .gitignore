@@ -76,3 +76,7 @@ Thumbs.db
 
 # Private, pinned instructor toolkit and local verification evidence
 /.qisha-local/
+
+# Reviewed showcase document names; staged bytes are pinned by the checks.
+!/project-overview/QISHA_Concept_and_Problem.pdf
+!/project-overview/QISHA_Project_Presentation.pptx
