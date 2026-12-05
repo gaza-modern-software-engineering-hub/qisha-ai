@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "source": "W04-01 section 7.2",
+  "dependency_semantics": "Functional, not direct Python imports",
+  "modules": {
+    "m00": {
+      "name": "Shared Kernel",
+      "responsibility": "Shared types and internal infrastructure: job contract, exact-number type, opaque ID generator, UTC clock.",
+      "published_capabilities": [
+        "enqueue(job, tenant)",
+        "exact-number text serialization",
+        "UTC clock"
+      ],
+      "functional_dependencies": [],
+      "detail_owner": "W04-01"
+    },
+    "m01": {
+      "name": "Identity & Tenancy",
+      "responsibility": "Accounts, authentication, sessions and tenant context.",
+      "published_capabilities": [
+        "authenticate",
+        "current_principal()",
+        "revoke_sessions(user)",
+        "tenant_context()"
+      ],
+      "functional_dependencies": [
+        "m00",
+        "m12"
+      ],
+      "detail_owner": "W04-04"
+    },
+    "m02": {
+      "name": "Access Policy",
+      "responsibility": "Scoped RBAC, independent grants, SoD/COI checks and exported governance settings.",
+      "published_capabilities": [
+        "authorize(principal, action, resource, scope, state) deny-by-default",
+        "check_sod",
+        "eligible_reviewers",
+        "config(version)"
+      ],
+      "functional_dependencies": [
+        "m01",
+        "m03",
+        "m12"
+      ],
+      "detail_owner": "W04-04"
+    },
+    "m03": {
+      "name": "Programs, Cohorts & Roster",
+      "responsibility": "Programs, cohorts, staff assignments and frozen rosters.",
+      "published_capabilities": [
+        "freeze_roster",
+        "roster_snapshot(version)",
+        "assignments(user)"
+      ],
+      "functional_dependencies": [
+        "m00",
+        "m02",
+        "m12"
+      ],
+      "detail_owner": "W04-02 / W04-03"
+    },
+    "m04": {
+      "name": "Definitions Catalog",
+      "responsibility": "Versioned definitions catalog: skills, instruments, item maps, targets, attempt policies, assessment occasions, import templates.",
+      "published_capabilities": [
+        "approved_snapshot(scope, versions)",
+        "submit_draft",
+        "approve"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m03",
+        "m12"
+      ],
+      "detail_owner": "W04-02"
+    },
+    "m05": {
+      "name": "Import & Data Quality",
+      "responsibility": "Import schema gate, staging, row validation, redacted diagnostics, quarantine, corrections and atomic commit.",
+      "published_capabilities": [
+        "inspect_and_stage(file)",
+        "validate(batch) job",
+        "commit(batch)",
+        "resolve_quarantine",
+        "request/approve_correction"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m03",
+        "m04",
+        "m06",
+        "m12",
+        "m14"
+      ],
+      "detail_owner": "W04-03"
+    },
+    "m06": {
+      "name": "Measurement Engine & Evidence",
+      "responsibility": "Committed observations, assessor scores, E/K/V/A computation, provenance and stale propagation.",
+      "published_capabilities": [
+        "ingest_committed(observations)",
+        "run(scope, version_set)",
+        "recompute_and_mark_stale",
+        "aggregate(authorized_scopes)"
+      ],
+      "functional_dependencies": [
+        "m00",
+        "m03",
+        "m04",
+        "m12"
+      ],
+      "detail_owner": "W04-02"
+    },
+    "m07": {
+      "name": "Feedback Triage",
+      "responsibility": "Redacted feedback and manual triage only; NLP stays off.",
+      "published_capabilities": [
+        "triage(response, label)",
+        "theme_counts(scope), suppressed through M11"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m03",
+        "m12"
+      ],
+      "detail_owner": "W04-02 / W04-04"
+    },
+    "m08": {
+      "name": "Rules & Drafts",
+      "responsibility": "Versioned rules catalog; deterministic drafts or abstention.",
+      "published_capabilities": [
+        "generate_drafts(result)",
+        "abstain(reason)"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m04",
+        "m06",
+        "m07",
+        "m12"
+      ],
+      "detail_owner": "W04-02"
+    },
+    "m09": {
+      "name": "Review, Actions & Follow-up",
+      "responsibility": "Independent review, conflict-of-interest checks, escalation, corrective actions and follow-up.",
+      "published_capabilities": [
+        "review(draft, decision, reason)",
+        "escalate",
+        "create_action",
+        "record_follow_up"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m06",
+        "m08",
+        "m12"
+      ],
+      "detail_owner": "W04-03"
+    },
+    "m10": {
+      "name": "Passport, Competency & Appeals",
+      "responsibility": "Private single-program passport, reviewed competency decisions and appeals.",
+      "published_capabilities": [
+        "own_passport(principal, program)",
+        "institutional_view(role)",
+        "submit_appeal",
+        "decide_appeal"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m05",
+        "m06",
+        "m09",
+        "m12"
+      ],
+      "detail_owner": "W04-02 / W04-05"
+    },
+    "m11": {
+      "name": "Reporting, Export & Suppression",
+      "responsibility": "Decision reports, unified server-side suppression and aggregate export.",
+      "published_capabilities": [
+        "suppress(aggregate, config)",
+        "decision_report(loop)",
+        "export(report, grant)"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m06",
+        "m07",
+        "m09",
+        "m12",
+        "m15"
+      ],
+      "detail_owner": "W04-02 / W04-04 / W04-03"
+    },
+    "m12": {
+      "name": "Audit",
+      "responsibility": "Minimal append-only audit events, tamper detection and scoped audit view.",
+      "published_capabilities": [
+        "append(event)",
+        "append_denial(event)",
+        "query(scope)"
+      ],
+      "functional_dependencies": [
+        "m00"
+      ],
+      "detail_owner": "W04-04"
+    },
+    "m13": {
+      "name": "Internal Assessment & Survey",
+      "responsibility": "Internal pre/post assessment and survey with purpose notice (outside the first slice).",
+      "published_capabilities": [
+        "start_attempt",
+        "submit",
+        "lock_after_window"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m04",
+        "m06",
+        "m07",
+        "m12",
+        "m15"
+      ],
+      "detail_owner": "W04-03 / W04-05"
+    },
+    "m14": {
+      "name": "Retention & Rights",
+      "responsibility": "Rights registry, approved retention schedules, governed deletion, deletion evidence and replay after restore.",
+      "published_capabilities": [
+        "register_right",
+        "expire(category) job",
+        "replay_deletions_after_restore"
+      ],
+      "functional_dependencies": [
+        "m02",
+        "m12"
+      ],
+      "detail_owner": "W04-04",
+      "hook_provider_scope": "All modules, through registered deletion hooks; no direct reverse imports."
+    },
+    "m15": {
+      "name": "Localization",
+      "responsibility": "AR/EN message catalogs, status and unit dictionary, display formatting.",
+      "published_capabilities": [
+        "t(key, locale)",
+        "format_exact(value, unit, locale)",
+        "parse_number"
+      ],
+      "functional_dependencies": [
+        "m00"
+      ],
+      "detail_owner": "W04-05"
+    }
+  },
+  "cross_module_contracts": [
+    {
+      "consumer": "m02",
+      "provider": "m03",
+      "capability": "StaffAssignment read",
+      "integration": "Injected port"
+    },
+    {
+      "consumer": "m14",
+      "provider": "All modules (deletion hooks)",
+      "capability": "Deletion hooks",
+      "integration": "Registered injected hooks; no direct imports."
+    }
+  ]
+}

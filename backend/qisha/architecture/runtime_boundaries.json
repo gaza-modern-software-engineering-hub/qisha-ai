@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "status": "DESIGN_ONLY",
+  "sources": [
+    "W04-01 sections 6, 7.1, 7.2",
+    "W04-02 section 3"
+  ],
+  "application_server": {
+    "runtime": "Stateless application process",
+    "codebase": "QISHA backend",
+    "modules": [
+      "m00",
+      "m01",
+      "m02",
+      "m03",
+      "m04",
+      "m05",
+      "m06",
+      "m07",
+      "m08",
+      "m09",
+      "m10",
+      "m11",
+      "m12",
+      "m13",
+      "m14",
+      "m15"
+    ],
+    "entry": "Same-origin reverse proxy to application API",
+    "authorization_owner": "m02",
+    "audit_owner": "m12",
+    "implementation_status": "NOT_IMPLEMENTED"
+  },
+  "background_worker": {
+    "runtime": "Separate process sharing the same codebase",
+    "inbound_network_listener": false,
+    "responsibilities": [
+      "Import row validation",
+      "Measurement recomputation",
+      "Authorized lifecycle jobs"
+    ],
+    "tenant_context": "Verified tenant-scoped job lease",
+    "execution_requirements": [
+      "Reauthorize before execution",
+      "Verify active lease and fencing",
+      "Enforce tenant isolation",
+      "Record required audit events"
+    ],
+    "implementation_status": "NOT_IMPLEMENTED"
+  },
+  "job_contract": {
+    "owner": "m00",
+    "logical_record": "core.job",
+    "published_capability": "enqueue(job, tenant)",
+    "context_fields": [
+      "tenant_id",
+      "actor_id",
+      "policy_version"
+    ],
+    "processing_fields": [
+      "idempotency_key",
+      "state",
+      "attempts",
+      "max_attempts",
+      "run_after",
+      "lease_owner",
+      "lease_expires_at",
+      "heartbeat_at",
+      "checkpoint",
+      "last_error_code"
+    ],
+    "states": [
+      "ready",
+      "leased",
+      "succeeded",
+      "failed",
+      "dead",
+      "cancelled"
+    ],
+    "implementation_status": "CONTRACT_ONLY"
+  }
+}
