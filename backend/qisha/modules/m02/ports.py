@@ -13,7 +13,11 @@ from typing import Optional, Protocol, Sequence
 
 @dataclass(frozen=True)
 class StaffAssignmentView:
-    """Minimum tenant-scoped assignment facts used by the policy layer."""
+    """Minimum tenant-scoped assignment facts used by the policy layer.
+
+    A null cohort identifies a fact without a cohort binding. It is neither
+    a wildcard nor evidence of program-level permission.
+    """
 
     tenant_id: str
     user_id: str
@@ -31,5 +35,10 @@ class StaffAssignmentReader(Protocol):
     def assignments(
         self, *, tenant_id: str, user_id: str, as_of: datetime
     ) -> Sequence[StaffAssignmentView]:
-        """Read assignment facts for M02 to validate; never grant access."""
+        """Return facts for the requested tenant and user, never a grant.
+
+        M02 supplies trusted time and validates tenant, user, requested scope
+        (including program and cohort), validity interval and revocation
+        against current authority before reaching a decision.
+        """
         ...

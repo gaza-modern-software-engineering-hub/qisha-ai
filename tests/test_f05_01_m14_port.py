@@ -50,6 +50,7 @@ class DeletionHookTests(unittest.TestCase):
                     job_id=request.job_id,
                     module_id="m06",
                     verification_ref="synthetic-test-only",
+                    schedule_version_ref=request.schedule_version_ref,
                 )
 
         hook: OwnedDataDeletionHook = FakeOwnerAdapter()
@@ -62,6 +63,9 @@ class DeletionHookTests(unittest.TestCase):
 
         self.assertEqual(receipt.tenant_id, "tenant-1")
         self.assertEqual(receipt.module_id, "m06")
+        self.assertEqual(receipt.job_id, "job-1")
+        self.assertEqual(receipt.category, "results")
+        self.assertEqual(receipt.schedule_version_ref, "schedule-v1")
         self.assertEqual(
             receipt.verification_ref, "synthetic-test-only"
         )

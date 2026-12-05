@@ -6,6 +6,11 @@ Data-owning modules remain responsible for their own records.
 A request object is NOT authorization to delete.
 M14 must verify an effective approved retention schedule,
 authorization, tenant scope and audit requirements before invocation.
+The composition root registers injected hooks by owning module and supported
+category. M14 selects only the registered owner and rejects missing or
+ambiguous matches. The owner retains responsibility for its own data.
+For jobs, the runtime contract requires current authority and the active
+lease fence at effects and completion.
 
 No deletion, database access or ledger writing is implemented here.
 """
@@ -24,11 +29,14 @@ class DeletionRequest:
 
 @dataclass(frozen=True)
 class DeletionReceipt:
+    """Verification evidence from the registered owner, not authorization."""
+
     tenant_id: str
     category: str
     job_id: str
     module_id: str
     verification_ref: str
+    schedule_version_ref: str
 
 
 class OwnedDataDeletionHook(Protocol):
@@ -37,5 +45,10 @@ class OwnedDataDeletionHook(Protocol):
     def delete_expired(
         self, *, request: DeletionRequest
     ) -> DeletionReceipt:
-        """Delete authorized scoped data and return a verification reference."""
+        """Return evidence for an authorized request within the owner's scope.
+
+        M14 must match the receipt to the request's tenant, category, job and
+        approved schedule version, and to the registered owner. A missing or
+        mismatched receipt cannot be accepted as completion.
+        """
         ...

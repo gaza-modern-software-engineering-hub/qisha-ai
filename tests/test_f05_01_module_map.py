@@ -54,6 +54,38 @@ class ModuleMapTests(unittest.TestCase):
                 self.assertTrue(info.get("responsibility", "").strip())
                 self.assertTrue(info.get("published_capabilities"))
 
+    def test_exclusive_ownership_covers_the_logical_inventory(self):
+        modules = self.map["modules"]
+        expected_counts = (2, 8, 6, 7, 14, 6, 9, 3, 4, 6, 2, 3, 2, 2, 3, 2)
+        records = []
+        for index, count in enumerate(expected_counts):
+            owned = modules[f"m{index:02d}"]["owned_logical_records"]
+            self.assertEqual(len(owned), count)
+            for identifier in owned:
+                self.assertRegex(identifier, r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+            records.extend(owned)
+        special = self.map["non_record_ownership"]
+        self.assertEqual(
+            {entry["kind"]: entry["owner"] for entry in special},
+            {"derived_view": "m10", "external_store": "m14"},
+        )
+        all_ids = records + [entry["identifier"] for entry in special]
+        self.assertEqual(len(records), 79)
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        self.assertIn("core.job", modules["m00"]["owned_logical_records"])
+        self.assertIn("core.staff_assignment", modules["m03"]["owned_logical_records"])
+
+    def test_public_interface_policy_matches_checker(self):
+        policy = self.map["python_import_policy"]
+        self.assertEqual(policy["composition_root"], self.checker.COMPOSITION_ROOT)
+        self.assertIs(policy["cross_module_orm_sql"], False)
+        for module, info in self.map["modules"].items():
+            prefix = f"qisha.modules.{module}"
+            self.assertEqual(
+                set(info["public_import_paths"]),
+                {prefix, *(f"{prefix}.{name}" for name in self.checker.PUBLIC_CHILDREN)},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

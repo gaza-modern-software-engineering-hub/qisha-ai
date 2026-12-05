@@ -1,4 +1,4 @@
-"""F05-01: Static Python module dependency boundary checker."""
+"""F05-01: Static Python source boundaries for the QISHA modular monolith."""
 
 import argparse
 import ast
@@ -24,98 +24,183 @@ ALLOWED_IMPORTS = {
 }
 
 
-def referenced_modules(node, package):
-    """Return known and unknown QISHA module references."""
-    if isinstance(node, ast.Import):
-        qualified = [alias.name for alias in node.names]
+PUBLIC_CHILDREN = {"contracts", "ports"}
+MODULE_PREFIX = ("qisha", "modules")
+COMPOSITION_ROOT = "qisha/composition.py"
+BLOCKED_IMPORT_ROOTS = {
+    "ai", "anthropic", "flair", "gensim", "keras", "langchain", "nltk",
+    "onnx", "onnxruntime", "openai", "sentence_transformers", "sklearn",
+    "spacy", "tensorflow", "torch", "transformers", "xgboost",
+}
+DYNAMIC_IMPORT_ROOTS = {"builtins", "importlib", "runpy", "zipimport"}
+DYNAMIC_NAMES = {"__import__", "__builtins__", "eval", "exec"}
+DYNAMIC_ATTRIBUTES = {"__import__", "import_module", "exec_module", "load_module"}
 
+
+def import_names(node, package):
+    """Yield a qualified target and the local name bound by each import."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            parts = tuple(alias.name.split("."))
+            yield parts, alias.asname or parts[0]
     elif isinstance(node, ast.ImportFrom):
+        base = tuple(node.module.split(".")) if node.module else ()
         if node.level:
             if node.level > len(package):
-                return set(), set()
-
-            base = ".".join(
-                package[:len(package) - node.level + 1]
-            )
-            if node.module:
-                base += "." + node.module
-        else:
-            base = node.module or ""
-
-        qualified = [base] if base else []
-
-        if base == "qisha.modules":
-            qualified.extend(
-                base + "." + alias.name
-                for alias in node.names
-            )
-    else:
-        return set(), set()
-
-    known = set()
-    unknown = set()
-
-    for name in qualified:
-        parts = name.split(".")
-
-        if len(parts) >= 3 and parts[:2] == ["qisha", "modules"]:
-            target = parts[2]
-
-            if target in ALLOWED_IMPORTS:
-                known.add(target)
-            else:
-                unknown.add(target)
-
-    return known, unknown
+                yield ("<invalid-relative>",), ""
+                return
+            base = package[:len(package) - node.level + 1] + base
+        for alias in node.names:
+            yield base + (alias.name,), alias.asname or alias.name
 
 
-def scan(modules_root):
-    graph = {module: set() for module in ALLOWED_IMPORTS}
+def exported_source(path):
+    """Public declarations may not re-export any local project code."""
+    if len(path.parts) < 4 or path.parts[:2] != MODULE_PREFIX:
+        return False
+    child = path.parts[3]
+    return (
+        (len(path.parts) == 4 and child == "__init__.py")
+        or child in PUBLIC_CHILDREN
+        or (len(path.parts) == 4 and path.stem in PUBLIC_CHILDREN)
+    )
+
+
+def check_source(tree, path, project_names, graph):
     errors = []
+    module = None
+    if path.parts[:2] == MODULE_PREFIX and len(path.parts) >= 4:
+        candidate = path.parts[2]
+        if candidate in ALLOWED_IMPORTS:
+            module = candidate
+    package = path.parts[:-1]
+    composition = path.as_posix() == COMPOSITION_ROOT
+    public = exported_source(path)
+    namespace_bindings = set()
+    permitted_qisha_access = set()
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
 
-    for module in ALLOWED_IMPORTS:
-        directory = modules_root / module
+    def report(code, node, detail):
+        errors.append(f"{code}: {path}:{node.lineno} {detail}")
 
-        if not directory.is_dir():
-            continue
-
-        for file in directory.rglob("*.py"):
-            relative = file.relative_to(modules_root)
-            package = ("qisha", "modules") + relative.parts[:-1]
-
-            try:
-                tree = ast.parse(
-                    file.read_text(encoding="utf-8-sig"),
-                    filename=str(file),
-                )
-            except (SyntaxError, UnicodeError) as exc:
-                errors.append("PARSE_ERROR: {}: {}".format(relative, exc))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in DYNAMIC_NAMES:
+            report("DYNAMIC_IMPORT", node, node.id)
+        if isinstance(node, ast.Attribute) and node.attr in DYNAMIC_ATTRIBUTES:
+            report("DYNAMIC_IMPORT", node, node.attr)
+        for qualified, binding in import_names(node, package):
+            top = qualified[0]
+            display = ".".join(qualified)
+            if top in BLOCKED_IMPORT_ROOTS or qualified[:2] in {("backend", "ai"), ("qisha", "ai")}:
+                report("ML_NLP_IMPORT", node, display)
+                continue
+            if top in DYNAMIC_IMPORT_ROOTS:
+                report("DYNAMIC_IMPORT", node, display)
+                continue
+            if top not in project_names:
+                continue
+            if qualified[:2] != MODULE_PREFIX or len(qualified) < 3:
+                report("IMPORT_BOUNDARY", node, display)
+                continue
+            target = qualified[2]
+            if target not in ALLOWED_IMPORTS:
+                report("UNKNOWN_MODULE", node, display)
+                continue
+            if module and target != module:
+                graph[module].add(target)
+                if target not in ALLOWED_IMPORTS[module]:
+                    report("FORBIDDEN_IMPORT", node, f"{module} -> {target}")
+            if public or (not module and not composition) or "*" in qualified:
+                report("IMPORT_BOUNDARY", node, display)
                 continue
 
-            for node in ast.walk(tree):
-                known, unknown = referenced_modules(node, package)
+            # Cross-module imports can name the package, or an explicitly
+            # published interface. Its internals and submodules stay private.
+            from_interface = (
+                isinstance(node, ast.ImportFrom)
+                and len(qualified) == 5
+                and not qualified[-1].startswith("_")
+            )
+            if (target != module and len(qualified) > 3
+                    and (qualified[3] not in PUBLIC_CHILDREN
+                         or (len(qualified) != 4 and not from_interface))):
+                report("IMPORT_BOUNDARY", node, display)
+                continue
+            if isinstance(node, ast.Import) and binding == "qisha":
+                namespace_bindings.add(binding)
+                if len(qualified) > 3 or target == module:
+                    permitted_qisha_access.add(qualified)
+            elif len(qualified) == 3:
+                namespace_bindings.add(binding)
 
-                for target in sorted(unknown):
-                    errors.append(
-                        "UNKNOWN_MODULE: {}:{} -> {}".format(
-                            relative, node.lineno, target
-                        )
-                    )
+    # A package binding is not a public interface. Dotted absolute imports
+    # may use their explicitly imported path, never a sibling via that binding.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        if node.id not in namespace_bindings:
+            continue
+        access = (node.id,)
+        cursor = node
+        while isinstance(parents.get(cursor), ast.Attribute) and parents[cursor].value is cursor:
+            cursor = parents[cursor]
+            access += (cursor.attr,)
+        if node.id != "qisha" or not any(
+            access[:len(allowed)] == allowed for allowed in permitted_qisha_access
+        ):
+            report("IMPORT_BOUNDARY", node, ".".join(access))
 
-                for target in sorted(known):
-                    if target == module:
-                        continue
+    return errors
 
-                    graph[module].add(target)
 
-                    if target not in ALLOWED_IMPORTS[module]:
-                        errors.append(
-                            "FORBIDDEN_IMPORT: {}:{} {} -> {}".format(
-                                relative, node.lineno, module, target
-                            )
-                        )
-
+def scan(modules_root, backend_root=None, project_root=None):
+    """Scan all backend Python files in project mode; sparse fixtures are explicit."""
+    graph = {module: set() for module in ALLOWED_IMPORTS}
+    errors = []
+    project_names = {"qisha", "backend", "modules", "infra", "tests", "frontend",
+                     "<invalid-relative>", *ALLOWED_IMPORTS}
+    if backend_root is not None:
+        for root in (project_root, backend_root, backend_root / "qisha"):
+            if root.is_dir():
+                project_names.update(
+                    path.stem if path.is_file() else path.name
+                    for path in root.iterdir()
+                    if path.is_dir() or path.suffix == ".py"
+                )
+        actual = (
+            {path.name for path in modules_root.iterdir()
+             if path.is_dir() and path.name != "__pycache__"}
+            if modules_root.is_dir() else set()
+        )
+        expected = set(ALLOWED_IMPORTS)
+        for module in sorted(expected - actual):
+            errors.append(f"MODULE_STRUCTURE: missing module {module}")
+        for module in sorted(actual - expected):
+            errors.append(f"MODULE_STRUCTURE: unknown module {module}")
+        for path in sorted(modules_root.glob("*.py")):
+            if path.name != "__init__.py":
+                errors.append(f"MODULE_STRUCTURE: unexpected module file: {path.name}")
+        for package in (modules_root.parent, modules_root,
+                        *(modules_root / module for module in sorted(actual & expected))):
+            if not (package / "__init__.py").is_file():
+                errors.append(f"MODULE_STRUCTURE: missing package initializer: {package}")
+        for path in sorted(backend_root.rglob("*.py")):
+            relative = path.relative_to(backend_root)
+            errors.extend(scan_file(path, relative, project_names, graph))
+    else:
+        for module in sorted(ALLOWED_IMPORTS):
+            for path in sorted((modules_root / module).rglob("*.py")):
+                relative = Path(*MODULE_PREFIX) / path.relative_to(modules_root)
+                errors.extend(scan_file(path, relative, project_names, graph))
     return graph, errors
+
+
+def scan_file(path, relative, project_names, graph):
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        return [f"PARSE_ERROR: {relative}: {exc}"]
+    return check_source(tree, relative, project_names, graph)
 
 
 def find_cycle(graph):
@@ -150,34 +235,32 @@ def find_cycle(graph):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--modules-root",
-        type=Path,
-        default=(
-            Path(__file__).resolve().parents[1]
-            / "backend" / "qisha" / "modules"
-        ),
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    roots = parser.add_mutually_exclusive_group()
+    roots.add_argument("--project-root", type=Path, help="Validate a complete project tree.")
+    roots.add_argument("--modules-root", type=Path, help="Scan sparse test fixtures only.")
     args = parser.parse_args()
 
-    if not args.modules_root.is_dir():
-        parser.error("Modules directory does not exist.")
+    if args.modules_root is not None:
+        if not args.modules_root.is_dir():
+            parser.error("Fixture modules directory does not exist.")
+        graph, errors = scan(args.modules_root)
+        scope = "sparse fixtures"
+    else:
+        project_root = args.project_root or Path(__file__).resolve().parents[1]
+        backend_root = project_root / "backend"
+        graph, errors = scan(backend_root / "qisha" / "modules", backend_root, project_root)
+        scope = "project source tree"
 
-    graph, errors = scan(args.modules_root)
     cycle = find_cycle(graph)
-
     if cycle:
         errors.append("CYCLE: " + " -> ".join(cycle))
-
     for error in errors:
         print(error)
-
     if errors:
-        print("F05-01 DEPENDENCY CHECK: FAIL")
+        print(f"F05-01 DEPENDENCY CHECK: FAIL ({scope})")
         return 1
-
-    print("F05-01 DEPENDENCY CHECK: PASS (static Python imports only)")
+    print(f"F05-01 DEPENDENCY CHECK: PASS ({scope}; static policy only)")
     return 0
 
 

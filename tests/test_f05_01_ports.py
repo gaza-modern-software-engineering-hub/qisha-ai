@@ -70,6 +70,7 @@ class PortContractTests(unittest.TestCase):
             (result[0].tenant_id, result[0].user_id),
             ("t1", "u1"),
         )
+        self.assertIsNone(result[0].cohort_id)
 
 
 if __name__ == "__main__":

@@ -134,5 +134,35 @@ class DependencyBoundaryTests(unittest.TestCase):
         })
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_reverse_aliases_and_dynamic_import_are_rejected(self):
+        for source in (
+            "import qisha.modules.m08 as rules",
+            "from .. import m08 as rules",
+            "from backend.qisha.modules import m08",
+            "from qisha import modules as ns\nns.m08",
+            "import qisha.modules.m06\nqisha.modules.m08",
+            "from importlib import import_module as load\nload('qisha.modules.m08')",
+            "__import__('qisha.modules.m08')",
+        ):
+            with self.subTest(source=source):
+                result = self.run_checker({"m06": source})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_declared_public_interface_is_allowed(self):
+        result = self.run_checker({
+            "m08": "from qisha.modules.m06.contracts import Measurement",
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_private_interface_is_rejected_even_for_allowed_edge(self):
+        for source in (
+            "import qisha.modules.m06._internal",
+            "from qisha.modules.m06 import _internal",
+            "from qisha.modules import m06 as measure\nmeasure._internal",
+        ):
+            with self.subTest(source=source):
+                result = self.run_checker({"m08": source})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
 if __name__ == "__main__":
     unittest.main()
