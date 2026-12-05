@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "status": "DESIGN_ONLY",
+  "sources": [
+    "W04-01 sections 6, 7.1, 7.2",
+    "W04-02 section 3"
+  ],
+  "application_server": {
+    "runtime": "Stateless application process",
+    "codebase": "QISHA backend",
+    "modules": [
+      "m00",
+      "m01",
+      "m02",
+      "m03",
+      "m04",
+      "m05",
+      "m06",
+      "m07",
+      "m08",
+      "m09",
+      "m10",
+      "m11",
+      "m12",
+      "m13",
+      "m14",
+      "m15"
+    ],
+    "entry": "Same-origin reverse proxy to application API",
+    "authorization_owner": "m02",
+    "audit_owner": "m12",
+    "implementation_status": "NOT_IMPLEMENTED"
+  },
+  "background_worker": {
+    "runtime": "Separate process sharing the same codebase",
+    "inbound_network_listener": false,
+    "responsibilities": [
+      "Import row validation",
+      "Measurement recomputation",
+      "Authorized lifecycle jobs"
+    ],
+    "tenant_context": "Verified tenant-scoped job lease",
+    "execution_requirements": [
+      "Resolve tenant context only from a verified dispatcher lease, never from the job payload",
+      "Reauthorize from current authoritative state and validate the active fence before effects and completion",
+      "Commit effects and successful completion only under the current fence",
+      "Enforce tenant isolation",
+      "Record required audit events"
+    ],
+    "implementation_status": "NOT_IMPLEMENTED"
+  },
+  "job_contract": {
+    "owner": "m00",
+    "logical_record": "core.job",
+    "published_capability": "enqueue(job, tenant)",
+    "idempotency_scope": ["tenant_id", "type", "idempotency_key"],
+    "idempotency_rule": "A replay in the same scope must not repeat committed effects. Check current authority before accepting a replay. A logical key does not identify a physical attempt.",
+    "lease_contract": {
+      "binding_fields": ["lease_owner", "tenant_id", "job_id", "lease_epoch", "lease_expires_at"],
+      "context_source": "VERIFIED_DISPATCHER_LEASE",
+      "epoch_rule": "MONOTONIC_PER_CLAIM",
+      "validate_before": ["effects", "completion"],
+      "current_authority_sources": ["job", "actor", "approval", "policy", "source_state"],
+      "commit_atomically_fenced": true,
+      "stale_worker_can_commit": false,
+      "sanitized_denial_required": true,
+      "rejection_rule": "Reject missing, mismatched, expired, revoked or stale authority or fence. Cancel or roll back effects and completion, record a sanitized denial through the authorized audit path, and close or quarantine the lease.",
+      "commit_rule": "Require the active worker identity and epoch at the commit boundary. Protected effects, successful completion and required success audit must be conditional on current authority and the same active fence. A claim lock alone is insufficient."
+    },
+    "context_fields": [
+      "tenant_id",
+      "actor_id",
+      "policy_version"
+    ],
+    "processing_fields": [
+      "type",
+      "idempotency_key",
+      "state",
+      "attempts",
+      "max_attempts",
+      "run_after",
+      "lease_owner",
+      "lease_epoch",
+      "lease_expires_at",
+      "heartbeat_at",
+      "checkpoint",
+      "last_error_code"
+    ],
+    "states": [
+      "ready",
+      "leased",
+      "succeeded",
+      "failed",
+      "dead",
+      "cancelled"
+    ],
+    "implementation_status": "CONTRACT_ONLY"
+  }
+}
