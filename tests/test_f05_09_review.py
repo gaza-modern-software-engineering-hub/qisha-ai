@@ -182,6 +182,14 @@ class LocalL2ReviewTests(unittest.TestCase):
         work_root.write_text(SENTINEL, encoding='utf-8')
         self.assert_cli((1,), forbidden_reads=(self.fixture_path,))
 
+    def test_rev_05_02_rejects_dev_work_root_link_to_backend(self):
+        work_root = self.repo / WORK / 'dev'
+        work_root.parent.mkdir(parents=True)
+        self.link(work_root, self.repo / 'backend', directory=True)
+        receipt = self.assert_cli((1,), forbidden_reads=(self.fixture_path,))
+        self.assertEqual(receipt['reason_code'], 'L2_POLICY_REJECTED')
+        self.assertIsNone(receipt['fixture_sha256'])
+
     def test_rev_05_02_rejects_overlapping_identical_or_unpinned_roots_before_fixture_read(self):
         path = self.repo / LOCAL / 'test.toml'
         original = path.read_text(encoding='utf-8')

@@ -1,6 +1,6 @@
 # F05-09 local L2 development and test environment
 
-The original Red phase was NOT RUN. Python 3.14.10 verification for the PR review fixes is pending the local retest record. This standard-library tool needs Python 3.11 or later for tomllib; the requested verification baselines are bundled Python 3.12.14 and separately installed Python 3.14.10.
+The original Red phase was NOT RUN. The 2026-12-06 retest used bundled Python 3.12.14 on Windows. Python 3.14.10 was unavailable; PATH Python was 3.14.4 and was not substituted for that requested baseline. This standard-library tool needs Python 3.11 or later for tomllib.
 
 ## Scope
 
@@ -23,6 +23,8 @@ Development uses resource_name qisha_l2_dev and work_root .qisha-local/f05_09/de
 
 Only literal 127.0.0.1 and ::1 bind addresses are accepted. The validator never binds or connects. External hosts, production addresses, wildcard listeners, connection URLs and undeclared settings are rejected. Both profiles read the same immutable fictional fixture; neither mutates it.
 
+Filesystem validation assumes a trusted local checkout without concurrent malicious modifications. Metadata checks and later file opens are separate operations; this validator does not prevent an adversary from replacing paths between them.
+
 ## Verification
 
 Set $QishaPython to the Python 3.14.10 executable and run the local verifier from the repository root. Save the exit code immediately in PowerShell.
@@ -37,11 +39,37 @@ For manual checks, capture $LASTEXITCODE immediately after each Python or Git co
 
 The technical review records a developer-reported Windows run on Python 3.14.10 for the earlier PR revision. Its commands, exit codes and HEAD have not been established here. Record those fields from the current retest log before citing it for this revision.
 
-Run record for this revision (fill from actual local results):
+The external verifier above was unavailable in this checkout. Direct manual fallback (set an explicit interpreter path, and record $LASTEXITCODE immediately after each command):
+
+```powershell
+& $QishaPython -B -m unittest discover -s tests -p 'test_f05_09*.py' -v
+& $QishaPython -B -m unittest discover -s tests -p 'test_f05_01*.py' -v
+& $QishaPython -B infra/check_local_l2_environment.py --profile dev
+& $QishaPython -B infra/check_local_l2_environment.py --profile test
+& $QishaPython -B infra/check_module_boundaries.py
+& $QishaPython -B infra/check_repository_foundation.py
+& $QishaPython -B infra/check_tracked_credentials.py
+& $QishaPython -B infra/check_repository_foundation.py --local-preflight
+git diff --check
+git diff --cached --check
+git diff --check origin/main...HEAD
+```
+
+Run record: 2026-12-06, Windows, bundled executable under codex-primary-runtime/dependencies/python/python.exe, Python 3.12.14. HEAD c1db6b08b48bfc6de28ef848663165a8454821b2 on chore/f05-09 matched the fetched PR #4 head. Tests include the uncommitted work-root regression. Initial working tree was clean; final edits are the review test and this guide. Origin identity matched the expected repository. No commit, push or merge was performed.
 
 | Date | Python | Commands | Exit codes | HEAD |
 |---|---|---|---|---|
-| Pending | 3.14.10 requested | Local verifier above | NOT RUN | Record at run time |
+| 2026-12-06 | 3.12.14 | Direct commands above: F05-09 / F05-01 | 0 / 0 | c1db6b08b48bfc6de28ef848663165a8454821b2 + local correction |
+| 2026-12-06 | 3.12.14 | Both profiles, boundaries, foundation, credentials | All 0 | Same |
+| 2026-12-06 | 3.12.14 | Local preflight before / after corrections | 0 / 2 | Same |
+| 2026-12-06 | Git | Three whitespace checks above | All 0 | Same |
+| 2026-12-06 | 3.14.10 | Requested baseline retest | BLOCKED: unavailable | NOT RUN |
+
+F05-09: 37 test methods, zero failures/errors, nine unittest skip reports (including two profile subtests). Seven skip reports concern unavailable Windows symlink privilege, one FIFO creation and one character device. The new development work-root symlink to backend regression is among those skips; its sanitized JSON rejection, null digest, empty stderr/no traceback and no fixture read assertions require execution on a symlink-capable host. F05-01: 40 tests, zero failures/errors/skips. Earlier reported Linux 76/76 and 22 negative cases and developer Python 3.14.10 results were not rerun or independently substantiated by this Windows retest.
+
+Delivery runtime check: WSL is not installed and the Docker daemon is unavailable. No capable Linux runtime was available for the added symlink regression; no dependencies were installed or Windows security settings changed. Python 3.14.10 verification and the listed platform skips remain outstanding.
+
+Sanitized preflight finding: the reported historical backend-writes probe was not reproduced. After fetching origin, reachable history contained zero prohibited paths. Searches of local refs/reflogs found no matching backend-writes/probe path; the current tracked tree contains no matching affected path. Exact historical path, originating commit and authorization therefore remain UNVERIFIED. This evidence cannot classify an unseen artifact as authorized synthetic engineering material or prohibited content. Owner disposition recommended: reconcile the original failing receipt with its checkout/ref and commit, inspect provenance privately, and record the classification explicitly. Do not close the historical report solely because this checkout passes. No guard or history was changed. Final preflight exit 2 is caused by the expected uncommitted review corrections (CHANGES_PRESENT), with origin MATCH and reachable-history policy PASS.
 
 The verifier runs the F05-09 and F05-01 suites, both profiles, the boundary checker and both foundation guards. A valid profile should exit 0 and report ACCEPTED with an L2 SYNTHETIC receipt. An unauthorized path or policy violation is REJECTED (1). Missing, corrupt or unreadable input and paths that cannot be resolved are BLOCKED (2). Both failures return a sanitized receipt with a null digest.
 
@@ -64,8 +92,12 @@ AC-249: only synthetic_demonstration_only claim accepted; causal/certification/p
 AC-251: exact two-organization fictional vocabulary, pseudonymous handles and provenance required; running demo inspection NOT RUN.
 TP-143: local level, NLP-off, prohibited-output and demographic-field rejection checks authored; HTTP denial events, DB CHECK/RLS, model-label import and product workflows NOT RUN. This task does not close the entire TP.
 
-All authored tests remain NOT RUN until manually executed. Passing local checks is not full application AC acceptance. F05-03, API-library compatibility, hosted CI, deployment, institutional data and AI activation remain outside this change.
+Execution status is limited to the run record above; skipped tests remain unverified here. Passing local checks is not full application AC acceptance. F05-03, API-library compatibility, hosted CI, deployment, institutional data and AI activation remain outside this change.
 
 ## Decisions and review
 
 The developer may document schema layout, reason codes, fictional identifiers, local resource names and standard-library test organization in the PR. The Product Owner reviews setup and fictional provenance; policy, scope or runtime substitutions need the appropriate owner decision. Do not copy private decision records, canonical evidence, institutional data or local logs into a public PR. Ordinary review requires a qualified independent human; sensitive effects require the applicable two independent qualified human reviews including the module owner. This document supplies no approval or signoff.
+
+Fixture provenance: tests/fixtures/f05_09/l2_synthetic.json declares newly_authored_fiction and uses two invented laboratory labels and synthetic account descriptors; see FIXTURE_CLASSIFICATION.md for the fixed vocabulary. It is not a copied W03 oracle or institutional dataset. Independent human provenance review remains pending, including two qualified reviewers independent of the author and the relevant module owner. Product Owner setup/provenance review, historical-finding disposition and final human merge signoff remain outstanding; no reviewer identity or approval is inferred from automated checks.
+
+Proposed deferral, pending explicit owner approval: test deliberately colliding cross-tenant identifiers in F05-03, where scoped identity/isolation behavior can be exercised. The current handles are distinct; F05-09 proves classification only and does not satisfy that collision requirement. This proposal does not amend the canonical requirement, approve the deferral or implement F05-03.
