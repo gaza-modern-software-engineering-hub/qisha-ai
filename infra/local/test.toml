@@ -1,0 +1,9 @@
+schema_version = 1
+profile = "test"
+privacy_level = "L2"
+label = "SYNTHETIC"
+source = "newly_authored_fiction"
+bind_address = "127.0.0.1"
+resource_name = "qisha_l2_test"
+work_root = ".qisha-local/f05_09/test"
+fixture = "tests/fixtures/f05_09/l2_synthetic.json"

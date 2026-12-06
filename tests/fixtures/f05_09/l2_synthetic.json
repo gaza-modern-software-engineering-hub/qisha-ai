@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "fixture_version": "f05_09_v1",
+  "privacy_level": "L2",
+  "label": "SYNTHETIC",
+  "source": "newly_authored_fiction",
+  "claim": "synthetic_demonstration_only",
+  "tenants": [
+    {
+      "tenant_id": "SYN-ORG-A",
+      "display_name_en": "Fictional Lab A",
+      "display_name_ar": "مختبر افتراضي أ",
+      "privacy_level": "L2",
+      "label": "SYNTHETIC"
+    },
+    {
+      "tenant_id": "SYN-ORG-B",
+      "display_name_en": "Fictional Lab B",
+      "display_name_ar": "مختبر افتراضي ب",
+      "privacy_level": "L2",
+      "label": "SYNTHETIC"
+    }
+  ],
+  "accounts": [
+    {"tenant_id": "SYN-ORG-A", "login_handle": "SYN-A-001", "privacy_level": "L2", "label": "SYNTHETIC"},
+    {"tenant_id": "SYN-ORG-B", "login_handle": "SYN-B-001", "privacy_level": "L2", "label": "SYNTHETIC"}
+  ],
+  "l3_gate_records": []
+}
