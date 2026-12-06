@@ -1,6 +1,6 @@
 # F05-09 local L2 development and test environment
 
-Status: implementation authored; Python execution, Red-phase evidence and all runtime verification NOT RUN. Python 3.14.10 compatibility is NOT VERIFIED. This standard-library tool needs Python 3.11 or later for tomllib; the requested verification baselines are bundled Python 3.12.14 and separately installed Python 3.14.10.
+The original Red phase was NOT RUN. Python 3.14.10 verification for the PR review fixes is pending the local retest record. This standard-library tool needs Python 3.11 or later for tomllib; the requested verification baselines are bundled Python 3.12.14 and separately installed Python 3.14.10.
 
 ## Scope
 
@@ -19,32 +19,36 @@ The backend helper is in M00 and imports only the standard library. Tenant fixtu
 
 infra/local/dev.toml and infra/local/test.toml require explicit selection. Both must validate before either profile is accepted. There is no default profile, inherited environment configuration, secret setting or production profile.
 
-Development uses resource_name qisha_l2_dev and work_root .qisha-local/f05_09/dev. Test uses qisha_l2_test and .qisha-local/f05_09/test. These paths are declarations only: validation never creates them. Shared, overlapping or escaping paths are rejected, including resolved aliases and symlink escapes. Any later resource provisioning requires its own scoped implementation.
+Development uses resource_name qisha_l2_dev and work_root .qisha-local/f05_09/dev. Test uses qisha_l2_test and .qisha-local/f05_09/test. These paths are declarations only: validation never creates them. The checker pins both paths to their profile names. It rejects overlapping paths, links, junctions, reparse points and mount boundaries. The two configuration files and the fixture must be regular files at their fixed paths. All three pass path checks before input files are opened. Any later resource provisioning requires its own scoped implementation.
 
 Only literal 127.0.0.1 and ::1 bind addresses are accepted. The validator never binds or connects. External hosts, production addresses, wildcard listeners, connection URLs and undeclared settings are rejected. Both profiles read the same immutable fictional fixture; neither mutates it.
 
 ## Verification
 
-Set $QishaPython to the selected executable, then run:
+Set $QishaPython to the Python 3.14.10 executable and run the local verifier from the repository root. Save the exit code immediately in PowerShell.
 
 ```powershell
-& $QishaPython -B -c "import platform; print(platform.python_version())"
-& $QishaPython -B -m unittest discover -s tests -p 'test_f05_09_*.py' -v
-& $QishaPython -B infra/check_local_l2_environment.py --profile dev
-& $QishaPython -B infra/check_local_l2_environment.py --profile test
-& $QishaPython -B infra/check_module_boundaries.py
-& $QishaPython -B -m unittest discover -s tests -p 'test_f05_01_*.py' -v
-& $QishaPython -B infra/check_repository_foundation.py
-& $QishaPython -B infra/check_tracked_credentials.py
-git diff --check
-git status --short
+& $QishaPython -B ../Tools/qisha_verify.py --tag f05-09-retest --expect-version 3.14.10 --logdir ../Logs
+$VerifyExit = $LASTEXITCODE
+"Verification exit code: $VerifyExit"
 ```
 
-Expected: test/check commands exit 0; profile receipts report ACCEPTED, L2 SYNTHETIC and the selected profile. Negative cases pass only when rejection occurs. CLI policy rejection exits 1; missing/invalid arguments or unavailable/malformed input exit 2. Receipts never include exception text or rejected values. Fixture SHA-256 is emitted only after successful validation. A malformed fixture is BLOCKED; a parsed fixture that violates policy is REJECTED.
+For manual checks, capture $LASTEXITCODE immediately after each Python or Git command and write it beside that command in the local run record. Record the date, interpreter version, commands, exit codes, HEAD, and whether the run included working tree changes. Keep the raw log in Logs and out of the PR. The original Red phase stays NOT RUN. Record the PR review retest as a separate run.
 
-The F05-01 regression suite creates and cleans up its existing temporary source-tree probe. The local L2 checker itself writes nothing and does not inspect environment variables. -B suppresses bytecode output. Git status should show only the approved ten new files/directories; directory summaries may require git status --short --untracked-files=all to expand.
+The technical review records a developer-reported Windows run on Python 3.14.10 for the earlier PR revision. Its commands, exit codes and HEAD have not been established here. Record those fields from the current retest log before citing it for this revision.
 
-Both foundation guards inspect tracked/indexed material. They do not cover new untracked content before separately authorized staging. Their current path policy allows tests/fixtures/f05_09 and both guide locations. Do not weaken the guards or force-add private files. git diff --check likewise does not check untracked file content.
+Run record for this revision (fill from actual local results):
+
+| Date | Python | Commands | Exit codes | HEAD |
+|---|---|---|---|---|
+| Pending | 3.14.10 requested | Local verifier above | NOT RUN | Record at run time |
+
+The verifier runs the F05-09 and F05-01 suites, both profiles, the boundary checker and both foundation guards. A valid profile should exit 0 and report ACCEPTED with an L2 SYNTHETIC receipt. An unauthorized path or policy violation is REJECTED (1). Missing, corrupt or unreadable input and paths that cannot be resolved are BLOCKED (2). Both failures return a sanitized receipt with a null digest.
+
+The F05-01 regression suite creates and cleans up its existing temporary probe. The L2 checker itself writes nothing. The foundation and credential guards inspect Git index content, which excludes untracked files. The foundation guard also supports --local-preflight. It reports HEAD, branch, working-tree state, sanitized origin identity and locally reachable history path policy. It returns 2 and reports REVIEW_REQUIRED for a dirty tree, an origin mismatch or prohibited paths in that history. The verifier records this preflight status as informational. The normal foundation guard remains a required check.
+
+Use git diff --check for unstaged tracked changes and git diff --cached --check for staged changes. Neither includes untracked files. After an authorized commit, run git diff --check origin/main...HEAD to check the branch changes since the merge base with the local origin/main ref. Record each command's exit code separately.
+
 
 ## Receipts and acceptance limits
 

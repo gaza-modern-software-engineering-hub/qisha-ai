@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 from qisha.modules.m00.local_environment import PolicyError, build_receipt, check_repository
 
@@ -22,8 +22,9 @@ def main():
         code = 1
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         code = 2
-    print(json.dumps(build_receipt(profile=profile, exit_code=code, fixture_digest=digest)))
-    return code
+    receipt = build_receipt(profile=profile, exit_code=code, fixture_digest=digest)
+    print(json.dumps(receipt))
+    return receipt['exit_code']
 
 
 if __name__ == '__main__':
