@@ -25,6 +25,7 @@ from qisha.modules.m02.authority import AuthorityScope, IndependentAuthority
 from qisha.modules.m02.ports import StaffAssignmentView
 
 # SYNTHETIC TEST VALUES. No institutional data, policy or duration.
+SYNTHETIC_PASSWORD = "synthetic-password"
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
 ORIGIN = "https://qisha.example.test"
 TENANT = "synthetic-tenant"
@@ -167,9 +168,9 @@ class AccountStateTests(unittest.TestCase):
             current_identity=lambda tenant, user: self.identities.get((tenant, user)),
             authenticate=lambda handle, password: (
                 self.identities.get((TENANT, handle))
-                if password == "synthetic-password" else None
+                if password == SYNTHETIC_PASSWORD else None
             ),
-            reauthenticate_identity=lambda identity, password: password == "synthetic-password",
+            reauthenticate_identity=lambda identity, password: password == SYNTHETIC_PASSWORD,
             verify_factor=lambda identity, option, proof: proof == "synthetic-factor",
             record_event=self.audit.append,
         )
@@ -189,7 +190,7 @@ class AccountStateTests(unittest.TestCase):
             token=pre.csrf_token, origin=ORIGIN, referer=None, fetch_site="same-origin"
         )
         result = self.service.sign_in(
-            pre_session_id=pre.identifier, handle=user, password="synthetic-password",
+            pre_session_id=pre.identifier, handle=user, password=SYNTHETIC_PASSWORD,
             proof=proof,
         )
         if result.status is session.SessionStatus.MFA_PENDING:
@@ -205,7 +206,7 @@ class AccountStateTests(unittest.TestCase):
 
     def _step_up(self, issued):
         result = self.service.reauthenticate(
-            issued.identifier, "synthetic-password",
+            issued.identifier, SYNTHETIC_PASSWORD,
             session.RequestProof(
                 token=issued.csrf_token, origin=ORIGIN, referer=None, fetch_site="same-origin"
             ),
