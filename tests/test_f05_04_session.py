@@ -19,6 +19,7 @@ from qisha.modules.m01 import session
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 # SYNTHETIC TEST VALUES. These durations and settings supply no product defaults.
+SYNTHETIC_PASSWORD = "synthetic-password"
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
 ORIGIN = "https://qisha.example.test"
 TENANT = "synthetic-tenant"
@@ -62,11 +63,11 @@ class SessionTests(unittest.TestCase):
             ),
             authenticate=lambda handle, password: (
                 self.identity
-                if (handle, password) == ("synthetic-handle", "synthetic-password")
+                if (handle, password) == ("synthetic-handle", SYNTHETIC_PASSWORD)
                 else None
             ),
             reauthenticate_identity=lambda identity, password: (
-                identity == self.identity and password == "synthetic-password"
+                identity == self.identity and password == SYNTHETIC_PASSWORD
             ),
             verify_factor=lambda identity, option, proof: proof == "synthetic-factor",
             record_event=self.audit.append,
@@ -83,7 +84,7 @@ class SessionTests(unittest.TestCase):
         pre = pre or self.service.issue_pre_session()
         return self.service.sign_in(**{
             "pre_session_id": pre.identifier,
-            "handle": "synthetic-handle", "password": "synthetic-password",
+            "handle": "synthetic-handle", "password": SYNTHETIC_PASSWORD,
             "proof": self.context(pre.csrf_token), **changes,
         })
 
@@ -129,7 +130,7 @@ class SessionTests(unittest.TestCase):
         initial = self.login(pre)
         self.assertEqual(self.sign_in(pre).status, session.SessionStatus.UNAUTHENTICATED)
         rotated = self.service.reauthenticate(
-            initial.identifier, "synthetic-password", self.context(initial.csrf_token)
+            initial.identifier, SYNTHETIC_PASSWORD, self.context(initial.csrf_token)
         )
         self.assertEqual(rotated.status, session.SessionStatus.ACTIVE)
         self.assertIsNone(self.service.current(initial.identifier))
@@ -199,7 +200,7 @@ class SessionTests(unittest.TestCase):
         signed_in = self.login()
         self.assertEqual(self.service.current(signed_in.identifier), self.identity)
         rotated = self.service.reauthenticate(
-            signed_in.identifier, "synthetic-password", self.context(signed_in.csrf_token)
+            signed_in.identifier, SYNTHETIC_PASSWORD, self.context(signed_in.csrf_token)
         )
         self.assertEqual(rotated.status, session.SessionStatus.ACTIVE)
         self.assertTrue(self.service.has_fresh_step_up(rotated.session.identifier))
@@ -246,7 +247,7 @@ class SessionTests(unittest.TestCase):
         signed_in = self.login()
         self.assertFalse(self.service.has_fresh_step_up(signed_in.identifier))
         rotated = self.service.reauthenticate(
-            signed_in.identifier, "synthetic-password", self.context(signed_in.csrf_token)
+            signed_in.identifier, SYNTHETIC_PASSWORD, self.context(signed_in.csrf_token)
         )
         self.assertTrue(self.service.has_fresh_step_up(rotated.session.identifier))
         self.now += POLICY["reauthentication_window"]
@@ -261,12 +262,12 @@ class SessionTests(unittest.TestCase):
             challenge.identifier, "synthetic-factor", self.context(challenge.csrf_token)
         )
         rejected = self.service.reauthenticate(
-            verified.session.identifier, "synthetic-password",
+            verified.session.identifier, SYNTHETIC_PASSWORD,
             self.context(verified.session.csrf_token), factor_proof="wrong",
         )
         self.assertEqual(rejected.status, session.SessionStatus.UNAUTHENTICATED)
         accepted = self.service.reauthenticate(
-            verified.session.identifier, "synthetic-password",
+            verified.session.identifier, SYNTHETIC_PASSWORD,
             self.context(verified.session.csrf_token), factor_proof="synthetic-factor",
         )
         self.assertEqual(accepted.status, session.SessionStatus.ACTIVE)
@@ -280,7 +281,7 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(denied.status, session.SessionStatus.REAUTH_REQUIRED)
         fresh = self.service.reauthenticate(
-            signed_in.identifier, "synthetic-password", self.context(signed_in.csrf_token)
+            signed_in.identifier, SYNTHETIC_PASSWORD, self.context(signed_in.csrf_token)
         )
         switched = self.service.switch_role(
             fresh.session.identifier, Role.ME_OFFICER, self.context(fresh.session.csrf_token)
@@ -334,7 +335,7 @@ class SessionTests(unittest.TestCase):
         pre = service.issue_pre_session()
         result = service.sign_in(
             pre_session_id=pre.identifier, handle="synthetic-handle",
-            password="synthetic-password", proof=self.context(pre.csrf_token),
+            password=SYNTHETIC_PASSWORD, proof=self.context(pre.csrf_token),
         )
         self.assertEqual(result.status, session.SessionStatus.UNAUTHENTICATED)
         self.assertEqual(result.reason_code, session.AuthReasonCode.AUDIT_UNAVAILABLE)
@@ -342,7 +343,7 @@ class SessionTests(unittest.TestCase):
 
     def test_16_uniform_authentication_failure_does_not_expose_which_check_failed(self):
         for handle, password in (
-            ("synthetic-handle", "wrong"), ("unknown", "synthetic-password"),
+            ("synthetic-handle", "wrong"), ("unknown", SYNTHETIC_PASSWORD),
             (None, None), (7, []),
         ):
             with self.subTest(handle=handle):
