@@ -123,6 +123,13 @@ def _identified(value):
     return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
+def _token(value):
+    """A reference token, not free text: printable ASCII with no whitespace."""
+    return (_identified(value) and len(value) <= 256 and value.isascii()
+            and not any(char.isspace() for char in value)
+            and any(char.isalnum() for char in value))
+
+
 def _positive_int(value):
     return type(value) is int and value > 0
 
@@ -130,7 +137,7 @@ def _positive_int(value):
 def _valid_request(request, as_of):
     return (
         isinstance(request, AccountStateRequest)
-        and all(_identified(value) for value in (
+        and all(_token(value) for value in (
             request.request_id, request.tenant_id, request.subject_id,
             request.requester_id, request.scope_ref, request.state,
         ))
@@ -256,7 +263,7 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
                      as_of=as_of, record_audit=record_audit)
     if (not isinstance(actor, DecisionActor)
             or actor.role is not Role.EXPERT_APPROVER
-            or not all(_identified(value) for value in (
+            or not all(_token(value) for value in (
                 actor.tenant_id, actor.user_id, actor.session_id))
             or not _positive_int(actor.auth_epoch)):
         return _deny(request=request, actor=actor, reason=SuspensionReason.INVALID_ACTOR,
@@ -293,8 +300,13 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
     if not stepped_up:
         return _deny(request=request, actor=actor, reason=SuspensionReason.STEP_UP_REQUIRED,
                      as_of=as_of, record_audit=record_audit)
-    success_event = _transition_event(request=request, actor=actor, as_of=as_of,
-                                      authority=authority)
+    try:
+        success_event = _transition_event(request=request, actor=actor, as_of=as_of,
+                                          authority=authority)
+    except Exception:
+        return _deny(request=request, actor=actor,
+                     reason=SuspensionReason.AUDIT_UNAVAILABLE,
+                     as_of=as_of, record_audit=record_audit)
     try:
         transition = commit_suspension(request, actor, authority, success_event)
     except Exception:

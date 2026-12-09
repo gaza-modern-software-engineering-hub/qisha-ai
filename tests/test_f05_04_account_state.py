@@ -395,6 +395,28 @@ class AccountStateTests(unittest.TestCase):
         self.assertFalse(any(event.event_type == "account_state.transition"
                              for event in self.audit))
 
+    def test_14_audit_tokens_and_transition_event_fail_closed(self):
+        for request in (
+            replace(REQUEST, request_id="REQ 001"),
+            replace(REQUEST, tenant_id="tenant name"),
+            replace(REQUEST, subject_id="synthet\u00efc-subject"),
+        ):
+            with self.subTest(fields=(request.request_id, request.tenant_id,
+                                      request.subject_id)):
+                result = self.decide(request=request)
+                self.assertFalse(result.permitted)
+                self.assertEqual(result.reason, SuspensionReason.INVALID_REQUEST)
+                self.assertEqual(self.journal.records, [])
+        result = self.decide(actor=replace(self.actor, user_id="reviewer name"))
+        self.assertFalse(result.permitted)
+        self.assertEqual(result.reason, SuspensionReason.INVALID_ACTOR)
+        bad_authority = replace(AUTHORITY, approval_reference="board approval")
+        result = self.decide(authority=bad_authority)
+        self.assertFalse(result.permitted)
+        self.assertEqual(result.reason, SuspensionReason.AUTHORITY_INVALID)
+        self.assertEqual(self.journal.records, [])
+        self.assertEqual(self.journal.audit, [])
+
 
 if __name__ == "__main__":
     unittest.main()
