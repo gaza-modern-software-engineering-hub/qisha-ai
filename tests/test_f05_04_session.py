@@ -54,6 +54,7 @@ class SessionTests(unittest.TestCase):
         self.configure_service()
 
     def configure_service(self, **changes):
+        assigned_roles = changes.pop("assigned_roles", None)
         options = {**POLICY, **changes}
         self.service = session.SessionService(
             policy=session.SessionPolicy(**options),
@@ -71,7 +72,9 @@ class SessionTests(unittest.TestCase):
             ),
             verify_factor=lambda identity, option, proof: proof == "synthetic-factor",
             record_event=self.audit.append,
-            assigned_roles=lambda identity: self.assigned,
+            assigned_roles=(assigned_roles
+                            if assigned_roles is not None
+                            else (lambda identity: self.assigned)),
         )
 
     def context(self, token, **changes):
@@ -166,10 +169,23 @@ class SessionTests(unittest.TestCase):
         signed_in = self.login()
         self.identity = dataclasses.replace(self.identity, role=Role.ME_OFFICER)
         self.assertIsNone(self.service.current(signed_in.identifier))
+        self.identity = session.Identity(TENANT, USER, Role.TRAINER, 1)
+        signed_in = self.login()
+        self.assigned = frozenset()
+        self.assertIsNone(self.service.current(signed_in.identifier))
+        self.assertEqual(self.audit[-1].reason_code, "role_invalid")
         self.identity = session.Identity(TENANT, USER, Role.TRAINER, 2)
         signed_in = self.login()
         self.identity = session.Identity(TENANT, USER, Role.TRAINER, 3)
         self.assertIsNone(self.service.current(signed_in.identifier))
+        self.configure_service(
+            idle_lifetime=POLICY["absolute_lifetime"],
+            assigned_roles=lambda identity: (_ for _ in ()).throw(
+                RuntimeError("assignment store down")),
+        )
+        signed_in = self.login()
+        self.assertIsNone(self.service.current(signed_in.identifier))
+        self.assertEqual(self.audit[-1].reason_code, "role_invalid")
 
     def test_06_mfa_is_required_for_sensitive_roles_and_pending_is_never_a_session(self):
         self.identity = session.Identity(TENANT, USER, Role.ME_OFFICER, 1)
@@ -411,6 +427,10 @@ class SessionTests(unittest.TestCase):
                                    Role.ORG_ADMIN, 1)
         with self.assertRaises(ValueError):
             self.service.revoke_session(second.identifier, actor=foreign)
+        with self.assertRaises(ValueError):
+            self.service.revoke_account(TENANT, USER, actor=foreign)
+        with self.assertRaises(ValueError):
+            self.service.revoke_tenant(TENANT, actor=foreign)
         self.assertEqual(self.service.revoke_account(TENANT, USER, actor=actor), 1)
         revocations = [event for event in self.audit
                        if event.action == "revoke_account"]

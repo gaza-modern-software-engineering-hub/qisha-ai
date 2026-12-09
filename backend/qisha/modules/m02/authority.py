@@ -16,6 +16,13 @@ def _identified(value):
     return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
+def _token(value):
+    """An audit-style reference token, not free text."""
+    return (_identified(value) and len(value) <= 256 and value.isascii()
+            and not any(char.isspace() for char in value)
+            and any(char.isalnum() for char in value))
+
+
 def _aware(value):
     return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
 
@@ -99,7 +106,7 @@ def authority_failure(*, authority, tenant_id, user_id, role, scope_ref, auth_ep
             return "independence_violation"
         if authority.delegated_by in forbidden_persons:
             return "independence_violation"
-        if not _identified(authority.approval_reference):
+        if not _token(authority.approval_reference):
             return "approval_reference_missing"
         return None
     except (AttributeError, TypeError, ValueError):
