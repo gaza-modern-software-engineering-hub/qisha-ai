@@ -416,6 +416,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(predicate.program_ids, frozenset({PROGRAM}))
         self.assertEqual(predicate.cohort_ids, frozenset({COHORT}))
         self.assertEqual(predicate.group_ids, frozenset())
+        self.assertTrue(predicate.allow_ungrouped_group)
         self.assertEqual(predicate.duty, DUTY)
         self.assertIsNotNone(result.obligations.projection_profile)
         self.assertFalse(result.obligations.suppress_required)
@@ -683,6 +684,15 @@ class PolicyTests(unittest.TestCase):
         missing = {**arguments, "grant": None}
         self.assertEqual(authorize(**missing).decision, Decision.DENY)
         self.assertEqual(authorize(**missing).reason_code, ReasonCode.GRANT_MISSING)
+        no_authority = {**arguments, "authority_current": lambda *args: False}
+        self.assertEqual(authorize(**no_authority).decision, Decision.DENY)
+        self.assertEqual(authorize(**no_authority).reason_code,
+                         ReasonCode.EVIDENCE_UNAVAILABLE)
+        no_step_up = {**arguments, "fresh_step_up": False}
+        self.assertEqual(authorize(**no_step_up).decision,
+                         Decision.REAUTH_REQUIRED)
+        self.assertEqual(authorize(**no_step_up).reason_code,
+                         ReasonCode.STEP_UP_REQUIRED)
 
     def test_16_r11_expert_approval_is_person_based_sod_and_step_up(self):
         self.reader.set(user=REVIEWER_ID)
@@ -754,10 +764,55 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(query.decision, Decision.PERMIT)
         self.assertEqual(query.obligations.scope_predicate.group_ids,
                          frozenset({GROUP}))
+        self.assertFalse(query.obligations.scope_predicate.allow_ungrouped_group)
+        derived = self.query(resource_type="R12", purpose="TEACHING_SUPPORT",
+                             grant=grant)
+        self.assertEqual(derived.decision, Decision.PERMIT)
+        self.assertEqual(derived.obligations.scope_predicate.group_ids,
+                         frozenset({GROUP}))
+        self.assertFalse(derived.obligations.scope_predicate.allow_ungrouped_group)
         wider = make_grant(scope=GrantScope(
             frozenset({"other-program"}), frozenset({COHORT})))
         self.assertEqual(self.query(resource_type="R12", purpose="TEACHING_SUPPORT",
                                     grant=wider).decision, Decision.NOT_FOUND)
+
+        ungrouped = resource("R12", owner=USER, group=None)
+        self.assertEqual(authorize(resource=ungrouped, **arguments).decision,
+                         Decision.NOT_FOUND)
+        self.reader.set()
+        plain_grant = make_grant()
+        plain_arguments = self.arguments(purpose="TEACHING_SUPPORT",
+                                         grant=plain_grant)
+        self.assertEqual(authorize(resource=ungrouped, **plain_arguments).decision,
+                         Decision.PERMIT)
+        self.assertEqual(authorize(resource=matching, **plain_arguments).decision,
+                         Decision.NOT_FOUND)
+        unfiltered = self.query(resource_type="R12", purpose="TEACHING_SUPPORT",
+                                grant=plain_grant)
+        self.assertEqual(unfiltered.decision, Decision.PERMIT)
+        self.assertEqual(unfiltered.obligations.scope_predicate.group_ids,
+                         frozenset())
+        self.assertTrue(unfiltered.obligations.scope_predicate.allow_ungrouped_group)
+
+    def test_19_own_scope_accepts_owner_subject_or_creator(self):
+        trainee = principal(Role.TRAINEE)
+        for field in ("owner", "subject", "created_by"):
+            with self.subTest(field=field):
+                result = self.decide(
+                    principal=trainee,
+                    resource=resource("R12", **{field: USER}),
+                )
+                self.assertEqual(result.decision, Decision.PERMIT)
+        for field in ("subject", "created_by"):
+            with self.subTest(field=field):
+                result = self.decide(
+                    principal=trainee,
+                    resource=resource("R12", **{field: "other-user"}),
+                )
+                self.assertEqual(result.decision, Decision.NOT_FOUND)
+        self.assertEqual(self.decide(principal=trainee,
+                                    resource=resource("R12")).decision,
+                         Decision.NOT_FOUND)
 
     def test_14_canonical_policy_cannot_be_injected_and_role_grants_stay_tenant_scoped(self):
         for function in (authorize, authorize_list, review_grant,

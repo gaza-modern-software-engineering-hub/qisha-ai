@@ -143,6 +143,7 @@ class ScopePredicate:
     cohort_ids: frozenset[str]
     duty: str | None
     group_ids: frozenset[str] = frozenset()
+    allow_ungrouped_group: bool = False
     allowed_states: frozenset[str] | None = None
     redaction_status: str | None = None
 
@@ -831,11 +832,13 @@ def _deny(*, now, bundle, principal, resource, action, decision, reason,
 
 
 def _predicate(kind, principal, *, program_ids=(), cohort_ids=(), group_ids=(),
-               duty=None, allowed_states=None, redaction_status=None):
+               allow_ungrouped_group=False, duty=None, allowed_states=None,
+               redaction_status=None):
     return ScopePredicate(
         kind=kind, tenant_id=principal.tenant_id, user_id=principal.user_id,
         program_ids=frozenset(program_ids), cohort_ids=frozenset(cohort_ids),
         duty=duty, group_ids=frozenset(group_ids),
+        allow_ungrouped_group=(allow_ungrouped_group is True),
         allowed_states=(None if allowed_states is None
                         else frozenset(allowed_states)),
         redaction_status=redaction_status,
@@ -900,8 +903,7 @@ def _within_scope(*, reader, principal, resource, duty, as_of):
                     and row.valid_from <= as_of
                     and (row.valid_until is None or as_of < row.valid_until)
                     and (row.revoked_at is None or as_of < row.revoked_at)
-                    and (resource.group_id is None
-                         or getattr(row, "group_id", None) == resource.group_id)):
+                    and getattr(row, "group_id", None) == resource.group_id):
                 return True
     except Exception:
         return False
@@ -911,6 +913,7 @@ def _within_scope(*, reader, principal, resource, duty, as_of):
 def _scope_predicate_for(resource, cell, principal, duty):
     groups = () if resource.group_id is None else (resource.group_id,)
     redaction = "redacted" if cell.requires_redacted else None
+    allow_ungrouped = cell.scope is Scope.ASSIGNED and resource.group_id is None
     if cell.scope is Scope.TENANT:
         return _predicate(Scope.TENANT, principal,
                           program_ids=() if resource.program_id is None else (resource.program_id,),
@@ -928,6 +931,7 @@ def _scope_predicate_for(resource, cell, principal, duty):
                       program_ids=() if resource.program_id is None else (resource.program_id,),
                       cohort_ids=() if resource.cohort_id is None else (resource.cohort_id,),
                       group_ids=groups, duty=duty,
+                      allow_ungrouped_group=allow_ungrouped,
                       allowed_states=cell.allowed_states,
                       redaction_status=redaction)
 
@@ -1315,10 +1319,12 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
         programs = frozenset(fact[0] for fact in selected)
         cohorts = frozenset(fact[1] for fact in selected if fact[1] is not None)
         groups = frozenset(fact[2] for fact in selected if fact[2] is not None)
+        allow_ungrouped = any(fact[2] is None for fact in selected)
     else:
         programs = frozenset({program_id}) if program_id is not None else frozenset()
         cohorts = frozenset({cohort_id}) if cohort_id is not None else frozenset()
         groups = frozenset({group_id}) if group_id is not None else frozenset()
+        allow_ungrouped = False
         if grant_required and isinstance(grant, Grant):
             if grant.scope.program_ids:
                 programs = programs & grant.scope.program_ids
@@ -1326,6 +1332,7 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
                 cohorts = cohorts & grant.scope.cohort_ids
             if grant.scope.group_ids:
                 groups = groups & grant.scope.group_ids
+                allow_ungrouped = False
             if ((grant.scope.program_ids and not programs)
                     or (grant.scope.cohort_ids and not cohorts)
                     or (grant.scope.group_ids and not groups)):
@@ -1335,7 +1342,8 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
                              matched_rule_id=cell.rule_id)
     predicate = _predicate(
         cell.scope, principal, program_ids=programs, cohort_ids=cohorts,
-        group_ids=groups, duty=assignment_duty, allowed_states=cell.allowed_states,
+        group_ids=groups, allow_ungrouped_group=allow_ungrouped,
+        duty=assignment_duty, allowed_states=cell.allowed_states,
         redaction_status=("redacted" if cell.requires_redacted else None),
     )
     obligations = Obligations(
