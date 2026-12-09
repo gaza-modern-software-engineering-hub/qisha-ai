@@ -61,16 +61,62 @@ class DecisionActor:
     session_id: str
 
 
+@dataclass(frozen=True, kw_only=True)
+class SuspensionTransition:
+    """Committed evidence returned by the guarded effect boundary.
+
+    The boundary persists this evidence, the account mutation, the auth epoch,
+    session revocation and the success audit together. The local simulation
+    keeps ``database_transaction`` false and claims no durable transaction.
+    """
+
+    request_id: str
+    account_reference: str
+    before_state: str
+    after_state: str
+    before_version: int
+    after_version: int
+    before_auth_epoch: int
+    after_auth_epoch: int
+    revoked_sessions: int
+    audit_reference: str
+    policy_version: str = ACCOUNT_STATE_POLICY_VERSION
+    database_transaction: bool = False
+
+    def __post_init__(self):
+        if not all(_identified(value) for value in (
+                self.request_id, self.account_reference, self.before_state,
+                self.after_state, self.audit_reference, self.policy_version)):
+            raise ValueError("A transition requires printable evidence references")
+        if not all(_positive_int(value) for value in (
+                self.before_version, self.after_version,
+                self.before_auth_epoch, self.after_auth_epoch)):
+            raise ValueError("A transition requires positive versions and epochs")
+        if self.after_version <= self.before_version:
+            raise ValueError("A transition must advance the account version")
+        if self.after_auth_epoch <= self.before_auth_epoch:
+            raise ValueError("A transition must advance the authentication epoch")
+        if type(self.revoked_sessions) is not int or self.revoked_sessions < 0:
+            raise ValueError("A transition requires a non-negative session count")
+        if type(self.database_transaction) is not bool or self.database_transaction:
+            raise ValueError("The local transition evidence is not a database claim")
+
+
 @dataclass(frozen=True)
 class SuspensionDecision:
     permitted: bool
     reason: SuspensionReason | None
     policy_version: str = ACCOUNT_STATE_POLICY_VERSION
     authority_reference: str | None = None
+    transition: SuspensionTransition | None = None
 
     def __post_init__(self):
         if self.permitted != (self.reason is None):
             raise ValueError("A permitted decision has no failure reason")
+        if self.permitted and not isinstance(self.transition, SuspensionTransition):
+            raise ValueError("A permitted decision requires committed transition evidence")
+        if not self.permitted and self.transition is not None:
+            raise ValueError("A denied decision must not claim a transition")
 
 
 def _identified(value):
@@ -124,25 +170,44 @@ def _denial_event(*, request, actor, reason, as_of):
     )
 
 
-def _permit_event(*, request, actor, as_of, authority):
+def _transition_event(*, request, actor, as_of, authority):
+    """Build the success event that the effect boundary must persist atomically.
+
+    The value is never recorded by this guard. If the boundary cannot persist
+    it with the state change, the transition is denied and a separate denial
+    event records the failure.
+    """
     return AuditEvent(
         event_id=token_urlsafe(16),
         occurred_at=as_of,
-        event_type="account_state.decision",
+        event_type="account_state.transition",
         tenant_id=request.tenant_id,
         actor_id=actor.user_id,
         actor_role=actor.role.value,
         resource_type="R02",
         resource_id=request.request_id,
-        action="account_state_decision",
-        outcome=AuditOutcome.PERMITTED,
-        reason_code=None,
+        action="suspend",
+        outcome=AuditOutcome.SUCCEEDED,
+        reason_code="account_suspended",
         policy_version=ACCOUNT_STATE_POLICY_VERSION,
         reference=authority.approval_reference,
-        before_reference=None,
-        after_reference=None,
+        before_reference=f"account_version:{request.account_version}",
+        after_reference=f"account_version:{request.account_version + 1}",
         coi_result="independent",
         versions=(),
+    )
+
+
+def _transition_matches(transition, request, success_event):
+    return (
+        transition.request_id == request.request_id
+        and transition.account_reference == request.subject_id
+        and transition.audit_reference == success_event.event_id
+        and transition.policy_version == ACCOUNT_STATE_POLICY_VERSION
+        and transition.before_state == "active"
+        and transition.after_state == "suspended"
+        and transition.before_version == request.account_version
+        and transition.after_version == request.account_version + 1
     )
 
 
@@ -162,16 +227,18 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
     Required current facts:
     - request created by OrgAdmin and still pending/unexpired;
     - authenticated Expert actor with current scoped delegation;
-    - actor is not requester or subject (person-based independence);
+    - actor is not requester or subject (person-based independence), and the
+      delegator is not the requester or subject either;
     - a fresh step-up bound to the actor's authenticated session;
-    - optimistic versions match the current request and account version.
+    - strictly typed optimistic versions match the current request and account.
 
-    ``commit_suspension(request, actor, authority)`` is the future transaction
-    boundary. It must recheck current authority, versions and the auth epoch,
-    then persist state transition, epoch advance, session revocation and the
-    success audit atomically. A False or raised result means no committed
-    effect. A denial audit is written through a separate path and never claims
-    that a change occurred.
+    ``commit_suspension(request, actor, authority, success_event)`` is the
+    future transaction boundary. It must recheck current authority, versions and
+    the auth epoch, then persist the state transition, epoch advance, session
+    revocation, transition evidence and the supplied success audit atomically.
+    It returns a :class:`SuspensionTransition` or a false result; a false, raised
+    or mismatched result means the decision must not claim an effect. Denial
+    audits use a separate path and never claim that a change occurred.
     """
     if not _valid_request(request, as_of):
         return _deny(request=request, actor=actor, reason=SuspensionReason.INVALID_REQUEST,
@@ -187,13 +254,21 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
     if not as_of < request.expires_at:
         return _deny(request=request, actor=actor, reason=SuspensionReason.REQUEST_EXPIRED,
                      as_of=as_of, record_audit=record_audit)
-    if not isinstance(actor, DecisionActor) or actor.role is not Role.EXPERT_APPROVER:
+    if (not isinstance(actor, DecisionActor)
+            or actor.role is not Role.EXPERT_APPROVER
+            or not all(_identified(value) for value in (
+                actor.tenant_id, actor.user_id, actor.session_id))
+            or not _positive_int(actor.auth_epoch)):
         return _deny(request=request, actor=actor, reason=SuspensionReason.INVALID_ACTOR,
                      as_of=as_of, record_audit=record_audit)
     if actor.tenant_id != request.tenant_id or actor.user_id in (
             request.requester_id, request.subject_id):
         return _deny(request=request, actor=actor,
                      reason=SuspensionReason.INDEPENDENCE_VIOLATION,
+                     as_of=as_of, record_audit=record_audit)
+    if (type(if_match) is not int or if_match < 1
+            or type(account_version) is not int or account_version < 1):
+        return _deny(request=request, actor=actor, reason=SuspensionReason.INVALID_REQUEST,
                      as_of=as_of, record_audit=record_audit)
     if if_match != request.version or account_version != request.account_version:
         return _deny(request=request, actor=actor, reason=SuspensionReason.VERSION_CONFLICT,
@@ -202,6 +277,7 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
         authority=authority, tenant_id=request.tenant_id, user_id=actor.user_id,
         role=Role.EXPERT_APPROVER, scope_ref=request.scope_ref,
         auth_epoch=actor.auth_epoch, as_of=as_of,
+        forbidden_persons=frozenset({request.requester_id, request.subject_id}),
     )
     if failure is not None:
         reason = (SuspensionReason.SCOPE_MISMATCH if failure == "scope_mismatch"
@@ -217,20 +293,22 @@ def decide_suspension(*, request, actor, authority, if_match, account_version, a
     if not stepped_up:
         return _deny(request=request, actor=actor, reason=SuspensionReason.STEP_UP_REQUIRED,
                      as_of=as_of, record_audit=record_audit)
+    success_event = _transition_event(request=request, actor=actor, as_of=as_of,
+                                      authority=authority)
     try:
-        record_audit(_permit_event(request=request, actor=actor, as_of=as_of,
-                                   authority=authority))
+        transition = commit_suspension(request, actor, authority, success_event)
     except Exception:
-        return _deny(request=request, actor=actor, reason=SuspensionReason.AUDIT_UNAVAILABLE,
-                     as_of=as_of, record_audit=record_audit)
-    try:
-        committed = commit_suspension(request, actor, authority) is True
-    except Exception:
-        committed = False
-    if not committed:
+        transition = None
+    if not isinstance(transition, SuspensionTransition):
         return _deny(request=request, actor=actor, reason=SuspensionReason.COMMIT_CONFLICT,
                      as_of=as_of, record_audit=record_audit)
-    return SuspensionDecision(True, None, authority_reference=authority.approval_reference)
+    if not _transition_matches(transition, request, success_event):
+        return _deny(request=request, actor=actor, reason=SuspensionReason.EVIDENCE_UNAVAILABLE,
+                     as_of=as_of, record_audit=record_audit)
+    return SuspensionDecision(
+        True, None, authority_reference=authority.approval_reference,
+        transition=transition,
+    )
 
 
 def require_staff_assignment(*, reader: StaffAssignmentReader, tenant_id, user_id,

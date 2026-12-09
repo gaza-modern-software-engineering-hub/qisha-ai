@@ -173,6 +173,7 @@ class SessionTests(unittest.TestCase):
 
     def test_06_mfa_is_required_for_sensitive_roles_and_pending_is_never_a_session(self):
         self.identity = session.Identity(TENANT, USER, Role.ME_OFFICER, 1)
+        self.assigned = frozenset({Role.ME_OFFICER})
         self.configure_service(mfa_option=session.MfaOption.DISABLED)
         result = self.sign_in()
         self.assertEqual(result.status, session.SessionStatus.UNAUTHENTICATED)
@@ -256,6 +257,7 @@ class SessionTests(unittest.TestCase):
 
     def test_11_sensitive_reauthentication_requires_the_configured_factor(self):
         self.identity = session.Identity(TENANT, USER, Role.ME_OFFICER, 1)
+        self.assigned = frozenset({Role.ME_OFFICER})
         self.configure_service(mfa_option=session.MfaOption.TOTP)
         challenge = self.login_pending_mfa()
         verified = self.service.complete_mfa(
@@ -283,13 +285,25 @@ class SessionTests(unittest.TestCase):
         fresh = self.service.reauthenticate(
             signed_in.identifier, SYNTHETIC_PASSWORD, self.context(signed_in.csrf_token)
         )
+        unfactored = self.service.switch_role(
+            fresh.session.identifier, Role.ME_OFFICER,
+            self.context(fresh.session.csrf_token)
+        )
+        self.assertEqual(unfactored.status, session.SessionStatus.UNAUTHENTICATED)
+        self.assertEqual(unfactored.reason_code, session.AuthReasonCode.MFA_REJECTED)
+        self.assertIsNotNone(self.service.current(fresh.session.identifier))
         switched = self.service.switch_role(
-            fresh.session.identifier, Role.ME_OFFICER, self.context(fresh.session.csrf_token)
+            fresh.session.identifier, Role.ME_OFFICER,
+            self.context(fresh.session.csrf_token), factor_proof="synthetic-factor",
         )
         self.assertEqual(switched.status, session.SessionStatus.ACTIVE)
         self.assertEqual(switched.identity.role, Role.ME_OFFICER)
         self.assertEqual(switched.identity.user_id, USER)
         self.assertIsNone(self.service.current(fresh.session.identifier))
+        self.identity = switched.identity
+        self.assigned = frozenset({Role.ME_OFFICER})
+        self.assertEqual(self.service.current(switched.session.identifier),
+                         switched.identity)
         self.assertEqual(self.audit[-1].event_type, "auth.role_switched")
         self.assertEqual(self.audit[-1].before_reference, "role:Trainer")
         self.assertEqual(self.audit[-1].after_reference, "role:MEOfficer")
@@ -370,6 +384,39 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.Identity("", USER, Role.TRAINER, 1)
         self.assertEqual(self.service.check_unsafe(None, None), session.SessionCheck.UNAUTHENTICATED)
+
+    def test_19_lax_exception_is_scoped_to_the_documented_login_flow(self):
+        with self.assertRaises(ValueError):
+            self.service.issue_pre_session(flow_reference=EXCEPTION.flow_reference)
+        self.configure_service(same_site="Lax", same_site_exception=EXCEPTION)
+        with self.assertRaises(ValueError):
+            self.service.issue_pre_session()
+        with self.assertRaises(ValueError):
+            self.service.issue_pre_session(flow_reference="synthetic-other-flow")
+        pre = self.service.issue_pre_session(flow_reference=EXCEPTION.flow_reference)
+        self.assertEqual(pre.cookie.same_site, "Lax")
+        result = self.sign_in(pre)
+        self.assertEqual(result.status, session.SessionStatus.ACTIVE)
+        self.assertEqual(result.session.cookie.same_site, "Strict")
+
+    def test_20_revocation_audit_names_the_actor_not_the_revoked_subject(self):
+        actor = session.Identity(TENANT, "synthetic-admin", Role.ORG_ADMIN, 1)
+        signed_in = self.login()
+        self.assertTrue(self.service.revoke_session(signed_in.identifier, actor=actor))
+        self.assertEqual(self.audit[-1].action, "revoke_session")
+        self.assertEqual(self.audit[-1].actor_id, "synthetic-admin")
+        self.assertNotEqual(self.audit[-1].actor_id, USER)
+        second = self.login()
+        foreign = session.Identity("synthetic-other-tenant", "synthetic-admin",
+                                   Role.ORG_ADMIN, 1)
+        with self.assertRaises(ValueError):
+            self.service.revoke_session(second.identifier, actor=foreign)
+        self.assertEqual(self.service.revoke_account(TENANT, USER, actor=actor), 1)
+        revocations = [event for event in self.audit
+                       if event.action == "revoke_account"]
+        self.assertTrue(revocations)
+        self.assertTrue(all(event.actor_id == "synthetic-admin"
+                            for event in revocations))
 
 
 if __name__ == "__main__":

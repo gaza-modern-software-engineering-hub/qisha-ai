@@ -259,6 +259,7 @@ class _Session:
     identity: Identity | None
     mfa_pending: bool
     reauthenticated_at: datetime | None
+    flow_reference: str | None = None
 
 
 def _digest(value):
@@ -293,15 +294,22 @@ class SessionService:
         self._sessions = {}
         self._lock = RLock()
 
-    def _issue(self, store, now, *, identity, mfa_pending, issued_at, reauthenticated_at):
+    def _issue(self, store, now, *, identity, mfa_pending, issued_at, reauthenticated_at,
+               flow_reference=None):
         identifier = token_urlsafe(32)
         csrf_token = token_urlsafe(32)
         store[_digest(identifier)] = _Session(
-            _digest(csrf_token), issued_at, now, identity, mfa_pending, reauthenticated_at
+            _digest(csrf_token), issued_at, now, identity, mfa_pending,
+            reauthenticated_at, flow_reference,
         )
         prefix = "__Host-qisha_pre_session" if identity is None else "__Host-qisha_session"
+        same_site = self._policy.same_site
+        if identity is not None:
+            # The documented Lax exception is scoped to the pre-session login
+            # flow only. Authenticated session cookies always stay Strict.
+            same_site = "Strict"
         cookie = CookiePolicy(prefix, "/", None, self._policy.http_only, self._policy.secure,
-                              self._policy.same_site)
+                              same_site)
         return IssuedSession(identifier, csrf_token, cookie)
 
     def _event(self, *, now, event_type, outcome, action, identity=None,
@@ -338,14 +346,25 @@ class SessionService:
     def _reference(identifier):
         return sha256(identifier.encode("utf-8")).hexdigest()[:16] if isinstance(identifier, str) else None
 
-    def issue_pre_session(self):
+    def issue_pre_session(self, *, flow_reference=None):
         with self._lock:
             now = self._clock()
+            if self._policy.same_site == "Lax":
+                exception = self._policy.same_site_exception
+                if flow_reference != exception.flow_reference:
+                    raise ValueError("The Lax exception is scoped to its documented flow")
+            elif flow_reference is not None:
+                raise ValueError("A Strict policy does not accept a Lax flow reference")
             return self._issue(self._pre_sessions, now, identity=None, mfa_pending=False,
-                               issued_at=now, reauthenticated_at=None)
+                               issued_at=now, reauthenticated_at=None,
+                               flow_reference=flow_reference)
 
     def _valid_proof(self, record, proof):
         if not isinstance(proof, RequestProof):
+            return False
+        if (record.identity is None and self._policy.same_site == "Lax"
+                and record.flow_reference
+                != self._policy.same_site_exception.flow_reference):
             return False
         origin = proof.origin
         if origin is None and self._policy.allow_referer_fallback:
@@ -377,12 +396,35 @@ class SessionService:
             current = self._current_identity(identity.tenant_id, identity.user_id)
         except Exception:
             current = None
-        if current != identity:
+        account_current = (
+            isinstance(current, Identity)
+            and (current.tenant_id, current.user_id, current.auth_epoch)
+            == (identity.tenant_id, identity.user_id, identity.auth_epoch)
+        )
+        if not account_current:
             del self._sessions[key]
             self._emit(self._event(
                 now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.FAILED,
                 action="session_check", identity=identity,
                 reason_code=AuthReasonCode.IDENTITY_CHANGED,
+                session_reference=self._reference(identifier),
+            ))
+            return key, None, SessionStatus.UNAUTHENTICATED
+        role_current = current.role == identity.role
+        if callable(self._assigned_roles):
+            try:
+                roles = self._assigned_roles(identity)
+                role_current = (role_current
+                                and isinstance(roles, (frozenset, set, tuple, list))
+                                and identity.role in roles)
+            except Exception:
+                role_current = False
+        if not role_current:
+            del self._sessions[key]
+            self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.FAILED,
+                action="session_check", identity=identity,
+                reason_code=AuthReasonCode.ROLE_INVALID,
                 session_reference=self._reference(identifier),
             ))
             return key, None, SessionStatus.UNAUTHENTICATED
@@ -579,13 +621,15 @@ class SessionService:
             del self._sessions[key]
             return AuthenticationResult(SessionStatus.ACTIVE, session=issued, identity=identity)
 
-    def switch_role(self, identifier, target_role, proof):
+    def switch_role(self, identifier, target_role, proof, *, factor_proof=None):
         """Explicit role switch: validate current assignment, rotate and audit.
 
         SoD is evaluated on the person elsewhere; this method never changes the
         user identifier or authentication epoch. A sensitive target requires a
-        fresh step-up. The caller supplies current role assignments, re-read
-        from authoritative state for every switch.
+        fresh step-up and the configured factor proof, so a session that was
+        reauthenticated while holding a non-sensitive role cannot switch into a
+        sensitive role without proving the factor. The caller supplies current
+        role assignments, re-read from authoritative state for every switch.
         """
         with self._lock:
             now = self._clock()
@@ -637,6 +681,22 @@ class SessionService:
                 ))
                 return AuthenticationResult(SessionStatus.REAUTH_REQUIRED,
                                             AuthReasonCode.REAUTH_REJECTED)
+            if target in SENSITIVE_ROLES:
+                try:
+                    factor_verified = self._verify_factor(
+                        record.identity, self._policy.mfa_option, factor_proof)
+                except Exception:
+                    factor_verified = False
+                if not factor_verified:
+                    self._emit(self._event(
+                        now=now, event_type=AuthEventType.ROLE_SWITCHED,
+                        outcome=AuditOutcome.FAILED, action="role_switch",
+                        identity=record.identity,
+                        reason_code=AuthReasonCode.MFA_REJECTED,
+                        session_reference=self._reference(identifier),
+                    ))
+                    return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
+                                                AuthReasonCode.MFA_REJECTED)
             switched = replace(record.identity, role=target)
             issued = self._issue(self._sessions, now, identity=switched, mfa_pending=False,
                                  issued_at=record.issued_at,
@@ -663,47 +723,63 @@ class SessionService:
                         and record.reauthenticated_at is not None
                         and now < record.reauthenticated_at + self._policy.reauthentication_window)
 
-    def revoke_session(self, identifier):
+    def revoke_session(self, identifier, *, actor=None):
+        if actor is not None and not isinstance(actor, Identity):
+            raise ValueError("A revocation actor must be a current identity")
         with self._lock:
             if not _identified(identifier):
                 return False
             key = _digest(identifier)
-            record = self._sessions.pop(key, None)
+            record = self._sessions.get(key)
             if record is None:
                 return False
+            if (actor is not None and record.identity is not None
+                    and actor.tenant_id != record.identity.tenant_id):
+                raise ValueError("A revocation actor must belong to the session tenant")
+            del self._sessions[key]
             self._emit(self._event(
                 now=self._clock(), event_type=AuthEventType.SESSION,
                 outcome=AuditOutcome.SUCCEEDED, action="revoke_session",
-                identity=record.identity, reason_code=AuthReasonCode.SESSION_REVOKED,
+                identity=actor, reason_code=AuthReasonCode.SESSION_REVOKED,
                 session_reference=self._reference(identifier),
             ))
             return True
 
-    def revoke_account(self, tenant_id, user_id):
+    def revoke_account(self, tenant_id, user_id, *, actor=None):
+        if actor is not None and not isinstance(actor, Identity):
+            raise ValueError("A revocation actor must be a current identity")
+        if actor is not None and actor.tenant_id != tenant_id:
+            raise ValueError("A revocation actor must belong to the account tenant")
         with self._lock:
             now = self._clock()
             keys = [key for key, record in self._sessions.items()
                     if record.identity is not None
                     and (record.identity.tenant_id, record.identity.user_id) == (tenant_id, user_id)]
             for key in keys:
-                record = self._sessions.pop(key)
+                self._sessions.pop(key)
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.SUCCEEDED,
-                    action="revoke_account", identity=record.identity,
+                    action="revoke_account", identity=actor,
                     reason_code=AuthReasonCode.SESSION_REVOKED,
+                    session_reference=key.hex()[:16],
                 ))
             return len(keys)
 
-    def revoke_tenant(self, tenant_id):
+    def revoke_tenant(self, tenant_id, *, actor=None):
+        if actor is not None and not isinstance(actor, Identity):
+            raise ValueError("A revocation actor must be a current identity")
+        if actor is not None and actor.tenant_id != tenant_id:
+            raise ValueError("A revocation actor must belong to the tenant")
         with self._lock:
             now = self._clock()
             keys = [key for key, record in self._sessions.items()
                     if record.identity is not None and record.identity.tenant_id == tenant_id]
             for key in keys:
-                record = self._sessions.pop(key)
+                self._sessions.pop(key)
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.SUCCEEDED,
-                    action="revoke_tenant", identity=record.identity,
+                    action="revoke_tenant", identity=actor,
                     reason_code=AuthReasonCode.SESSION_REVOKED,
+                    session_reference=key.hex()[:16],
                 ))
             return len(keys)
