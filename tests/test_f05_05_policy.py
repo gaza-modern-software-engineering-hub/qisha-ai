@@ -30,6 +30,7 @@ TENANT = "synthetic-tenant"
 OTHER = "synthetic-other-tenant"
 PROGRAM = "synthetic-program"
 COHORT = "synthetic-cohort"
+GROUP = "synthetic-group"
 DUTY = "synthetic-duty"
 USER = "synthetic-user"
 ADMIN_ID = "synthetic-admin"
@@ -205,9 +206,11 @@ def principal(role, user=USER):
 
 def resource(resource_type, *, user=USER, owner=None, program=PROGRAM,
              cohort=COHORT, state="ready", privacy="L2", parties=frozenset(),
-             tenant=TENANT):
+             tenant=TENANT, group=None, redaction=None, subject=None,
+             created_by=None):
     return Resource(tenant, resource_type, "synthetic-resource", program, cohort,
-                    owner, state, privacy, parties)
+                    owner, state, privacy, parties, group, redaction, subject,
+                    created_by)
 
 
 def make_grant(**changes):
@@ -238,10 +241,10 @@ class Reader:
         self.calls = 0
 
     def set(self, *, user=USER, program=PROGRAM, cohort=COHORT, duty=DUTY,
-            revoked_at=None):
+            revoked_at=None, group=None):
         self.rows = (StaffAssignmentView(
             TENANT, user, program, cohort, duty, NOW - timedelta(minutes=5),
-            None, revoked_at),)
+            None, revoked_at, group),)
 
     def assignments(self, *, tenant_id, user_id, as_of):
         self.calls += 1
@@ -278,8 +281,9 @@ class PolicyTests(unittest.TestCase):
             "assignments": self.reader, "assignment_duty": DUTY,
             "grant": None, "resolve_audit_reference": grant_audit,
             "fresh_step_up": False, "artifact_parties": frozenset(),
-            "record_event": self.audit.append, **changes,
+            "record_event": self.audit.append,
         }
+        arguments.update(changes)
         return authorize_list(**arguments)
 
     def check_grant(self, grant=None, **changes):
@@ -295,10 +299,11 @@ class PolicyTests(unittest.TestCase):
         return review_config_revision(**{
             "revision": revision or ConfigRevision(
                 1, 2, 10, False, False, CONFIG_AUDIT),
-            "tenant_id": TENANT, "current_version": 1, "threshold_floor": 5,
-            "independent_approval": True, "risk_review_recorded": True,
+            "principal": principal(Role.ORG_ADMIN), "current_version": 1,
+            "threshold_floor": 5, "independent_approval": True,
+            "risk_review_recorded": True,
             "institutional_authorization_recorded": True, "as_of": NOW,
-            "resolve_audit_reference": config_audit,
+            "resolve_audit_reference": config_audit, "fresh_step_up": True,
             "record_event": self.audit.append, **changes,
         })
 
@@ -400,8 +405,8 @@ class PolicyTests(unittest.TestCase):
                                  approved_by=REVIEWER_ID)).decision,
                              Decision.PERMIT)
 
-    def test_05_query_authorization_returns_a_predicate_not_filtered_rows(self):
-        self.reader.rows = (_ for _ in ())  # deliberately unusable if iterated
+    def test_05_query_authorization_derives_scope_from_assignments(self):
+        self.reader.set()
         result = self.query(resource_type="R03", purpose="program_read",
                             program_id=PROGRAM, cohort_id=COHORT)
         self.assertEqual(result.decision, Decision.PERMIT)
@@ -410,10 +415,37 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(predicate.tenant_id, TENANT)
         self.assertEqual(predicate.program_ids, frozenset({PROGRAM}))
         self.assertEqual(predicate.cohort_ids, frozenset({COHORT}))
+        self.assertEqual(predicate.group_ids, frozenset())
         self.assertEqual(predicate.duty, DUTY)
         self.assertIsNotNone(result.obligations.projection_profile)
         self.assertFalse(result.obligations.suppress_required)
-        self.assertEqual(self.reader.calls, 0)
+        self.assertEqual(self.reader.calls, 1)
+
+        unfiltered = self.query(resource_type="R03", purpose="program_read")
+        self.assertEqual(unfiltered.decision, Decision.PERMIT)
+        self.assertEqual(unfiltered.obligations.scope_predicate.program_ids,
+                         frozenset({PROGRAM}))
+        self.assertEqual(unfiltered.obligations.scope_predicate.cohort_ids,
+                         frozenset({COHORT}))
+
+        self.assertEqual(self.query(resource_type="R03", purpose="program_read",
+                                    program_id="other-program").decision,
+                         Decision.NOT_FOUND)
+        self.assertEqual(self.query(resource_type="R03", purpose="program_read",
+                                    cohort_id="other-cohort").decision,
+                         Decision.NOT_FOUND)
+        self.reader.rows = ()
+        self.assertEqual(self.query(resource_type="R03",
+                                    purpose="program_read").decision,
+                         Decision.NOT_FOUND)
+
+        class BrokenReader:
+            def assignments(self, **kwargs):
+                raise RuntimeError("assignment read failed")
+
+        self.assertEqual(self.query(resource_type="R03", purpose="program_read",
+                                    assignments=BrokenReader()).decision,
+                         Decision.DENY)
 
     def test_06_sod_is_person_based_and_pending_when_no_alternative_exists(self):
         parties = frozenset({USER})
@@ -469,6 +501,18 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.config(risk_review_recorded=False).decision, Decision.DENY)
         self.assertEqual(self.config(institutional_authorization_recorded=False).decision,
                          Decision.DENY)
+        self.assertEqual(self.config(fresh_step_up=False).reason_code,
+                         ReasonCode.STEP_UP_REQUIRED)
+        event = self.audit[-1]
+        self.assertEqual(event.tenant_id, TENANT)
+        self.assertEqual(event.actor_id, USER)
+        self.assertEqual(event.actor_role, "OrgAdmin")
+        self.assertEqual(event.reference, CONFIG_AUDIT)
+        self.assertEqual(event.before_reference, "config_version:1")
+        self.assertEqual(event.after_reference, "config_version:2")
+        self.assertEqual(event.versions, ("1", "2"))
+        self.assertEqual(self.config(principal=principal(Role.TRAINER)).decision,
+                         Decision.DENY)
         self.assertEqual(self.config(revision=ConfigRevision(
             2, 3, 10, False, False, CONFIG_AUDIT)).decision, Decision.DENY)
         self.assertEqual(self.config(revision=ConfigRevision(
@@ -499,6 +543,7 @@ class PolicyTests(unittest.TestCase):
             assigned_roles=assigned, as_of=NOW, fresh_step_up=True,
             record_event=self.audit.append)
         self.assertEqual(switched.decision, Decision.PERMIT)
+        self.assertTrue(switched.obligations.rotate_session_required)
         self.assertEqual(self.audit[-1].before_reference, "role:Trainer")
         self.assertEqual(self.audit[-1].after_reference, "role:ExpertApprover")
 
@@ -616,6 +661,103 @@ class PolicyTests(unittest.TestCase):
         self.assertIsNone(event.reason_code)
         for forbidden in ("token", "password", "content", "text"):
             self.assertNotIn(forbidden, {field for field in event.__dataclass_fields__})
+
+    def test_15_sensitive_role_grant_activates_r02_expert_approval(self):
+        expert = principal(Role.EXPERT_APPROVER, REVIEWER_ID)
+        self.reader.set(user=REVIEWER_ID)
+        grant = make_grant(
+            grant_type=GrantType.SENSITIVE_ROLE,
+            grantee_user_id=REVIEWER_ID, grantee_role=Role.EXPERT_APPROVER,
+            purpose_code="ROLE_ADMIN", approved_by="synthetic-role-approver",
+            status=GrantStatus.ACTIVE,
+        )
+        arguments = self.arguments(
+            principal=expert, action="A", purpose="ROLE_ADMIN",
+            resource=resource("R02", program=PROGRAM, cohort=COHORT, owner=None),
+            grant=grant, fresh_step_up=True,
+            authority_current=lambda *args: True,
+            artifact_parties=frozenset(),
+            eligible_reviewers=frozenset({REVIEWER_ID}),
+        )
+        self.assertEqual(authorize(**arguments).decision, Decision.PERMIT)
+        missing = {**arguments, "grant": None}
+        self.assertEqual(authorize(**missing).decision, Decision.DENY)
+        self.assertEqual(authorize(**missing).reason_code, ReasonCode.GRANT_MISSING)
+
+    def test_16_r11_expert_approval_is_person_based_sod_and_step_up(self):
+        self.reader.set(user=REVIEWER_ID)
+        expert = principal(Role.EXPERT_APPROVER, REVIEWER_ID)
+        parties = frozenset({REVIEWER_ID})
+        blocked = self.arguments(
+            principal=expert, action="A", purpose="resolve_quarantine",
+            resource=resource("R11", parties=parties),
+            fresh_step_up=True, artifact_parties=parties,
+            eligible_reviewers=frozenset({REVIEWER_ID, "other-expert"}),
+        )
+        self.assertEqual(authorize(**blocked).decision, Decision.DENY)
+        self.assertEqual(authorize(**blocked).reason_code, ReasonCode.COI)
+        allowed = self.arguments(
+            principal=expert, action="A", purpose="resolve_quarantine",
+            resource=resource("R11", parties=frozenset({USER})),
+            fresh_step_up=True, artifact_parties=frozenset({USER}),
+            eligible_reviewers=frozenset({REVIEWER_ID}),
+        )
+        self.assertEqual(authorize(**allowed).decision, Decision.PERMIT)
+        no_step_up = {**allowed, "fresh_step_up": False}
+        self.assertEqual(authorize(**no_step_up).decision, Decision.REAUTH_REQUIRED)
+
+    def test_17_state_redaction_and_request_only_conditions_are_enforced(self):
+        reviewer = principal(Role.TRAINER)
+        draft = self.decide(principal=reviewer, action="U",
+                            resource=resource("R07", state="draft"))
+        self.assertEqual(draft.decision, Decision.PERMIT)
+        accepted = self.decide(principal=reviewer, action="U",
+                               resource=resource("R07", state="accepted"))
+        self.assertEqual(accepted.decision, Decision.DENY)
+        self.assertEqual(accepted.reason_code, ReasonCode.STATE_DENIED)
+        request = self.decide(principal=reviewer, action="C",
+                              resource=resource("R11", state="ready"))
+        self.assertEqual(request.decision, Decision.PERMIT)
+        self.assertTrue(request.obligations.request_only)
+
+        manager = principal(Role.TRAINING_MANAGER)
+        for state, expected in (("draft", Decision.DENY), ("accepted", Decision.PERMIT)):
+            with self.subTest(state=state):
+                result = self.decide(principal=manager, action="C",
+                                     resource=resource("R18", state=state))
+                self.assertEqual(result.decision, expected)
+
+        me = principal(Role.ME_OFFICER, "synthetic-me")
+        self.reader.set(user="synthetic-me")
+        for redaction, expected in ((None, Decision.DENY),
+                                    ("redacted", Decision.PERMIT)):
+            with self.subTest(redaction=redaction):
+                result = self.decide(
+                    principal=me, resource=resource("R14", redaction=redaction))
+                self.assertEqual(result.decision, expected)
+
+    def test_18_group_scope_and_grant_intersection_are_not_wildcards(self):
+        self.reader.set(group=GROUP)
+        grant = make_grant(scope=GrantScope(
+            frozenset({PROGRAM}), frozenset({COHORT}), frozenset({GROUP})))
+        arguments = self.arguments(
+            purpose="TEACHING_SUPPORT", grant=grant,
+        )
+        matching = resource("R12", owner=USER, group=GROUP)
+        self.assertEqual(authorize(resource=matching, **arguments).decision,
+                         Decision.PERMIT)
+        other_group = resource("R12", owner=USER, group="other-group")
+        self.assertEqual(authorize(resource=other_group, **arguments).decision,
+                         Decision.NOT_FOUND)
+        query = self.query(resource_type="R12", purpose="TEACHING_SUPPORT",
+                           grant=grant, group_id=GROUP)
+        self.assertEqual(query.decision, Decision.PERMIT)
+        self.assertEqual(query.obligations.scope_predicate.group_ids,
+                         frozenset({GROUP}))
+        wider = make_grant(scope=GrantScope(
+            frozenset({"other-program"}), frozenset({COHORT})))
+        self.assertEqual(self.query(resource_type="R12", purpose="TEACHING_SUPPORT",
+                                    grant=wider).decision, Decision.NOT_FOUND)
 
     def test_14_canonical_policy_cannot_be_injected_and_role_grants_stay_tenant_scoped(self):
         for function in (authorize, authorize_list, review_grant,

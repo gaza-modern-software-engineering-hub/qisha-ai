@@ -117,6 +117,10 @@ class Resource:
     state: str
     privacy_level: str
     parties: frozenset[str] = frozenset()
+    group_id: str | None = None
+    redaction_status: str | None = None
+    subject_id: str | None = None
+    created_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,9 @@ class ScopePredicate:
     program_ids: frozenset[str]
     cohort_ids: frozenset[str]
     duty: str | None
+    group_ids: frozenset[str] = frozenset()
+    allowed_states: frozenset[str] | None = None
+    redaction_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +155,9 @@ class Obligations:
     synthetic_label_required: bool
     request_only: bool
     scope_predicate: ScopePredicate
+    suppression_floor: int = THRESHOLD_FLOOR
+    complementary_suppression: bool = True
+    rotate_session_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +202,7 @@ class Cell:
     sensitive_config: bool
     authority_required: bool
     allowed_states: frozenset[str] | None
+    requires_redacted: bool = False
 
     @property
     def rule_id(self):
@@ -230,14 +241,17 @@ class PolicyBundle:
 class GrantScope:
     program_ids: frozenset[str]
     cohort_ids: frozenset[str]
+    group_ids: frozenset[str] = frozenset()
 
     def __post_init__(self):
         programs = frozenset(self.program_ids)
         cohorts = frozenset(self.cohort_ids)
-        if any(not _identified(value) for value in programs | cohorts):
+        groups = frozenset(self.group_ids)
+        if any(not _identified(value) for value in programs | cohorts | groups):
             raise ValueError("Grant scopes use printable identifiers")
         object.__setattr__(self, "program_ids", programs)
         object.__setattr__(self, "cohort_ids", cohorts)
+        object.__setattr__(self, "group_ids", groups)
 
 
 @dataclass(frozen=True)
@@ -498,6 +512,7 @@ _GRANTS = {
     ("R20", Role.TRAINING_MANAGER): GrantType.TM_INDIVIDUAL,
     ("R17", Role.TRAINING_MANAGER): GrantType.DELEGATED_REVIEW,
     ("R17", Role.ME_OFFICER): GrantType.DELEGATED_REVIEW,
+    ("R02", Role.EXPERT_APPROVER): GrantType.SENSITIVE_ROLE,
     ("R23", Role.ME_OFFICER): GrantType.EXPORT,
 }
 _STEP_UP = frozenset({
@@ -511,10 +526,13 @@ _STEP_UP = frozenset({
     ("R09", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R10", Role.ME_OFFICER, Action.CREATE),
     ("R11", Role.ME_OFFICER, Action.APPROVE),
+    ("R11", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R17", Role.ORG_ADMIN, Action.APPROVE),
     ("R17", Role.TRAINING_MANAGER, Action.APPROVE),
     ("R17", Role.ME_OFFICER, Action.APPROVE),
     ("R17", Role.EXPERT_APPROVER, Action.APPROVE),
+    ("R18", Role.TRAINING_MANAGER, Action.UPDATE),
+    ("R18", Role.TRAINING_MANAGER, Action.DELETE),
     ("R20", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R21", Role.ME_OFFICER, Action.APPROVE),
     ("R21", Role.EXPERT_APPROVER, Action.APPROVE),
@@ -529,6 +547,7 @@ _SOD = frozenset({
     ("R08", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R09", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R11", Role.ME_OFFICER, Action.APPROVE),
+    ("R11", Role.EXPERT_APPROVER, Action.APPROVE),
     ("R17", Role.ORG_ADMIN, Action.APPROVE),
     ("R17", Role.TRAINING_MANAGER, Action.APPROVE),
     ("R17", Role.ME_OFFICER, Action.APPROVE),
@@ -570,6 +589,22 @@ def _build_cells():
         for role, entries in roles.items():
             for action, scope in entries:
                 grant_type = _GRANTS.get((resource_type, role))
+                if resource_type in {"R07", "R08"} and role is Role.TRAINER:
+                    allowed_states = ({"draft"} if action in (Action.CREATE, Action.UPDATE)
+                                      else None)
+                elif resource_type in {"R09", "R25"} and role is Role.ME_OFFICER:
+                    allowed_states = ({"draft"} if action in (Action.CREATE, Action.UPDATE)
+                                      else None)
+                elif resource_type == "R18" and role is Role.TRAINING_MANAGER:
+                    allowed_states = ({"accepted", "modified"}
+                                      if action in (Action.CREATE, Action.UPDATE,
+                                                    Action.DELETE)
+                                      else None)
+                elif resource_type == "R18" and role in (
+                        Role.TRAINER, Role.ME_OFFICER) and action is Action.UPDATE:
+                    allowed_states = {"accepted", "modified"}
+                else:
+                    allowed_states = None
                 cells.append(Cell(
                     role=role,
                     resource_type=resource_type,
@@ -583,17 +618,23 @@ def _build_cells():
                                   if grant_type else None),
                     step_up=(resource_type, role, action) in _STEP_UP,
                     sod=(resource_type, role, action) in _SOD,
-                    request_only=(resource_type == "R02" and role is Role.ORG_ADMIN),
+                    request_only=((resource_type == "R02" and role is Role.ORG_ADMIN
+                                   and action in (Action.CREATE, Action.UPDATE,
+                                                  Action.DELETE))
+                                  or (resource_type == "R06" and role is Role.TRAINING_MANAGER
+                                      and action is Action.CREATE)
+                                  or (resource_type == "R11" and action is Action.CREATE
+                                      and role in (Role.TRAINER, Role.ME_OFFICER,
+                                                   Role.TRAINEE))),
                     sensitive_config=(resource_type == "R01"
                                       and role is Role.ORG_ADMIN
                                       and action is Action.UPDATE),
                     authority_required=(resource_type == "R02"
                                         and role is Role.EXPERT_APPROVER),
-                    allowed_states=({"accepted", "modified"}
-                                    if resource_type == "R18"
-                                    and action in (Action.CREATE, Action.UPDATE,
-                                                   Action.DELETE)
-                                    else None),
+                    allowed_states=allowed_states,
+                    requires_redacted=(resource_type == "R14"
+                                       and role is Role.ME_OFFICER
+                                       and action is Action.READ),
                 ))
     return tuple(cells)
 
@@ -634,6 +675,11 @@ def _resource_valid(resource):
                 and (resource.program_id is None or _identified(resource.program_id))
                 and (resource.cohort_id is None or _identified(resource.cohort_id))
                 and (resource.owner_id is None or _identified(resource.owner_id))
+                and (resource.group_id is None or _identified(resource.group_id))
+                and (resource.redaction_status is None
+                     or _identified(resource.redaction_status))
+                and (resource.subject_id is None or _identified(resource.subject_id))
+                and (resource.created_by is None or _identified(resource.created_by))
                 and isinstance(resource.parties, frozenset)
                 and all(_identified(value) for value in resource.parties))
     except (AttributeError, TypeError, ValueError):
@@ -716,6 +762,10 @@ def _grant_usable(grant, principal, resource, action, purpose, as_of,
             if (resource.cohort_id is None
                     or resource.cohort_id not in grant.scope.cohort_ids):
                 return False
+        if grant.scope.group_ids:
+            if (resource.group_id is None
+                    or resource.group_id not in grant.scope.group_ids):
+                return False
         if grant.grant_type is GrantType.SENSITIVE_ROLE:
             if grant.grantee_role not in SENSITIVE_ROLES:
                 return False
@@ -780,12 +830,53 @@ def _deny(*, now, bundle, principal, resource, action, decision, reason,
                    grant_id=grant_id)
 
 
-def _predicate(kind, principal, *, program_ids=(), cohort_ids=(), duty=None):
+def _predicate(kind, principal, *, program_ids=(), cohort_ids=(), group_ids=(),
+               duty=None, allowed_states=None, redaction_status=None):
     return ScopePredicate(
         kind=kind, tenant_id=principal.tenant_id, user_id=principal.user_id,
         program_ids=frozenset(program_ids), cohort_ids=frozenset(cohort_ids),
-        duty=duty,
+        duty=duty, group_ids=frozenset(group_ids),
+        allowed_states=(None if allowed_states is None
+                        else frozenset(allowed_states)),
+        redaction_status=redaction_status,
     )
+
+
+def _assignment_facts(reader, principal, duty, as_of):
+    """Read current assignment rows and return their program/cohort/group facts.
+
+    ``None`` means the evidence could not be read; an empty frozenset means no
+    current assignment covers the requested duty. Both fail closed at the call
+    site. A null cohort or group is retained as a fact and is never a wildcard.
+    """
+    if not callable(getattr(reader, "assignments", None)):
+        return None
+    try:
+        facts = set()
+        for row in reader.assignments(
+                tenant_id=principal.tenant_id, user_id=principal.user_id, as_of=as_of):
+            if not all(_identified(getattr(row, name, None)) for name in (
+                    "tenant_id", "user_id", "program_id", "duty")):
+                continue
+            if (row.tenant_id, row.user_id, row.duty) != (
+                    principal.tenant_id, principal.user_id, duty):
+                continue
+            cohort_id = getattr(row, "cohort_id", None)
+            group_id = getattr(row, "group_id", None)
+            if cohort_id is not None and not _identified(cohort_id):
+                continue
+            if group_id is not None and not _identified(group_id):
+                continue
+            if row.valid_from > as_of:
+                continue
+            if row.valid_until is not None and as_of >= row.valid_until:
+                continue
+            if row.revoked_at is not None and as_of >= row.revoked_at:
+                continue
+            facts.add((row.program_id, cohort_id, group_id))
+        return frozenset(facts)
+    except Exception:
+        return None
 
 
 def _within_scope(*, reader, principal, resource, duty, as_of):
@@ -803,13 +894,14 @@ def _within_scope(*, reader, principal, resource, duty, as_of):
             tenant_id=principal.tenant_id, user_id=principal.user_id, as_of=as_of)
         for row in rows:
             if ((row.tenant_id, row.user_id, row.program_id, row.cohort_id,
-                 row.duty, row.valid_from)
+                 row.duty)
                     == (principal.tenant_id, principal.user_id,
-                        resource.program_id, resource.cohort_id, duty,
-                        row.valid_from)
+                        resource.program_id, resource.cohort_id, duty)
                     and row.valid_from <= as_of
                     and (row.valid_until is None or as_of < row.valid_until)
-                    and (row.revoked_at is None or as_of < row.revoked_at)):
+                    and (row.revoked_at is None or as_of < row.revoked_at)
+                    and (resource.group_id is None
+                         or getattr(row, "group_id", None) == resource.group_id)):
                 return True
     except Exception:
         return False
@@ -817,19 +909,27 @@ def _within_scope(*, reader, principal, resource, duty, as_of):
 
 
 def _scope_predicate_for(resource, cell, principal, duty):
+    groups = () if resource.group_id is None else (resource.group_id,)
+    redaction = "redacted" if cell.requires_redacted else None
     if cell.scope is Scope.TENANT:
         return _predicate(Scope.TENANT, principal,
                           program_ids=() if resource.program_id is None else (resource.program_id,),
-                          cohort_ids=() if resource.cohort_id is None else (resource.cohort_id,))
+                          cohort_ids=() if resource.cohort_id is None else (resource.cohort_id,),
+                          group_ids=groups, allowed_states=cell.allowed_states,
+                          redaction_status=redaction)
     if cell.scope is Scope.OWN:
         return _predicate(Scope.OWN, principal,
                           program_ids=() if resource.program_id is None else (resource.program_id,),
                           cohort_ids=() if resource.cohort_id is None else (resource.cohort_id,),
-                          duty=duty)
+                          group_ids=groups, duty=duty,
+                          allowed_states=cell.allowed_states,
+                          redaction_status=redaction)
     return _predicate(Scope.ASSIGNED, principal,
                       program_ids=() if resource.program_id is None else (resource.program_id,),
                       cohort_ids=() if resource.cohort_id is None else (resource.cohort_id,),
-                      duty=duty)
+                      group_ids=groups, duty=duty,
+                      allowed_states=cell.allowed_states,
+                      redaction_status=redaction)
 
 
 def authorize(*, principal, resource, action, purpose, as_of, features,
@@ -932,8 +1032,9 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                          reason=ReasonCode.TENANT_SCOPE, recorder=record_event,
                          matched_rule_id=cell.rule_id)
     elif cell.scope is Scope.OWN:
-        if not (_identified(resource.owner_id)
-                and resource.owner_id == principal.user_id):
+        if not any(_identified(value) and value == principal.user_id
+                   for value in (resource.owner_id, resource.subject_id,
+                                 resource.created_by)):
             return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                          action=action, decision=Decision.NOT_FOUND,
                          reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
@@ -957,6 +1058,11 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                      else ReasonCode.GRANT_INVALID, recorder=record_event,
                      matched_rule_id=cell.rule_id)
     if cell.allowed_states is not None and resource.state not in cell.allowed_states:
+        return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                     action=action, decision=Decision.DENY,
+                     reason=ReasonCode.STATE_DENIED, recorder=record_event,
+                     matched_rule_id=cell.rule_id)
+    if cell.requires_redacted and resource.redaction_status != "redacted":
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.STATE_DENIED, recorder=record_event,
@@ -1013,6 +1119,9 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
         synthetic_label_required=True,
         request_only=cell.request_only,
         scope_predicate=_scope_predicate_for(resource, cell, principal, assignment_duty),
+        suppression_floor=THRESHOLD_FLOOR,
+        complementary_suppression=cell.suppress,
+        rotate_session_required=False,
     )
     permit_event = _event(
         now=as_of, bundle=bundle, principal=principal, resource=resource,
@@ -1030,7 +1139,7 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
 
 
 def _grant_usable_list(grant, principal, resource_type, action, purpose,
-                       program_id, cohort_id, as_of, resolver):
+                       program_id, cohort_id, group_id, as_of, resolver):
     try:
         if not _grant_identifiers_valid(grant):
             return False
@@ -1063,6 +1172,9 @@ def _grant_usable_list(grant, principal, resource_type, action, purpose,
         if cohort_id is not None and grant.scope.cohort_ids:
             if cohort_id not in grant.scope.cohort_ids:
                 return False
+        if group_id is not None and grant.scope.group_ids:
+            if group_id not in grant.scope.group_ids:
+                return False
         return _resolve_audit(resolver, grant.tenant_id, grant.audit_ref, grant.grant_id)
     except (AttributeError, TypeError, ValueError):
         return False
@@ -1071,8 +1183,9 @@ def _grant_usable_list(grant, principal, resource_type, action, purpose,
 def authorize_list(*, principal, resource_type, purpose, as_of, features,
                    assignments, assignment_duty, grant, resolve_audit_reference,
                    fresh_step_up, artifact_parties, record_event,
-                   program_id=None, cohort_id=None, individual=False,
-                   privacy_level="L2", action=Action.READ, policy_version=None):
+                   program_id=None, cohort_id=None, group_id=None,
+                   individual=False, privacy_level="L2", action=Action.READ,
+                   policy_version=None):
     """Authorize a query and return a scope predicate, never filtered rows.
 
     The storage layer must apply the predicate before counting, paging or
@@ -1088,8 +1201,8 @@ def authorize_list(*, principal, resource_type, purpose, as_of, features,
             resolve_audit_reference=resolve_audit_reference,
             fresh_step_up=fresh_step_up, artifact_parties=artifact_parties,
             record_event=record_event, program_id=program_id, cohort_id=cohort_id,
-            individual=individual, privacy_level=privacy_level, action=action,
-            bundle=bundle, policy_version=policy_version,
+            group_id=group_id, individual=individual, privacy_level=privacy_level,
+            action=action, bundle=bundle, policy_version=policy_version,
         )
     except Exception:
         return PolicyResult(Decision.DENY, ReasonCode.EVIDENCE_UNAVAILABLE, POLICY_VERSION)
@@ -1098,7 +1211,7 @@ def authorize_list(*, principal, resource_type, purpose, as_of, features,
 def _authorize_list(*, principal, resource_type, purpose, as_of, features,
                     assignments, assignment_duty, grant,
                     resolve_audit_reference, fresh_step_up, artifact_parties,
-                    record_event, program_id, cohort_id, individual,
+                    record_event, program_id, cohort_id, group_id, individual,
                     privacy_level, action, bundle, policy_version):
     try:
         action = action if isinstance(action, Action) else Action(action)
@@ -1109,9 +1222,11 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
         resource_type=resource_type,
         resource_id=None, program_id=program_id, cohort_id=cohort_id,
         owner_id=None, state="ready", privacy_level=privacy_level,
+        group_id=group_id,
     )
     if (not _principal_valid(principal) or action is not Action.READ
-            or resource_type not in RESOURCE_TYPES or not _aware(as_of)):
+            or resource_type not in RESOURCE_TYPES or not _aware(as_of)
+            or not _resource_valid(probe)):
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=probe,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.INVALID_REQUEST, recorder=record_event)
@@ -1151,7 +1266,7 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
         not cell.grant_only_if_individual or individual is True)
     if grant_required and not _grant_usable_list(
             grant, principal, resource_type, action, purpose, program_id,
-            cohort_id, as_of, resolve_audit_reference):
+            cohort_id, group_id, as_of, resolve_audit_reference):
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=probe,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.GRANT_MISSING if grant is None
@@ -1162,15 +1277,67 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
                      action=action, decision=Decision.REAUTH_REQUIRED,
                      reason=ReasonCode.STEP_UP_REQUIRED, recorder=record_event,
                      matched_rule_id=cell.rule_id)
-    programs = frozenset({program_id}) if program_id is not None else frozenset()
-    cohorts = frozenset({cohort_id}) if cohort_id is not None else frozenset()
-    if grant_required and isinstance(grant, Grant):
-        if grant.scope.program_ids:
-            programs = grant.scope.program_ids
-        if grant.scope.cohort_ids:
-            cohorts = grant.scope.cohort_ids
-    predicate = _predicate(cell.scope, principal, program_ids=programs,
-                           cohort_ids=cohorts, duty=assignment_duty)
+    if cell.scope is Scope.ASSIGNED:
+        facts = _assignment_facts(assignments, principal, assignment_duty, as_of)
+        if not facts:
+            return _deny(now=as_of, bundle=bundle, principal=principal, resource=probe,
+                         action=action,
+                         decision=(Decision.DENY if facts is None
+                                   else Decision.NOT_FOUND),
+                         reason=(ReasonCode.EVIDENCE_UNAVAILABLE if facts is None
+                                 else ReasonCode.SCOPE_DENIED),
+                         recorder=record_event, matched_rule_id=cell.rule_id)
+        selected = facts
+        if program_id is not None:
+            selected = frozenset(fact for fact in selected
+                                 if fact[0] == program_id)
+        if cohort_id is not None:
+            selected = frozenset(fact for fact in selected
+                                 if fact[1] == cohort_id)
+        if group_id is not None:
+            selected = frozenset(fact for fact in selected
+                                 if fact[2] == group_id)
+        if grant_required and isinstance(grant, Grant):
+            if grant.scope.program_ids:
+                selected = frozenset(fact for fact in selected
+                                     if fact[0] in grant.scope.program_ids)
+            if grant.scope.cohort_ids:
+                selected = frozenset(fact for fact in selected
+                                     if fact[1] in grant.scope.cohort_ids)
+            if grant.scope.group_ids:
+                selected = frozenset(fact for fact in selected
+                                     if fact[2] in grant.scope.group_ids)
+        if not selected:
+            return _deny(now=as_of, bundle=bundle, principal=principal, resource=probe,
+                         action=action, decision=Decision.NOT_FOUND,
+                         reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                         matched_rule_id=cell.rule_id)
+        programs = frozenset(fact[0] for fact in selected)
+        cohorts = frozenset(fact[1] for fact in selected if fact[1] is not None)
+        groups = frozenset(fact[2] for fact in selected if fact[2] is not None)
+    else:
+        programs = frozenset({program_id}) if program_id is not None else frozenset()
+        cohorts = frozenset({cohort_id}) if cohort_id is not None else frozenset()
+        groups = frozenset({group_id}) if group_id is not None else frozenset()
+        if grant_required and isinstance(grant, Grant):
+            if grant.scope.program_ids:
+                programs = programs & grant.scope.program_ids
+            if grant.scope.cohort_ids:
+                cohorts = cohorts & grant.scope.cohort_ids
+            if grant.scope.group_ids:
+                groups = groups & grant.scope.group_ids
+            if ((grant.scope.program_ids and not programs)
+                    or (grant.scope.cohort_ids and not cohorts)
+                    or (grant.scope.group_ids and not groups)):
+                return _deny(now=as_of, bundle=bundle, principal=principal,
+                             resource=probe, action=action, decision=Decision.NOT_FOUND,
+                             reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                             matched_rule_id=cell.rule_id)
+    predicate = _predicate(
+        cell.scope, principal, program_ids=programs, cohort_ids=cohorts,
+        group_ids=groups, duty=assignment_duty, allowed_states=cell.allowed_states,
+        redaction_status=("redacted" if cell.requires_redacted else None),
+    )
     obligations = Obligations(
         projection_profile=cell.projection,
         suppress_required=cell.suppress,
@@ -1178,6 +1345,9 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
         synthetic_label_required=True,
         request_only=False,
         scope_predicate=predicate,
+        suppression_floor=THRESHOLD_FLOOR,
+        complementary_suppression=cell.suppress,
+        rotate_session_required=False,
     )
     permit_event = _event(
         now=as_of, bundle=bundle, principal=principal, resource=probe,
@@ -1305,8 +1475,13 @@ def review_grant(*, grant, actor, as_of, authority_current,
             Decision.PERMIT, ReasonCode.PERMITTED, bundle.version,
             matched_rule_id=f"grant:{grant.grant_type.value}",
             grant_id=grant.grant_id,
-            obligations=Obligations(None, False, True, True, False,
-                                    _predicate(Scope.TENANT, actor)),
+            obligations=Obligations(
+                None, False, True, True, False,
+                _predicate(Scope.TENANT, actor),
+                suppression_floor=THRESHOLD_FLOOR,
+                complementary_suppression=False,
+                rotate_session_required=False,
+            ),
         )
     except Exception:
         try:
@@ -1318,14 +1493,27 @@ def review_grant(*, grant, actor, as_of, authority_current,
                                 POLICY_VERSION)
 
 
-def _config_event(*, now, tenant_id, revision, reason, bundle):
+def _config_event(*, now, principal, revision, current_version, reason, bundle):
+    valid_principal = _principal_valid(principal)
+    before_reference = (f"config_version:{current_version}"
+                        if type(current_version) is int and current_version > 0
+                        else None)
+    after_reference = (f"config_version:{revision.new_version}"
+                       if isinstance(revision, ConfigRevision)
+                       and type(revision.new_version) is int
+                       and revision.new_version > 0 else None)
+    versions = ()
+    if (type(current_version) is int and current_version > 0
+            and isinstance(revision, ConfigRevision)
+            and type(revision.new_version) is int and revision.new_version > 0):
+        versions = (str(current_version), str(revision.new_version))
     return AuditEvent(
         event_id=token_urlsafe(16),
         occurred_at=now,
         event_type="governance.config_decision",
-        tenant_id=tenant_id if _identified(tenant_id) else None,
-        actor_id=None,
-        actor_role=None,
+        tenant_id=principal.tenant_id if valid_principal else None,
+        actor_id=principal.user_id if valid_principal else None,
+        actor_role=principal.active_role.value if valid_principal else None,
         resource_type="R01",
         resource_id=None,
         action="config_version",
@@ -1335,27 +1523,31 @@ def _config_event(*, now, tenant_id, revision, reason, bundle):
         reference=(revision.audit_reference
                    if isinstance(revision, ConfigRevision)
                    and _identified(revision.audit_reference) else None),
-        before_reference=None,
-        after_reference=None,
+        before_reference=before_reference,
+        after_reference=after_reference,
         coi_result="od05_open",
-        versions=(),
+        versions=versions,
     )
 
 
-def review_config_revision(*, revision, tenant_id, current_version, threshold_floor,
+def review_config_revision(*, principal, revision, current_version, threshold_floor,
                            independent_approval, risk_review_recorded,
                            institutional_authorization_recorded, as_of,
-                           resolve_audit_reference, record_event,
+                           resolve_audit_reference, fresh_step_up, record_event,
                            policy_version=None):
     """Classify a modeled protection change. OD-05 keeps every path denied.
 
-    The approval and review flags are accepted only so callers cannot forget
-    them; they can never unlock a permit. A later signed OD-05 decision and a
-    new platform policy version are required before any sensitive change can
-    be represented as permitted.
+    The authenticated OrgAdmin principal is required so the denial event is
+    attributable; the tenant is derived from that principal, never from a
+    caller-supplied parameter. The approval and review flags are accepted only
+    so callers cannot forget them; they can never unlock a permit. A later
+    signed OD-05 decision and a new platform policy version are required before
+    any sensitive change can be represented as permitted.
     """
     bundle = CANONICAL_BUNDLE
     try:
+        valid_principal = (_principal_valid(principal)
+                           and principal.active_role is Role.ORG_ADMIN)
         valid_revision = (
             isinstance(revision, ConfigRevision)
             and type(revision.expected_version) is int and revision.expected_version > 0
@@ -1365,7 +1557,11 @@ def review_config_revision(*, revision, tenant_id, current_version, threshold_fl
             and type(revision.l3_enabled) is bool
             and _identified(revision.audit_reference)
         )
-        if not valid_revision or not _identified(tenant_id) or not _aware(as_of):
+        if not _principal_valid(principal):
+            reason = ReasonCode.UNAUTHENTICATED
+        elif principal.active_role is not Role.ORG_ADMIN:
+            reason = ReasonCode.INVALID_REQUEST
+        elif not valid_revision or not _aware(as_of):
             reason = ReasonCode.INVALID_REQUEST
         elif policy_version is not None and policy_version != bundle.version:
             reason = ReasonCode.POLICY_VERSION_MISMATCH
@@ -1378,17 +1574,20 @@ def review_config_revision(*, revision, tenant_id, current_version, threshold_fl
             reason = ReasonCode.THRESHOLD_FLOOR
         elif revision.nlp_enabled is not False or revision.l3_enabled is not False:
             reason = ReasonCode.FEATURE_DISABLED
+        elif fresh_step_up is not True:
+            reason = ReasonCode.STEP_UP_REQUIRED
         elif not (independent_approval is True
                   and risk_review_recorded is True
                   and institutional_authorization_recorded is True):
             reason = ReasonCode.OD05_BLOCKED
-        elif not _resolve_audit(resolve_audit_reference, tenant_id,
+        elif not _resolve_audit(resolve_audit_reference, principal.tenant_id,
                                 revision.audit_reference, "R01"):
             reason = ReasonCode.EVIDENCE_UNAVAILABLE
         else:
             reason = ReasonCode.OD05_BLOCKED
-        event = _config_event(now=as_of, tenant_id=tenant_id, revision=revision,
-                              reason=reason, bundle=bundle)
+        event = _config_event(now=as_of, principal=principal, revision=revision,
+                              current_version=current_version, reason=reason,
+                              bundle=bundle)
         if not _record(record_event, event):
             return PolicyResult(Decision.DENY, ReasonCode.AUDIT_UNAVAILABLE,
                                 bundle.version)
@@ -1396,7 +1595,8 @@ def review_config_revision(*, revision, tenant_id, current_version, threshold_fl
                             matched_rule_id="R01:OrgAdmin:U")
     except Exception:
         try:
-            event = _config_event(now=as_of, tenant_id=tenant_id, revision=revision,
+            event = _config_event(now=as_of, principal=principal, revision=revision,
+                                  current_version=current_version,
                                   reason=ReasonCode.EVIDENCE_UNAVAILABLE,
                                   bundle=bundle)
             if not _record(record_event, event):
@@ -1477,8 +1677,13 @@ def role_switch_decision(*, principal, target_role, assigned_roles, as_of,
         return PolicyResult(
             Decision.PERMIT, ReasonCode.PERMITTED, bundle.version,
             matched_rule_id="role_switch",
-            obligations=Obligations(None, False, True, False, False,
-                                    _predicate(Scope.TENANT, principal)),
+            obligations=Obligations(
+                None, False, True, False, False,
+                _predicate(Scope.TENANT, principal),
+                suppression_floor=THRESHOLD_FLOOR,
+                complementary_suppression=False,
+                rotate_session_required=True,
+            ),
         )
     except Exception:
         return PolicyResult(Decision.DENY, ReasonCode.EVIDENCE_UNAVAILABLE,

@@ -27,6 +27,7 @@ class StaffAssignmentView:
     valid_from: datetime
     valid_until: Optional[datetime]
     revoked_at: Optional[datetime]
+    group_id: Optional[str] = None
 
 
 class StaffAssignmentReader(Protocol):
