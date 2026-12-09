@@ -23,6 +23,13 @@ def _identified(value):
     return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
+def _token(value):
+    """A reference token, not free text: printable ASCII with no whitespace."""
+    return (_identified(value) and len(value) <= 256 and value.isascii()
+            and not any(char.isspace() for char in value)
+            and any(char.isalnum() for char in value))
+
+
 @dataclass(frozen=True, kw_only=True)
 class AuditEvent:
     """Minimal sanitized event; references replace rationale text and values."""
@@ -46,9 +53,9 @@ class AuditEvent:
     versions: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if not _identified(self.event_id) or not _identified(self.event_type):
+        if not _token(self.event_id) or not _token(self.event_type):
             raise ValueError("An audit event requires a printable event identifier and type")
-        if not _identified(self.action):
+        if not _token(self.action):
             raise ValueError("An audit event requires a printable action")
         if not isinstance(self.outcome, AuditOutcome):
             raise ValueError("An audit event requires a known outcome")
@@ -56,16 +63,16 @@ class AuditEvent:
             raise ValueError("Audit time must be timezone-aware")
         if (self.actor_id is None) != (self.actor_role is None):
             raise ValueError("Actor identifier and actor role must be supplied together")
-        if self.outcome in (AuditOutcome.DENIED, AuditOutcome.FAILED) and not _identified(self.reason_code):
+        if self.outcome in (AuditOutcome.DENIED, AuditOutcome.FAILED) and not _token(self.reason_code):
             raise ValueError("A failed or denied event requires a coded reason")
         for value in (self.tenant_id, self.actor_id, self.actor_role, self.resource_type,
                       self.resource_id, self.reason_code, self.policy_version,
                       self.reference, self.before_reference, self.after_reference,
                       self.coi_result):
-            if value is not None and not _identified(value):
-                raise ValueError("Audit references must be printable identifiers")
+            if value is not None and not _token(value):
+                raise ValueError("Audit references must be printable, whitespace-free identifiers")
         versions = tuple(self.versions)
-        if any(not _identified(value) for value in versions):
+        if any(not _token(value) for value in versions):
             raise ValueError("Audit version references must be printable identifiers")
         object.__setattr__(self, "versions", versions)
 

@@ -59,13 +59,21 @@ class IndependentAuthority:
 
 
 def authority_failure(*, authority, tenant_id, user_id, role, scope_ref, auth_epoch,
-                      as_of):
-    """Return a sanitized failure code, or None when every fact is established."""
+                      as_of, forbidden_persons=frozenset()):
+    """Return a sanitized failure code, or None when every fact is established.
+
+    ``forbidden_persons`` carries the requester and subject identifiers. The
+    delegator must not be the actor, the requester or the subject, so role
+    separation cannot hide a person-level conflict.
+    """
     try:
         if not isinstance(authority, IndependentAuthority):
             return "invalid_authority"
         if not all(_identified(value) for value in (tenant_id, user_id, scope_ref)):
             return "invalid_actor"
+        if (not isinstance(forbidden_persons, frozenset)
+                or any(not _identified(value) for value in forbidden_persons)):
+            return "invalid_authority"
         if not isinstance(role, Role) or authority.role is not role:
             return "role_mismatch"
         if type(auth_epoch) is not int or auth_epoch < 1 or authority.auth_epoch != auth_epoch:
@@ -89,6 +97,8 @@ def authority_failure(*, authority, tenant_id, user_id, role, scope_ref, auth_ep
             return "independence_violation"
         if not _identified(authority.delegated_by) or authority.delegated_by == authority.user_id:
             return "independence_violation"
+        if authority.delegated_by in forbidden_persons:
+            return "independence_violation"
         if not _identified(authority.approval_reference):
             return "approval_reference_missing"
         return None
@@ -97,7 +107,7 @@ def authority_failure(*, authority, tenant_id, user_id, role, scope_ref, auth_ep
 
 
 def authority_is_current(*, authority, tenant_id, user_id, role, scope_ref, auth_epoch,
-                         as_of):
+                         as_of, forbidden_persons=frozenset()):
     """Fail closed unless every current authority fact is established.
 
     The caller must obtain these facts from current authoritative state at the
@@ -107,4 +117,5 @@ def authority_is_current(*, authority, tenant_id, user_id, role, scope_ref, auth
     return authority_failure(
         authority=authority, tenant_id=tenant_id, user_id=user_id, role=role,
         scope_ref=scope_ref, auth_epoch=auth_epoch, as_of=as_of,
+        forbidden_persons=forbidden_persons,
     ) is None

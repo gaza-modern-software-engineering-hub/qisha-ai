@@ -7,10 +7,9 @@ simulation, not a database transaction, and never claims durable persistence.
 
 import sys
 import unittest
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from secrets import token_urlsafe
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
@@ -18,8 +17,8 @@ from qisha.modules.m01.contracts import Role
 from qisha.modules.m01 import session
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 from qisha.modules.m02.account_state import (
-    AccountStateRequest, DecisionActor, SuspensionReason, decide_suspension,
-    require_staff_assignment,
+    AccountStateRequest, DecisionActor, SuspensionReason, SuspensionTransition,
+    decide_suspension, require_staff_assignment,
 )
 from qisha.modules.m02.authority import AuthorityScope, IndependentAuthority
 from qisha.modules.m02.ports import StaffAssignmentView
@@ -73,24 +72,6 @@ COHORT = "synthetic-cohort"
 DUTY = "trainer"
 
 
-@dataclass(frozen=True)
-class TransitionEvidence:
-    """Synthetic local evidence; deliberately not a database claim."""
-
-    account_reference: str
-    before_state: str
-    after_state: str
-    before_version: int
-    after_version: int
-    before_auth_epoch: int
-    after_auth_epoch: int
-    revoked_sessions: int
-    request_id: str
-    decision_policy_version: str
-    audit_reference: str
-    database_transaction: bool = False
-
-
 class SyntheticAccount:
     def __init__(self):
         self.state = "active"
@@ -108,10 +89,13 @@ class SyntheticEffectJournal:
         self.records = []
         self.audit = []
         self.fail_commit = False
+        self.fail_audit = False
 
-    def commit(self, request, actor, authority):
+    def commit(self, request, actor, authority, success_event):
         if self.fail_commit:
             return False
+        if self.fail_audit:
+            raise RuntimeError("atomic audit write failed")
         if (self.account.version != request.account_version
                 or self.account.state != "active"):
             return False
@@ -122,28 +106,21 @@ class SyntheticEffectJournal:
         self.account.version += 1
         self.account.auth_epoch += 1
         self.identities.pop((request.tenant_id, request.subject_id), None)
-        revoked = self.service.revoke_account(request.tenant_id, request.subject_id)
-        audit_reference = token_urlsafe(12)
-        self.records.append(TransitionEvidence(
+        revoker = session.Identity(
+            request.tenant_id, actor.user_id, actor.role, actor.auth_epoch)
+        revoked = self.service.revoke_account(
+            request.tenant_id, request.subject_id, actor=revoker)
+        self.audit.append(success_event)
+        transition = SuspensionTransition(
+            request_id=request.request_id,
             account_reference=request.subject_id,
             before_state=before[0], after_state=self.account.state,
             before_version=before[1], after_version=self.account.version,
             before_auth_epoch=before[2], after_auth_epoch=self.account.auth_epoch,
-            revoked_sessions=revoked, request_id=request.request_id,
-            decision_policy_version="qisha-account-state-1.0.0",
-            audit_reference=audit_reference,
-        ))
-        self.audit.append(AuditEvent(
-            event_id=audit_reference, occurred_at=NOW, event_type="account_state.transition",
-            tenant_id=request.tenant_id, actor_id=actor.user_id, actor_role=actor.role.value,
-            resource_type="R02", resource_id=request.request_id, action="suspend",
-            outcome=AuditOutcome.SUCCEEDED, reason_code="account_suspended",
-            policy_version="qisha-account-state-1.0.0", reference=authority.approval_reference,
-            before_reference=f"account_version:{before[1]}/auth_epoch:{before[2]}",
-            after_reference=f"account_version:{self.account.version}/auth_epoch:{self.account.auth_epoch}",
-            coi_result="independent", versions=(),
-        ))
-        return True
+            revoked_sessions=revoked, audit_reference=success_event.event_id,
+        )
+        self.records.append(transition)
+        return transition
 
 
 class AssignmentReader:
@@ -278,6 +255,9 @@ class AccountStateTests(unittest.TestCase):
         self.assertFalse(result.permitted)
         self.assertEqual(result.reason, SuspensionReason.COMMIT_CONFLICT)
         self.assertEqual(self.journal.records, [])
+        self.assertEqual(self.journal.audit, [])
+        self.assertFalse(any(event.event_type == "account_state.transition"
+                             for event in self.audit))
         self.assertEqual(self.audit[-1].reason_code, "commit_conflict")
 
     def test_05_successful_transition_versions_epoch_revocation_and_audit(self):
@@ -293,14 +273,20 @@ class AccountStateTests(unittest.TestCase):
         self.assertEqual(record.revoked_sessions, 1)
         self.assertFalse(record.database_transaction)
         self.assertEqual(record.request_id, REQUEST.request_id)
-        self.assertEqual(record.decision_policy_version, "qisha-account-state-1.0.0")
+        self.assertEqual(record.policy_version, "qisha-account-state-1.0.0")
         self.assertIsNone(self.service.current(self.subject_session.identifier))
         success = self.journal.audit[-1]
+        self.assertEqual(success.event_type, "account_state.transition")
         self.assertEqual(success.outcome, AuditOutcome.SUCCEEDED)
         self.assertEqual(success.reason_code, "account_suspended")
         self.assertEqual(success.reference, AUTHORITY.approval_reference)
         self.assertIn("account_version:3", success.before_reference)
         self.assertIn("account_version:4", success.after_reference)
+        revocations = [event for event in self.audit
+                       if event.action == "revoke_account"]
+        self.assertEqual(len(revocations), 1)
+        self.assertEqual(revocations[0].actor_id, REVIEWER)
+        self.assertNotEqual(revocations[0].actor_id, SUBJECT)
         replay = self.decide()
         self.assertFalse(replay.permitted)
         self.assertEqual(replay.reason, SuspensionReason.VERSION_CONFLICT)
@@ -323,7 +309,6 @@ class AccountStateTests(unittest.TestCase):
             {"request": None}, {"actor": None}, {"authority": None},
             {"commit_suspension": lambda *args: (_ for _ in ()).throw(RuntimeError("db down"))},
             {"fresh_step_up": lambda actor: (_ for _ in ()).throw(RuntimeError("session down"))},
-            {"record_audit": lambda event: (_ for _ in ()).throw(RuntimeError("audit down"))},
         ):
             with self.subTest(fields=tuple(changes)):
                 result = self.decide(**changes)
@@ -381,6 +366,34 @@ class AccountStateTests(unittest.TestCase):
         result = self.decide()
         self.assertTrue(result.permitted)
         self.assertFalse(self.journal.records[0].database_transaction)
+
+    def test_12_mismatched_transition_evidence_denies_without_success_claim(self):
+        fabricated = SuspensionTransition(
+            request_id="synthetic-other-request", account_reference=SUBJECT,
+            before_state="active", after_state="suspended",
+            before_version=3, after_version=4,
+            before_auth_epoch=4, after_auth_epoch=5,
+            revoked_sessions=1, audit_reference="synthetic-transition-audit",
+        )
+        events = []
+        result = self.decide(commit_suspension=lambda *args: fabricated,
+                             record_audit=events.append)
+        self.assertFalse(result.permitted)
+        self.assertEqual(result.reason, SuspensionReason.EVIDENCE_UNAVAILABLE)
+        self.assertFalse(any(event.outcome is AuditOutcome.SUCCEEDED
+                             for event in events))
+        self.assertEqual(events[-1].reason_code, "evidence_unavailable")
+
+    def test_13_atomic_audit_failure_leaves_no_effect_or_success_claim(self):
+        self.journal.fail_audit = True
+        result = self.decide()
+        self.assertFalse(result.permitted)
+        self.assertEqual(result.reason, SuspensionReason.COMMIT_CONFLICT)
+        self.assertEqual(self.journal.records, [])
+        self.assertEqual(self.journal.audit, [])
+        self.assertEqual((self.account.state, self.account.version), ("active", 3))
+        self.assertFalse(any(event.event_type == "account_state.transition"
+                             for event in self.audit))
 
 
 if __name__ == "__main__":
