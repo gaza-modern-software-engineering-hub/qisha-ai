@@ -1,0 +1,16 @@
+{
+  "privacy_level": "L2",
+  "data_kind": "SYNTHETIC",
+  "source": "independently_authored_for_f05_02",
+  "rule_id": "BR-022",
+  "inputs": {
+    "eligible_count": 8,
+    "paired_count": 3
+  },
+  "expected": {
+    "pair_coverage": {
+      "exact": "75/2",
+      "unit": "%"
+    }
+  }
+}
