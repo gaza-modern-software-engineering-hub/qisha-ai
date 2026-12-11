@@ -28,7 +28,8 @@ jobs:
   synthetic-fixture-boundary:
     name: F05-02 synthetic fixture boundary
     needs: local-only-path-policy
-    # Ahmed sets the approved SHA after independent privacy review of that commit.
+    # The Product Owner sets the repository variable after independent privacy review of the exact SHA.
+    # Required human review decisions are recorded separately from this dispatch condition.
     if: ${{ github.event_name == 'workflow_dispatch' && vars.QISHA_F05_02_APPROVED_SHA == github.sha }}
     runs-on: ubuntu-latest
     steps:

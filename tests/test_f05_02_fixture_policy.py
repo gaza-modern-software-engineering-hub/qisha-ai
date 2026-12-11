@@ -66,7 +66,8 @@ class FixturePolicyTests(unittest.TestCase):
         self.assertEqual(fixture['data_kind'], 'SYNTHETIC')
         self.assertEqual(fixture['source'], 'independently_authored_for_f05_02')
         self.assertEqual(fixture['rule_id'], 'BR-022')
-        # BR-022 pair coverage is 100 × K/E. The fictional inputs are 3 pairs out of 8.
+        # BR-022 pair coverage (AC-120 arithmetic only) is 100 × K/E.
+        # The fictional inputs are 3 pairs out of 8.
         inputs = fixture['inputs']
         self.assertEqual(inputs, {'eligible_count': 8, 'paired_count': 3})
         coverage = fixture['expected']['pair_coverage']
