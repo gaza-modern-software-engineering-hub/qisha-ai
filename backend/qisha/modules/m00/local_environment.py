@@ -1,4 +1,5 @@
-"""F05-09 local-only validation. No persistence, services or module dependencies."""
+"""Validation for local L2 environments and synthetic CI fixtures."""
+from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,7 @@ import tomllib
 
 
 FIXTURE_PATH = 'tests/fixtures/f05_09/l2_synthetic.json'
+CI_FIXTURE_PATH = 'tests/fixtures/f05_02/l2_measurement_contract.json'
 
 
 class PolicyError(ValueError):
@@ -138,6 +140,41 @@ def checked_path(repository, relative, *, regular_file):
         else:
             require(stat.S_ISDIR(info.st_mode) and not current.is_mount())
     return current
+
+
+def load_ci_fixture(repository, relative_path):
+    """Read the approved BR-022 contract fixture from a stable, trusted checkout."""
+    require(type(relative_path) is str and relative_path == CI_FIXTURE_PATH)
+    try:
+        root = Path(repository)
+        info = root.lstat()
+        require(stat.S_ISDIR(info.st_mode))
+        require(not (getattr(info, 'st_file_attributes', 0)
+                     & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+        path = checked_path(root.resolve(strict=True), relative_path, regular_file=True)
+        fixture = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_object)
+    except (OSError, RuntimeError, ValueError):
+        raise PolicyError() from None
+    exact_fields(fixture, ('privacy_level', 'data_kind', 'source', 'rule_id', 'inputs', 'expected'))
+    require(fixture.get('privacy_level') == 'L2' and fixture.get('data_kind') == 'SYNTHETIC')
+    require(fixture['source'] == 'independently_authored_for_f05_02' and fixture['rule_id'] == 'BR-022')
+
+    inputs = fixture['inputs']
+    exact_fields(inputs, ('eligible_count', 'paired_count'))
+    eligible = inputs['eligible_count']
+    paired = inputs['paired_count']
+    require(type(eligible) is int and type(paired) is int and eligible > 0 and 0 <= paired <= eligible)
+
+    expected = fixture['expected']
+    exact_fields(expected, ('pair_coverage',))
+    coverage = expected['pair_coverage']
+    exact_fields(coverage, ('exact', 'unit'))
+    try:
+        exact = str(Fraction(100 * paired, eligible))
+    except ValueError:
+        raise PolicyError() from None
+    require(coverage['exact'] == exact and coverage['unit'] == '%')
+    return fixture
 
 
 def check_repository(root, profile):

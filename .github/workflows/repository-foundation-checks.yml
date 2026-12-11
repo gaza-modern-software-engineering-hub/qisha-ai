@@ -24,3 +24,28 @@ jobs:
       - name: Report non-executed gates
         run: |
           echo "Bootstrap only: no app, full governance, specification, model, deployment or comprehensive secret scan verified."
+
+  synthetic-fixture-boundary:
+    name: F05-02 synthetic fixture boundary
+    needs: local-only-path-policy
+    # The Product Owner sets the repository variable after independent privacy review of the exact SHA.
+    # Required human review decisions are recorded separately from this dispatch condition.
+    if: ${{ github.event_name == 'workflow_dispatch' && vars.QISHA_F05_02_APPROVED_SHA == github.sha }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4 ref, 2026-12-01
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the approved fixture is a tracked regular file
+        shell: bash
+        run: |
+          fixture=tests/fixtures/f05_02/l2_measurement_contract.json
+          entry="$(git ls-files --stage --error-unmatch -- "$fixture")"
+          [[ "$entry" == "100644 "* && -f "$fixture" && ! -L "$fixture" ]]
+          git diff --quiet HEAD -- "$fixture"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.10'
+      - name: Test the independently authored L2 synthetic fixture boundary
+        run: python -B -m unittest discover -s tests -p 'test_f05_02_fixture_policy.py' -v
