@@ -8,6 +8,7 @@ from pathlib import Path
 
 
 DATABASE = "qisha_f05_03_test"
+CLUSTER = "qisha_f05_03_disposable"
 TENANT_A = "f0503000-0000-4000-8000-00000000000a"
 TENANT_B = "f0503000-0000-4000-8000-00000000000b"
 COHORT = "f0503000-0000-4000-8000-000000000010"
@@ -26,20 +27,30 @@ class PostgresIsolationTests(unittest.TestCase):
         if not psql or not Path(psql).is_file():
             raise RuntimeError("BLOCKED: set QISHA_F05_03_PSQL to the full psql.exe path")
         cls.psql = psql
-        cls.port = os.getenv("QISHA_F05_03_PORT", "5432")
-        if not cls.port.isascii() or not cls.port.isdecimal() or not 1 <= int(cls.port) <= 65535:
-            raise RuntimeError("BLOCKED: invalid PostgreSQL test port")
-        ready = cls.query(ADMIN, "SELECT current_database(), inet_server_addr();")
-        if ready.returncode or ready.stdout.splitlines() != [f"{DATABASE}|127.0.0.1"]:
-            raise RuntimeError("BLOCKED: cannot authenticate to the dedicated loopback test database")
+        cls.port = os.getenv("QISHA_F05_03_PORT", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", cls.port) or not 1 <= int(cls.port) <= 65535 or cls.port == "5432":
+            raise RuntimeError("BLOCKED: set QISHA_F05_03_PORT to the dedicated nondefault port")
+        system_id = os.getenv("QISHA_F05_03_SYSTEM_ID", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", system_id):
+            raise RuntimeError("BLOCKED: set QISHA_F05_03_SYSTEM_ID from the fresh cluster's pg_controldata")
+        passfile = Path(os.getenv("PGPASSFILE", ""))
+        if not passfile.is_absolute() or not passfile.is_file():
+            raise RuntimeError("BLOCKED: set PGPASSFILE to the private run-specific password file")
+        cls.passfile = passfile.resolve()
+        if cls.passfile.is_relative_to(Path(__file__).resolve().parents[1]):
+            raise RuntimeError("BLOCKED: keep the disposable password file outside the checkout")
+        ready = cls.query(ADMIN, """
+            SELECT current_database(), inet_server_addr(), current_setting('cluster_name'), system_identifier
+            FROM pg_control_system();
+        """)
+        if ready.returncode or ready.stdout.splitlines() != [f"{DATABASE}|127.0.0.1|{CLUSTER}|{system_id}"]:
+            raise RuntimeError("BLOCKED: cannot verify the dedicated loopback test cluster identity")
 
     @classmethod
     def query(cls, role, sql):
-        # Keep credentials in the standard local password file or PGPASSFILE.
+        # Use only the run-specific password file and explicit endpoint parameters.
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PG")}
-        env.update(PGCONNECT_TIMEOUT="5", PGCLIENTENCODING="UTF8")
-        if os.getenv("PGPASSFILE"):
-            env["PGPASSFILE"] = os.environ["PGPASSFILE"]
+        env.update(PGCONNECT_TIMEOUT="5", PGCLIENTENCODING="UTF8", PGPASSFILE=str(cls.passfile))
         return subprocess.run(
             [cls.psql, "-X", "-w", "-qAt", "-h", "127.0.0.1", "-p", cls.port,
              "-U", role, "-d", DATABASE, "-v", "ON_ERROR_STOP=1",
@@ -160,7 +171,7 @@ class PostgresIsolationTests(unittest.TestCase):
 
     def check_worker_completion(self, *, expire):
         self.seed()
-        # This fixture operation must issue the proof through the real dispatcher.
+        # The privileged fixture issues the proof through the local claim function.
         self.rows(ADMIN, "SELECT f05_03_test.claim_worker_lease();")
         sql = f"""
             BEGIN;

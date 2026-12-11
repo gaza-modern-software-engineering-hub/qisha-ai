@@ -1,4 +1,14 @@
 -- Test-only adapters and newly authored L2 SYNTHETIC data. Apply with the schema.
+DO $$
+BEGIN
+    IF current_setting('cluster_name') <> 'qisha_f05_03_disposable'
+       OR current_database() <> 'qisha_f05_03_test'
+       OR inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet THEN
+        RAISE EXCEPTION 'Use a fresh F05-03 disposable loopback cluster';
+    END IF;
+END;
+$$;
+
 CREATE SCHEMA f05_03_test;
 REVOKE ALL ON SCHEMA f05_03_test FROM PUBLIC;
 

@@ -1,9 +1,10 @@
 -- Require the final lease check in the standalone COMMIT command.
 DO $$
 BEGIN
-    IF current_database() <> 'qisha_f05_03_test'
+    IF current_setting('cluster_name') <> 'qisha_f05_03_disposable'
+       OR current_database() <> 'qisha_f05_03_test'
        OR inet_server_addr() IS DISTINCT FROM '127.0.0.1'::inet THEN
-        RAISE EXCEPTION 'Use the dedicated F05-03 loopback database';
+        RAISE EXCEPTION 'Use a fresh F05-03 disposable loopback cluster';
     END IF;
 END;
 $$;

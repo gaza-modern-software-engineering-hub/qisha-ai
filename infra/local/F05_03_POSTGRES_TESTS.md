@@ -1,170 +1,203 @@
-# F05-03 local PostgreSQL Red tests
+# F05-03 local PostgreSQL verification
 
-Amal owns the backend work. The suite covers the database portion of TP-024,
-TP-120 and TP-190 and the worker lease-expiry case. It uses newly authored L2
-SYNTHETIC identifiers and labels. Use only a disposable PostgreSQL database on
-loopback. The initial Red ran on December 11, 2026 and reported six missing-schema assertions. Green database execution status: **NOT RUN**.
+This BL-024 exercise uses newly authored L2 SYNTHETIC fixtures and Python's
+standard library. Run it serially against a fresh, disposable PostgreSQL
+cluster reachable only on IPv4 loopback. Fixture resets truncate the exercise
+tables. Create a new cluster for each verification session and keep its data,
+credentials and logs outside the checkout.
 
-## PostgreSQL and credentials
+## Prepare an isolated cluster
 
-Open PowerShell in the root of the `qisha-ai-f05-03` checkout. The commands assume
-port 5432. Change `$port` to the port selected in your local installer if needed.
-Use the installed PostgreSQL `bin` directory when prompted, for example
-`C:\Program Files\PostgreSQL\18\bin`. The suite uses the installed `psql` and
-Python's standard library.
+Open a fresh PowerShell session at the repository root. Select the absolute paths
+to the Python executable and the PostgreSQL binary directory. Use already
+authorized binaries and a new private scratch directory outside the checkout.
+Pick an unused port other than 5432. Use a foreground terminal to run these setup
+commands. The server runs as a temporary process owned by the current user.
 
 ```powershell
-$pgBin = Read-Host 'Full path to the installed PostgreSQL bin directory'
-$port = '5432'
+$python = Read-Host 'Absolute path to the Python executable'
+$pgBin = Read-Host 'Absolute path to the PostgreSQL bin directory'
+$port = Read-Host 'Unused loopback port other than 5432'
+if ($port -notmatch '^[1-9][0-9]{0,4}$' -or [int]$port -gt 65535 -or $port -eq '5432') {
+    throw 'Choose an unused nondefault port.'
+}
+$runDir = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ('qisha-f05-03-' + [guid]::NewGuid())))
+$checkoutPrefix = (Get-Location).Path.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+if ($runDir.StartsWith($checkoutPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Choose a private temporary directory outside the checkout.'
+}
+New-Item -ItemType Directory -Path $runDir -ErrorAction Stop | Out-Null
+$dataDir = Join-Path $runDir 'pgdata'
+$initPassword = Join-Path $runDir 'init-password.txt'
 $psql = Join-Path $pgBin 'psql.exe'
-if (-not (Test-Path -LiteralPath $psql -PathType Leaf)) { throw 'STOP: psql.exe is missing.' }
-& (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p $port -U postgres -d postgres
-if ($LASTEXITCODE -ne 0) { throw 'STOP: PostgreSQL is not ready.' }
-& $psql -X -W -h 127.0.0.1 -p $port -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'SELECT current_database(), inet_server_addr();'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: check the local administrator login.' }
+$pgCtl = Join-Path $pgBin 'pg_ctl.exe'
+Get-ChildItem Env: | Where-Object Name -Like 'PG*' | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+$env:PGPASSFILE = Join-Path $runDir 'pgpass.conf'
+$env:PGCONNECT_TIMEOUT = '5'
+$env:LC_ALL = 'C'
+& $python -VV
+& $psql --version
 ```
 
-Expect `accepting connections`, then a row for `postgres` at `127.0.0.1`.
-Create the dedicated empty test database once with the same local administrator.
-If that name already exists, verify it is your disposable F05-03 database before
-using it.
+Use a private editor to create `$initPassword` containing one new disposable
+administrator password and `$env:PGPASSFILE` in libpq password-file format.
+Add exact entries for host `127.0.0.1`, the chosen port, user `postgres`, and
+databases `postgres` and `qisha_f05_03_test`. Use the same fresh password in
+both entries. Keep those files private and avoid printing passwords in commands
+or transcripts.
 
 ```powershell
-& (Join-Path $pgBin 'createdb.exe') -W -h 127.0.0.1 -p $port -U postgres qisha_f05_03_test
-if ($LASTEXITCODE -ne 0) { throw 'STOP: check creation of the dedicated test database.' }
+& (Join-Path $pgBin 'initdb.exe') -D $dataDir -U postgres --auth=scram-sha-256 "--pwfile=$initPassword" --encoding=UTF8 --no-locale
+if ($LASTEXITCODE -ne 0) { throw 'Cluster initialization failed.' }
+Remove-Item -LiteralPath $initPassword
+$control = & (Join-Path $pgBin 'pg_controldata.exe') $dataDir
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the new cluster identity.' }
+$systemIdLine = $control | Select-String '^Database system identifier:\s+([0-9]+)\s*$'
+if ($null -eq $systemIdLine) { throw 'Could not find the new cluster system identifier.' }
+$systemId = $systemIdLine.Matches[0].Groups[1].Value
+& $pgCtl -D $dataDir -l (Join-Path $runDir 'postgres.log') -w start -o "-h 127.0.0.1 -p $port -c cluster_name=qisha_f05_03_disposable"
+if ($LASTEXITCODE -ne 0) { throw 'Disposable cluster startup failed.' }
+
+$connection = @('-X', '-w', '-h', '127.0.0.1', '-p', $port, '-U', 'postgres', '-v', 'ON_ERROR_STOP=1')
+$identity = & $psql @connection -d postgres -Atc "SELECT system_identifier, current_setting('cluster_name'), inet_server_addr(), inet_server_port() FROM pg_control_system();"
+if ($LASTEXITCODE -ne 0 -or $identity -cne "$systemId|qisha_f05_03_disposable|127.0.0.1|$port") {
+    throw 'Disposable cluster identity did not match. Stop setup.'
+}
+& (Join-Path $pgBin 'createdb.exe') -w -h 127.0.0.1 -p $port -U postgres qisha_f05_03_test
+if ($LASTEXITCODE -ne 0) { throw 'Disposable database creation failed.' }
+& $psql @connection -d qisha_f05_03_test -Atc 'SELECT version();'
+if ($LASTEXITCODE -ne 0) { throw 'Could not record the server version.' }
+& $psql @connection -d qisha_f05_03_test -1 -f infra/local/001_f05_03.sql -f infra/local/002_f05_03_fixtures.sql -f infra/local/003_f05_03_commit_fence.sql
+if ($LASTEXITCODE -ne 0) { throw 'Disposable schema setup failed.' }
+foreach ($role in @('qisha_app', 'qisha_worker')) {
+    & $psql @connection -d qisha_f05_03_test -c "\password $role"
+    if ($LASTEXITCODE -ne 0) { throw "Could not set the disposable password for $role." }
+}
 ```
 
-For unattended test subprocesses, put the local `postgres` password in your
-private `%APPDATA%\postgresql\pgpass.conf`, or point `PGPASSFILE` at a private
-file outside the workspace. Use a database-specific entry in the PostgreSQL
-password-file format `host:port:database:user:password`. The initial run requires
-only the `postgres` entry. When the runtime roles are implemented, add individual
-entries for `qisha_app` and `qisha_worker` using local passwords. Keep real
-passwords out of commands, logs and repository files.
+Add exact `qisha_f05_03_test` entries for `qisha_app` and `qisha_worker` to the
+same private password file using the newly chosen passwords. SQL setup requires
+the dedicated cluster name, database name and IPv4 loopback. Each SQL file
+checks that boundary, and the suite checks the system identifier obtained from
+the new data directory before any fixture reset. Runtime roles are cluster-wide.
+Use the atomic setup above only on a freshly initialized cluster reserved
+entirely for this exercise.
 
-## Historical first Red run
+## Verification and cleanup
 
-The initial six-test run used the commands below before schema application. The authentication check
-here confirms the password file works for the exact database and records no
-password. Run the targeted test suite and keep the transcript in the sibling
-`Logs` folder.
+Run from the same terminal. Keep any transcript in the private run directory.
+Capture each native exit code immediately. Ordinary discovery leaves the 11
+database tests skipped unless the opt-in is set.
 
 ```powershell
-& $psql -X -w -h 127.0.0.1 -p $port -U postgres -d qisha_f05_03_test -v ON_ERROR_STOP=1 -Atc 'SELECT current_database(), inet_server_addr();'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: check the test database and PostgreSQL password file.' }
 $env:QISHA_F05_03_TEST = '1'
 $env:QISHA_F05_03_PSQL = $psql
 $env:QISHA_F05_03_PORT = $port
-$interpreter = 'C:\Users\sa\AppData\Local\Programs\Python\Python314\python.exe'
-$log = Join-Path (Resolve-Path -LiteralPath '..\Logs') ('QISHA-f05-03-red-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-& $interpreter -B -m unittest discover -s tests -p 'test_f05_03_postgres.py' -v 2>&1 | Tee-Object -FilePath $log
-$testExit = $LASTEXITCODE
-"Exit code: $testExit" | Tee-Object -FilePath $log -Append
-"Log: $log"
+$env:QISHA_F05_03_SYSTEM_ID = $systemId
+
+& $python -B -m unittest discover -s tests -p 'test_f05_03_postgres.py' -v
+"Targeted exit: $LASTEXITCODE"
+& $python -B -m unittest discover -s tests -v
+"Regression exit: $LASTEXITCODE"
 ```
 
-Expect the authentication query to print `qisha_f05_03_test|127.0.0.1`. On the
-empty database the six planned test methods fail at the schema assertion with
-`F05-03 RED: tenant/job schema and protected context resolver are required`.
-Expect exit code 1. A `BLOCKED` error, another failure reason, or skips require
-checking the log before recording Red. Use the Green procedure below for the database behavior assertions. Ordinary test discovery
-skips this suite unless `QISHA_F05_03_TEST=1` is set.
-
-## Implemented local interfaces
-
-These signatures serve the first integration slice. Keep fixture
-operations in the disposable database and connect them to the real authority
-paths. The schema assertion requires `core.program`, `core.cohort`, `core.job`
-and `app.current_tenant()`. The first cases use `core.cohort` columns
-`tenant_id`, `id`, `program_id`, `cohort_code` and `core.job` columns `tenant_id`,
-`id`, `state`, `lease_expires_at`.
-
-- `f05_03_test.reset_fixture()` is a privileged test-only operation. Seed both
-  tenants with the colliding cohort and job IDs from the test and a common
-  program ID, plus `FOREIGN_PROGRAM` in B only. Give the cohorts distinct codes
-  `L2-A` and `L2-B`, start both jobs in `ready` and issue two session proofs
-  through the test authentication setup so `app.bind_session(text)` binds the
-  verified tenant for the current transaction. An unbound read returns no rows.
-- `f05_03_test.claim_worker_lease()` uses the real dispatcher to issue the test
-  proof `l2-worker-lease` for A's job and the worker identity with a 12-second
-  expiry. The test opens a direct worker session, calls
-  `app.bind_worker_lease(text)` and stages the cohort change in its transaction.
-  `app.complete_job(uuid)` completes a live job within that same transaction.
-  If the proof expired, completion raises SQLSTATE `42501` so the staged effect
-  rolls back. An independent connection reads the durable cohort and job rows.
-  Run the expiry case without a concurrent reaper so the fixture can assert the
-  job stays `leased` and the matching job in B stays `ready`.
-- Neither runtime login may own the relevant tables or inherit their owner
-  role, be a superuser or have `BYPASSRLS`. The runtime bindings must use verified
-  opaque authority and current transaction state. The privileged fixture runner
-  seeds and observes test state. Each behavior check logs in directly as the
-  relevant runtime role. Connection reuse is exercised with multiple
-  transactions in one physical `psql` session.
-
-## Apply the schema and run Green
-
-Use PowerShell in the `qisha-ai-f05-03` root. If you opened a new terminal, set
-`$pgBin`, `$port` and `$psql` using the PostgreSQL check above. Run the setup once
-on the empty `qisha_f05_03_test` database from Red. The scripts require an IPv4
-loopback connection and use the PostgreSQL administrator for DDL. The three files
-are applied in one transaction. Existing runtime role names stop the setup so
-it never changes an existing role. PostgreSQL roles are cluster-wide.
+The suite includes two lease-expiry waits of roughly 12 seconds. Run module
+boundary checks after the regression suite because a regression temporarily
+writes a boundary probe. The foundation and credential guards inspect the index.
+Local preflight expects a clean worktree for a passing delivery check.
 
 ```powershell
-$psqlTarget = @('-X', '-w', '-h', '127.0.0.1', '-p', $port, '-U', 'postgres', '-d', 'qisha_f05_03_test', '-v', 'ON_ERROR_STOP=1')
-& $psql @psqlTarget -1 -f '.\infra\local\001_f05_03.sql' -f '.\infra\local\002_f05_03_fixtures.sql' -f '.\infra\local\003_f05_03_commit_fence.sql'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: schema application failed; read the PostgreSQL error.' }
-& $psql @psqlTarget -c '\password qisha_app'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: could not set the local application role password.' }
-& $psql @psqlTarget -c '\password qisha_worker'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: could not set the local worker role password.' }
+& $python -B infra/check_module_boundaries.py
+& $python -B infra/check_repository_foundation.py
+& $python -B infra/check_tracked_credentials.py
+& $python -B infra/check_repository_foundation.py --local-preflight
+git diff --check
+git diff --cached --check
+git diff --check origin/main...HEAD
 ```
 
-Expect PostgreSQL DDL status lines and then two password prompts per runtime
-role. Add database-specific entries for `qisha_app` and `qisha_worker` to the
-same private password file as `postgres`, then run the next block. The fixture
-reset replaces the contents of the dedicated test tables during the suite.
+After verification, including on failure, stop only the process associated with
+the freshly created data directory. Confirm shutdown before removing the
+scratch database and private password file. If startup failed, verify the status
+of that directory before cleanup. Retain only the local sanitized evidence
+needed for review. Close the disposable terminal to clear its environment.
 
 ```powershell
-foreach ($role in @('postgres', 'qisha_app', 'qisha_worker')) {
-    & $psql -X -w -h 127.0.0.1 -p $port -U $role -d qisha_f05_03_test -v ON_ERROR_STOP=1 -Atc 'SELECT current_user;'
-    if ($LASTEXITCODE -ne 0) { throw "STOP: check the password file entry for $role." }
-}
-$env:QISHA_F05_03_TEST = '1'
-$env:QISHA_F05_03_PSQL = $psql
-$env:QISHA_F05_03_PORT = $port
-$interpreter = 'C:\Users\sa\AppData\Local\Programs\Python\Python314\python.exe'
-$log = Join-Path (Resolve-Path -LiteralPath '..\Logs') ('QISHA-f05-03-green-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-$previousErrorPreference = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    & $interpreter -B -m unittest discover -s tests -p 'test_f05_03_postgres.py' -v 2>&1 | Tee-Object -FilePath $log
-    $testExit = $LASTEXITCODE
-} finally {
-    $ErrorActionPreference = $previousErrorPreference
-}
-"Exit code: $testExit" | Tee-Object -FilePath $log -Append
-"Log: $log"
+& $pgCtl -D $dataDir -m fast -w stop
+if ($LASTEXITCODE -ne 0) { throw 'Verify that the run-owned server is stopped before deleting files.' }
 ```
 
-Expect eleven tests, `OK`, and exit code `0`. Each expiry test waits roughly
-12 seconds. PowerShell may format `unittest` stderr as `NativeCommandError`.
-Use the test summary and recorded native exit code to determine the result.
-The suite uses one physical `psql` session for the transaction reuse case.
-The worker completes under a row lock. Deferred checks revalidate the lease
-when the standalone COMMIT runs. Send COMMIT as its own SQL command with no
-comments or other statements. Early constraint evaluation and two-phase
-commit are outside the worker protocol and are rejected while effects are
-pending. The check runs at the database commit boundary, before WAL flush.
-Session proofs and the dispatcher fixture are local seams for the synthetic
-exercise. Product login wiring, HTTP, deployment and the full W04 acceptance
-matrix remain unverified.
+## Transaction and acceptance coverage
 
-For a database already used by the initial Green run, keep its existing roles
-and password entries and apply only the additive migration, using the
-`$psqlTarget` from the Green setup above:
+The privileged synthetic fixture issues proofs through the local claim function
+and observes durable state from separate connections. Direct runtime logins
+exercise FORCE RLS and restricted role privileges. The application binding is
+scoped to the physical backend, login and transaction. The worker effect and
+completion share one SQL transaction. The worker completes under a row lock,
+and deferred checks validate its lease during standalone `COMMIT`. Send
+`COMMIT` as its own SQL command without comments. The check uses the current
+client query text at deferred-trigger evaluation, before WAL flush. Early
+constraint evaluation with pending checks is rejected by the exercised protocol.
 
-```powershell
-& $psql @psqlTarget -1 -f '.\infra\local\003_f05_03_commit_fence.sql'
-if ($LASTEXITCODE -ne 0) { throw 'STOP: commit fence migration failed.' }
-```
+| Evidence | Local exercise | Deferred product verification |
+|---|---|---|
+| TP-024 / BL-024 | Two synthetic tenants with colliding IDs. Scoped cohort reads and updates, denied foreign tenant/program writes, and independently observed worker job/effect isolation. | Full authorization and data path coverage across modules and derived artifacts. |
+| TP-120 | The SQL isolation cases exercise parts of ISO-01/02/06. Same-connection commit/rollback reuse (ISO-07), worker job scope (ISO-08), and unbound SQL plus pre-bind revoked proof denial (ISO-11) are narrow local cases. | Real pool and application integration, HTTP error equivalence, search, aggregates, export, storage and audit. |
+| TP-190 | Application to a fresh empty database, a tenant-scoped foreign-key rejection, and representative FORCE RLS / non-owner / non-BYPASSRLS assertions on program, cohort and job. | Snapshot upgrade and rollback rehearsal, all-table coverage and remaining schema invariants. |
+
+AC-208 has limited SQL write-denial evidence. Colliding cohort IDs are database
+proxies for the isolation aspects of AC-209, AC-210 and AC-216. Import
+diagnostics, uniform responses, trainee search and opaque identifier generation
+remain deferred. The composite program FK covers tenant consistency. It does
+not establish the application grants required by AC-301. AC-211, AC-212–215,
+AC-217–219, AC-259, AC-300 and AC-301 retain their existing execution status.
+AC-135 has separate historical synthetic measurement evidence. The worker
+rollback checks do not close import atomicity under TP-133 or AC-275. This review
+changes no product acceptance status.
+
+The local tests cover live completion, lease expiry before completion and before
+commit, failure to complete, rejection of early deferred checks, a superseded
+proof after serial reclaim, and pre-bind session revocation. Generic forged and
+expired application proofs, already-bound revocation, worker withdrawal and
+concurrent reclaim remain unverified. Qualified review must assess driver and
+pool compatibility with the standalone commit protocol, transaction timeouts
+and lock ordering, and real proof transport and log visibility. The privileged
+fixture claim and job RLS policy are local seams. Production capability routing,
+actor and policy reauthorization, audit, heartbeat, reaping, retry and
+idempotent recovery require separate integration. The qualified independent
+human review and applicable two-person rule, including the module owner, remain
+pending.
+
+## Verification evidence
+
+- Historical initial Red: author-reported December 11, 2026 run with six
+  missing-schema failures. The historical run is separate from this procedure.
+- Author-reported Green: PostgreSQL 18.7 and Python 3.14.10. The original Green
+  transcript, exact commands and test counts were unavailable to this review.
+- Independent reference reproduction: **BLOCKED**. The exact PostgreSQL and
+  Python binaries were unavailable locally. Docker CLI was present, with no
+  accessible daemon. No software installation or service changes were made.
+
+### Independent PostgreSQL 17 compatibility run
+
+On 2026-12-11, the review ran against the five-file correction to
+`a7a9eb27a4d4b6f49dab7886ba8a1c3fc873d974` on Windows x64. Python was
+3.14.4 (`C:\Python314\python.exe`) and both psql and the disposable server
+reported PostgreSQL 17.10. The server reported `x86_64-windows`, built with
+`msvc-19.44.35226`. The server used port 4979 and a fresh SCRAM-authenticated
+`initdb` cluster. Setup verified the system identifier before creating the
+database. All three files applied with `ON_ERROR_STOP=1` and `-1`, exit 0.
+
+| Command | Result |
+|---|---|
+| `C:\Python314\python.exe -B -m unittest discover -s tests -p test_f05_03_postgres.py -v` | Exit 0. 11 passed, 0 failed, 0 skipped in 28.580 s. |
+| `C:\Python314\python.exe -B -m unittest discover -s tests -v` | Exit 0. 141 methods in 35.957 s. 133 passed, 0 failed, 8 methods affected by 9 skip reports. Includes all 11 PostgreSQL tests. |
+
+The 9 regression skip reports were 7 for unavailable Windows symlink support
+or privilege (including two profile subtests of one method), one for FIFO
+creation and one for a character device. These skips belong to F05-09.
+The branch regression excludes the separately merged PR #7 changes.
+The temporary server stopped with `pg_ctl -m fast -w stop`, exit 0. Its data
+directory and generated credential files were removed. PostgreSQL 17.10 results
+are compatibility evidence for this local slice. The 18.7 / 3.14.10 reference
+run remains blocked.
