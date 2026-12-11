@@ -47,21 +47,38 @@ class LocalImportStorage:
         return review
 
     def staging(
-        self, *, batch_id, template_version_id, source_sha256, rows, expected_review=None,
+        self, *, batch_id, template_version_id, template_sha256, source_sha256,
+        rows, rows_read, trailing_blanks, expected_review=None,
     ):
         if batch_id != self.batch_id:
             return False
+        if (
+            type(rows) not in (list, tuple)
+            or type(rows_read) is not int or type(trailing_blanks) is not int
+            or trailing_blanks < 0 or rows_read != len(rows) + trailing_blanks
+            or any(
+                type(row) is not dict or any(
+                    type(header) is not str or type(value) is not str
+                    for header, value in row.items()
+                )
+                for row in rows
+            )
+        ):
+            raise ValueError("Invalid staging row contract")
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            if not self._can_stage(template_version_id, source_sha256, expected_review):
+            if not self._can_stage(
+                template_version_id, template_sha256, source_sha256, expected_review,
+            ):
                 self.connection.execute("ROLLBACK")
                 return False
-            self.connection.execute(
-                """UPDATE import_batch SET state = 'staged', source_sha256 = ?
+            updated = self.connection.execute(
+                """UPDATE import_batch SET state = 'staged', source_sha256 = ?,
+                          rows_read = ?, trailing_blanks = ?
                    WHERE tenant_id = ? AND batch_id = ?""",
-                (source_sha256, self.binding["tenant_id"], self.batch_id),
+                (source_sha256, rows_read, trailing_blanks, self.binding["tenant_id"], self.batch_id),
             )
-            self.connection.executemany(
+            inserted = self.connection.executemany(
                 """INSERT INTO source_record (tenant_id, batch_id, row_number, cells)
                    VALUES (?, ?, ?, ?)""",
                 (
@@ -70,6 +87,8 @@ class LocalImportStorage:
                     for number, cells in enumerate(rows, 1)
                 ),
             )
+            if updated.rowcount != 1 or inserted.rowcount != len(rows):
+                raise RuntimeError("Staging effects did not reconcile")
             self.connection.execute("COMMIT")
             return True
         except BaseException:
@@ -77,9 +96,9 @@ class LocalImportStorage:
                 self.connection.execute("ROLLBACK")
             raise
 
-    def _can_stage(self, template_version_id, digest, expected_review):
+    def _can_stage(self, template_version_id, template_sha256, digest, expected_review):
         batch = self.connection.execute(
-            """SELECT template_version_id, requires_review FROM import_batch
+            """SELECT template_version_id, template_sha256, requires_review FROM import_batch
                WHERE tenant_id = :tenant_id AND batch_id = :batch_id
                  AND program_id = :program_id AND cohort_id = :cohort_id
                  AND group_id IS :group_id AND submitter_id = :submitter_id
@@ -89,9 +108,10 @@ class LocalImportStorage:
         ).fetchone()
         if batch is None:
             return False
-        stored_template_version_id, requires_review = batch
+        stored_template_version_id, stored_template_sha256, requires_review = batch
         if (template_version_id != stored_template_version_id
-                or template_version_id != self.binding["template_version_id"]):
+                or template_version_id != self.binding["template_version_id"]
+                or template_sha256 != stored_template_sha256):
             raise TemplateVersionMismatch
         if bool(requires_review) != (expected_review is not None):
             return False

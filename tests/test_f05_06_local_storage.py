@@ -1,4 +1,8 @@
-"""Verify F05-06 against a disposable SQLite file with generated L2 data."""
+"""F05-06 SQLite checks using generated L2 data.
+
+Local evidence for AC-234/264/310 and TP-130 on pre-persistence rejection,
+TP-131 on row reconciliation, and the staging rollback part of AC-275/TP-133.
+"""
 
 import json
 import sqlite3
@@ -11,7 +15,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from test_f05_06_import_gate import (
-    BATCH_ID, COHORT, FEEDBACK, NOW, PROGRAM, PSEUDO_ID, PURPOSE,
+    BATCH_ID, COHORT, FEEDBACK, FIXTURE_LIMITS, NOW, PROGRAM, PSEUDO_ID, PURPOSE,
     REDACTION_REASON, REVIEW_ID, SCORE, TEMPLATE_ID, TENANT, UNKNOWN_HEADER,
     UPLOADER, score_csv,
 )
@@ -19,7 +23,7 @@ from test_f05_06_import_gate import (
 from qisha.modules.m01.contracts import Role
 from qisha.modules.m02.policy import FeatureFlags, Principal, Resource, authorize
 from qisha.modules.m02.ports import StaffAssignmentView
-from qisha.modules.m05.import_gate import upload_file
+from qisha.modules.m05.import_gate import template_content_sha256, upload_file
 from qisha.modules.m05.local_import_storage import LocalImportStorage
 
 
@@ -27,10 +31,11 @@ _SCHEMA = """
 CREATE TABLE import_batch (
     tenant_id TEXT NOT NULL, batch_id TEXT NOT NULL, program_id TEXT NOT NULL,
     cohort_id TEXT NOT NULL, group_id TEXT, submitter_id TEXT NOT NULL,
-    template_version_id TEXT NOT NULL, purpose TEXT NOT NULL,
+    template_version_id TEXT NOT NULL, template_sha256 TEXT NOT NULL, purpose TEXT NOT NULL,
     privacy_level TEXT NOT NULL CHECK (privacy_level = 'L2'),
     requires_review INTEGER NOT NULL DEFAULT 0 CHECK (requires_review IN (0, 1)),
     state TEXT NOT NULL DEFAULT 'awaiting_upload', source_sha256 TEXT,
+    rows_read INTEGER, trailing_blanks INTEGER,
     PRIMARY KEY (tenant_id, batch_id)
 );
 CREATE TABLE redaction_review (
@@ -60,13 +65,6 @@ class LocalImportStorageTests(unittest.TestCase):
         ))
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(_SCHEMA)
-        self.db.execute(
-            """INSERT INTO import_batch (
-                   tenant_id, batch_id, program_id, cohort_id, submitter_id,
-                   template_version_id, purpose, privacy_level
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'L2')""",
-            (TENANT, BATCH_ID, PROGRAM, COHORT, UPLOADER, TEMPLATE_ID, PURPOSE),
-        )
         self.principal = Principal(TENANT, UPLOADER, Role.ME_OFFICER, "synthetic-session", 1)
         self.batch = Resource(
             TENANT, "R10", BATCH_ID, PROGRAM, COHORT, UPLOADER,
@@ -77,12 +75,21 @@ class LocalImportStorageTests(unittest.TestCase):
             purpose=PURPOSE, clock=lambda: NOW,
         )
         self.template = {
+            **FIXTURE_LIMITS,
             "id": TEMPLATE_ID, "status": "approved", "format": "csv",
             "fields": {
                 "pseudo_id": {"classification": "required", "type": "pseudo_id"},
                 "raw_score": {"classification": "required", "type": "decimal"},
             },
         }
+        self.db.execute(
+            """INSERT INTO import_batch (
+                   tenant_id, batch_id, program_id, cohort_id, submitter_id,
+                   template_version_id, template_sha256, purpose, privacy_level
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'L2')""",
+            (TENANT, BATCH_ID, PROGRAM, COHORT, UPLOADER, TEMPLATE_ID,
+             template_content_sha256(self.template), PURPOSE),
+        )
         self.statements = []
         self.db.set_trace_callback(self.statements.append)
 
@@ -101,7 +108,7 @@ class LocalImportStorageTests(unittest.TestCase):
     def _upload(self, body, *, review_ref=None, resolve_review=None):
         return upload_file(
             principal=self.principal, batch=self.batch, template=self.template,
-            purpose=PURPOSE, media_type="text/csv", read_upload=lambda: body,
+            purpose=PURPOSE, media_type="text/csv", read_upload=lambda limit: body[:limit],
             redaction_review_ref=review_ref,
             resolve_review=resolve_review or self.storage.resolve_review,
             authorize_upload=self._authorize, writes=self.storage, as_of=NOW,
@@ -111,7 +118,10 @@ class LocalImportStorageTests(unittest.TestCase):
         self.template["fields"]["feedback_text"] = {
             "classification": "required", "type": "text_redacted",
         }
-        self.db.execute("UPDATE import_batch SET requires_review = 1")
+        self.db.execute(
+            "UPDATE import_batch SET requires_review = 1, template_sha256 = ?",
+            (template_content_sha256(self.template),),
+        )
         self.db.execute(
             """INSERT INTO redaction_review VALUES (
                    ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'VERIFIED', 1, ?, ?, NULL
@@ -183,6 +193,49 @@ class LocalImportStorageTests(unittest.TestCase):
             "SELECT template_version_id" in sql for sql in self.statements[begin:rollback]
         ))
         self._assert_no_staging()
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_changed_template_content_with_same_id_cannot_stage(self):
+        self.template["fields"][UNKNOWN_HEADER] = {"classification": "optional", "type": "code"}
+        before = self.db_path.read_bytes()
+        response = self._upload(score_csv(UNKNOWN_HEADER))
+        self.assertEqual(response["status"], 422)
+        self.assertEqual(
+            response["rejection"]["reasons"][0]["code"], "IMP-REJ-TEMPLATE-MISMATCH",
+        )
+        self._assert_no_staging()
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_staging_reconciles_internal_and_trailing_blank_rows(self):
+        body = f"pseudo_id,raw_score\n{PSEUDO_ID},{SCORE}\n\nSYN-L2-914,0\n\n".encode()
+        self.assertEqual(self._upload(body)["status"], 201)
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            self.assertEqual(
+                reader.execute("SELECT rows_read, trailing_blanks FROM import_batch").fetchone(),
+                (4, 1),
+            )
+            rows = reader.execute("SELECT row_number, cells FROM source_record ORDER BY row_number")
+            self.assertEqual([(number, json.loads(cells)) for number, cells in rows], [
+                (1, {"pseudo_id": PSEUDO_ID, "raw_score": SCORE}),
+                (2, {"pseudo_id": "", "raw_score": ""}),
+                (3, {"pseudo_id": "SYN-L2-914", "raw_score": "0"}),
+            ])
+
+    def test_partial_insert_rolls_back_when_an_effect_is_suppressed(self):
+        self.db.executescript("""
+            CREATE TRIGGER synthetic_skip_second_row BEFORE INSERT ON source_record
+            WHEN NEW.row_number = 2 BEGIN SELECT RAISE(IGNORE); END;
+        """)
+        before = self.db_path.read_bytes()
+        response = self._upload(score_csv() + b"SYN-L2-914,0\n")
+        self.assertEqual(response, {"status": 503, "code": "staging_unavailable"})
+        self.assertIn("ROLLBACK", self.statements)
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            self.assertEqual(reader.execute("SELECT * FROM source_record").fetchall(), [])
+            self.assertEqual(reader.execute(
+                "SELECT state, source_sha256, rows_read, trailing_blanks FROM import_batch",
+            ).fetchall(), [("awaiting_upload", None, None, None)])
+        self.assertFalse(self.db.in_transaction)
         self.assertEqual(self.db_path.read_bytes(), before)
 
     def test_revocation_after_gate_checks_prevents_staging_inside_transaction(self):
