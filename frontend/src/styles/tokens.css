@@ -1,0 +1,71 @@
+:root {
+  /* Color */
+  --color-primary: #2f4a99;
+  --color-primary-dark: #1f3270;
+  --color-accent: #f5c36a;
+  --color-canvas: #f2f3f8;
+  --color-surface: #ffffff;
+  --color-text: #17213d;
+  --color-muted: #55607e;
+  --color-support-1: #c4d3fe;
+  --color-support-2: #dce4ff;
+  --color-on-primary: #ffffff;
+  --color-focus: var(--color-primary-dark);
+  --color-border: var(--color-support-1);
+
+  /* Provisional status colors (not in the supplied palette; pending Figma) */
+  --color-danger: #a4262c;
+  --color-danger-bg: #fbe6e7;
+  --color-success: #1b7a43;
+  --color-success-bg: #e3f4ea;
+  --color-warning-bg: #fdf3df;
+
+  /* Spacing: 4/8px scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 40px;
+  --space-8: 48px;
+
+  /* Radius: cards 12-20px */
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 20px;
+
+  --shadow-card: 0 1px 2px rgb(23 33 61 / 8%), 0 4px 12px rgb(23 33 61 / 6%);
+
+  /* Typography */
+  --font-latin: 'Plus Jakarta Sans Variable', system-ui, sans-serif;
+  --font-arabic: 'Noto Sans Arabic Variable', system-ui, sans-serif;
+  --font-body: var(--font-latin);
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.75rem;
+
+  /* Layout */
+  --control-height: 44px;
+  --content-max: 1200px;
+  --page-gutter: var(--space-4);
+}
+
+:root[lang='ar'] {
+  --font-body: var(--font-arabic);
+}
+
+/* Responsive foundations: 390 (base), 768, 1440 */
+@media (min-width: 768px) {
+  :root {
+    --page-gutter: var(--space-6);
+  }
+}
+
+@media (min-width: 1440px) {
+  :root {
+    --page-gutter: var(--space-8);
+    --content-max: 1360px;
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "app": {
+    "name": "QISHA",
+    "title": "QISHA frontend foundation",
+    "body": "Design tokens, locale direction and UI primitives are ready.",
+    "switchLanguage": "العربية"
+  },
+  "common": { "showPassword": "Show", "hidePassword": "Hide", "loading": "Loading…" },
+  "notFound": {
+    "title": "Page not found",
+    "body": "The page you requested does not exist.",
+    "home": "Back to start"
+  }
+}
