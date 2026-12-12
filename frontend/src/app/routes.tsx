@@ -9,12 +9,18 @@ function Root() {
   return <Outlet />;
 }
 
-// Development-only preview of simulated login states; removed from production builds.
+// Development-only previews (simulated states); removed from production builds.
 const devRoutes: RouteObject[] = import.meta.env.DEV
   ? [
       {
         path: '/dev/login-preview',
         lazy: async () => ({ Component: (await import('../features/login/preview/LoginPreview')).default }),
+      },
+      {
+        path: '/dev/dashboard-preview',
+        lazy: async () => ({
+          Component: (await import('../features/dashboard/preview/DashboardPreview')).default,
+        }),
       },
     ]
   : [];

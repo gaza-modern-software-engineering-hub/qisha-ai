@@ -34,3 +34,34 @@ Phase 02 foundation plus the Phase 03 Login interface. Authentication, API integ
 - Glass is slightly darker (panel base 52%, cards 68%), the card sheen and top-left gradient highlights are softer, KPI tiles are darker, and small gold figures sit on a dark local pill. The panel kicker uses the derived gold tint `#FBE3B0` (`--color-accent-tint`). Reason: contrast of small text on composited glass.
 - Compact desktop heights: the cohort card sits lower and the stage minimum height is 600-620px so axis labels are never covered; the page scrolls naturally below that.
 - The handoff's simulated success screen is not built into the product (no dashboard or session yet).
+
+## Dashboard & navigation (Phase 04)
+
+**Route (development only):** `/dev/dashboard-preview`. It is registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`, so it and its synthetic fixture are not in production builds (`dist` was checked for `dashboard-preview`, `DEV PREVIEW` and the fixture). There is **no production Dashboard route**: no authentication contract is approved, so a protected page must not be exposed. Login behavior is unchanged and is not connected to the Dashboard.
+
+**Shell (`src/components/shell/`)**: `AppShell`, `Sidebar`, `NavigationGroup`, `NavigationItem`, `MobileDrawer`, `TopBar`, `LanguageToggle`, `PageContent`. The sidebar has expanded/collapsed modes (preference stored under `qisha.sidebar.collapsed`), accessible tooltips in the rail, an independently scrolling `<nav>`, and a modal drawer at ≤900px (focus moves in, Tab is trapped, Escape/scrim/close restore focus to the menu button).
+Navigation is grouped Workspace / Intelligence & Analytics / Administration. Only Overview is current; every other entry is an inert `aria-disabled` button labelled "Soon" (spoken as "not available yet"). No destination screens, routes or permissions are invented.
+
+**Dashboard (`src/features/dashboard/`)**: `Dashboard` takes typed props (`dataset`, `filters`, `status`) and has no preview controls. The synthetic dataset is in `fixtures/`; derivation is the pure `model.ts` (`buildDashboardModel`). The Dev panel (Ready/Loading/Empty, simulated loading after a filter change) lives only in `preview/`. The view models are frontend types, not an API contract.
+
+**Corrections to the handoff's calculations**
+
+- Skill gap is clamped at 0 (`max(0, reference − value)`). The handoff produced a negative gap ("−-1") for Program A, Digital tools (78 + 3 = 81 > 80).
+- Known limitation kept: skill values do not vary by period (as in the handoff); only the program changes them.
+- Everything else (128 participants → 112 paired → +24 median → 86% completion at 12 months/all programs) was re-derived and is covered by `model.test.ts`.
+
+**Design deviations**
+
+- Handoff SVG icons are kept exactly (not Lucide), as on Login.
+- Unavailable nav entries carry a small "Soon" pill; sidebar labels are white and the pill/kicker/AI-badge/AI-button have a darker backing for ≥4.5:1 contrast on glass.
+- Arabic brand name is written قِسْها.
+- Foundation `EmptyState`/`LoadingState` are not reused: the dashboard needs the handoff's card-level skeleton and empty styling.
+- Preview controls float in a fixed panel so sticky offsets (8px) match the product shell.
+
+**Final QA (Phase 04)**
+
+- Sidebar scroll fade reduced to 12px with 14px bottom padding, so the last item (Governance) is fully opaque when the nav is scrolled to its end; the active item highlight is lighter-backed so Arabic "Overview" reaches 4.5:1.
+- Verified in Chrome (LTR and RTL): skill-gap fills start at the reading-start edge and the reference marker sits at 80% from that edge; rail tooltips appear and are linked to their item with `aria-describedby` on real Tab focus and close on Escape.
+- Remaining measured contrast note: at 1366x650 an item partly under the nav scroll fade measures 4.3-4.5:1 until scrolled (a scroll affordance, not resting text).
+
+**Remaining limitations (not verified):** real screen readers (VoiceOver/NVDA/JAWS), real touch devices, browsers other than Chromium (Firefox/Safari), true 200% browser zoom (approximated with small viewports), OS-level reduced-motion (forced via Chrome flag), and the preview toast text contrast while it is on screen (short-lived, dark background).

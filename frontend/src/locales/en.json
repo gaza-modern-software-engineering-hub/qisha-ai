@@ -65,5 +65,184 @@
       "skills": ["Analytical thinking", "Communication", "Problem solving", "Leadership", "Digital fluency"],
       "short": ["Analytic", "Comms", "Problem", "Lead", "Digital"]
     }
+  },
+  "shell": {
+    "skip": "Skip to main content",
+    "navLabel": "Main navigation",
+    "openMenu": "Open menu",
+    "closeMenu": "Close menu",
+    "collapse": "Collapse menu",
+    "expand": "Expand menu",
+    "language": "Language",
+    "search": "Search programs, participants…",
+    "notifications": "Notifications",
+    "demoUser": "Demo user",
+    "unavailable": "not available yet",
+    "unavailableBadge": "Soon",
+    "unavailableToast": "Unavailable — this screen is not part of this phase.",
+    "previewToast": "Preview only — nothing is performed.",
+    "groups": {
+      "workspace": "Workspace",
+      "intelligence": "Intelligence & Analytics",
+      "administration": "Administration"
+    },
+    "nav": {
+      "overview": "Overview",
+      "import": "Data Import",
+      "programs": "Training Programs",
+      "participants": "Participants",
+      "assessments": "Assessments",
+      "analytics": "Analytics",
+      "ai": "AI Insights",
+      "passport": "Skill Passport",
+      "reports": "Reports",
+      "governance": "Governance"
+    }
+  },
+  "dashboard": {
+    "title": "QISHA — Dashboard",
+    "kicker": "Overview",
+    "welcome1": "Welcome back,",
+    "welcome2": "here’s the training view",
+    "subtitle": "Descriptive assessment results for the selected programs. All figures are synthetic samples.",
+    "filters": "Dashboard filters",
+    "period": "Period",
+    "program": "Training program",
+    "periods": {
+      "30d": "30 days",
+      "90d": "90 days",
+      "12m": "12 months"
+    },
+    "programs": {
+      "all": "All programs",
+      "p1": "Program A",
+      "p2": "Program B",
+      "p3": "Program C"
+    },
+    "kpi": {
+      "participants": {
+        "title": "Participants",
+        "helper": "Sample enrolment"
+      },
+      "paired": {
+        "title": "Paired assessments",
+        "helper": "Pre and post both recorded"
+      },
+      "median": {
+        "title": "Median score change",
+        "helper": "Post minus pre, in points"
+      },
+      "completion": {
+        "title": "Completion rate",
+        "helper": "Of sample participants"
+      }
+    },
+    "pts": "pts",
+    "sample": "sample",
+    "latest": "Latest cohort",
+    "paired": "With pre and post",
+    "unpaired": "Without both",
+    "cohort": "Cohort",
+    "completed": "Completed",
+    "inProgress": "In progress",
+    "notStarted": "Not started",
+    "done": "completed",
+    "prepost": {
+      "title": "Pre vs post assessment",
+      "subtitle": "Median score per cohort, 0–100 points",
+      "view": "Chart view",
+      "chart": "Chart",
+      "table": "Table",
+      "pre": "Pre-assessment",
+      "post": "Post-assessment",
+      "change": "Change",
+      "legendChange": "Change",
+      "footnote": "Synthetic sample data. Descriptive only; it does not show what caused any change.",
+      "alt": "Paired column chart of synthetic pre and post median scores per cohort.",
+      "cohortLabel": "Cohort {{c}}: pre {{pre}}, post {{post}}, change +{{d}}"
+    },
+    "skills": {
+      "title": "Skill gap",
+      "subtitle": "Current level vs an illustrative reference (80)",
+      "current": "Current level (post median)",
+      "reference": "Illustrative reference level",
+      "gap": "Gap",
+      "footnote": "Synthetic data. The reference level is illustrative, not a defined standard.",
+      "names": {
+        "s1": "Data analysis",
+        "s2": "Communication",
+        "s3": "Leadership",
+        "s4": "Problem solving",
+        "s5": "Digital tools",
+        "s6": "Project management"
+      },
+      "rowLabel": "{{name}}: {{value}} of {{ref}}, gap {{gap}}"
+    },
+    "progress": {
+      "title": "Training progress",
+      "subtitle": "Participants by status per program",
+      "rowLabel": "{{name}}: completed {{c}}, in progress {{i}}, not started {{n}}"
+    },
+    "activity": {
+      "title": "Recent activity",
+      "subtitle": "Sample entries, not real events",
+      "items": {
+        "a1": "Pre-assessment batch staged for review",
+        "a2": "Post-assessment results added for Cohort F",
+        "a3": "Program B schedule updated",
+        "a4": "12 participants added to Program C",
+        "a5": "Quarterly summary draft created"
+      },
+      "areas": {
+        "a1": "Data Import · preview",
+        "a2": "Assessments",
+        "a3": "Training Programs",
+        "a4": "Participants",
+        "a5": "Reports"
+      },
+      "times": {
+        "a1": "12 min",
+        "a2": "2 h",
+        "a3": "5 h",
+        "a4": "Yesterday",
+        "a5": "2 days"
+      }
+    },
+    "ai": {
+      "title": "AI Insights",
+      "badge": "Illustrative placeholder",
+      "text": "This space is reserved for future AI-assisted insights. Nothing is being analysed here, and no predictions or recommendations are shown.",
+      "button": "Not available in this preview"
+    },
+    "quick": {
+      "title": "Quick actions",
+      "subtitle": "Previews only, no action is performed",
+      "items": {
+        "import": {
+          "title": "Import data",
+          "hint": "Stage a file"
+        },
+        "programs": {
+          "title": "Add program",
+          "hint": "Set up training"
+        },
+        "assessments": {
+          "title": "Record assessment",
+          "hint": "Pre or post"
+        },
+        "reports": {
+          "title": "Create report",
+          "hint": "Summary draft"
+        }
+      }
+    },
+    "states": {
+      "empty": "No data for this selection",
+      "emptyHint": "Try another period or program.",
+      "reset": "Reset filters",
+      "loading": "Loading dashboard data"
+    },
+    "kpiLabel": "{{title}}: {{detail}}",
+    "previewNote": "Synthetic preview. Navigation entries are proposals."
   }
 }
