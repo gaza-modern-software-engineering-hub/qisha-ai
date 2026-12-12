@@ -1,13 +1,16 @@
 import { NAVIGATION, type NavigationGroupConfig, type NavId } from '../components/shell/navigation';
 
 /**
- * Development-preview navigation only. Marks the two implemented preview screens as available and maps
- * them to the `/dev/*` routes. Imported solely by preview modules, so it is excluded from production builds.
- * It defines no production route and no authentication.
+ * Development-preview navigation only. Marks the four implemented preview destinations as available
+ * (Overview, Data Import, Training Programs, Participants) and maps them to `/dev/*` routes. Program Details
+ * and Participant Profile are reached from within those previews. Imported solely by preview modules, so it
+ * is excluded from production builds. It defines no production route and no authentication.
  */
 export const DEV_ROUTES: Partial<Record<NavId, string>> = {
   overview: '/dev/dashboard-preview',
   import: '/dev/data-import-preview',
+  programs: '/dev/training-preview/programs',
+  participants: '/dev/training-preview/participants',
 };
 
 export const DEV_NAVIGATION: NavigationGroupConfig[] = NAVIGATION.map((group) => ({

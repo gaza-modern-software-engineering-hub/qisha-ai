@@ -1,4 +1,4 @@
-Phase 02 foundation plus the Phase 03 Login interface. Authentication, API integration, Dashboard and any session handling are not implemented.
+Phase 02 foundation, Phase 03 Login, and development-only previews of the Dashboard (04), Smart Data Import (05) and Training Programs & Participants (06). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
 
 ## Prerequisites
 
@@ -70,9 +70,19 @@ Navigation is grouped Workspace / Intelligence & Analytics / Administration. Onl
 
 Six-step wizard in `src/features/data-import/` (Upload → Preview → Mapping → Validation → Review → Summary), built from the approved handoff. Typed reducer in `wizard.ts`; synthetic fixture in `fixtures/`; presentation in `steps/`, `parts/`, `ImportWizard.tsx`.
 
-- **Preview route (development only):** `http://127.0.0.1:5173/dev/data-import-preview` (`npm run dev`). Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds (verified by grepping `dist`). `src/app/devNavigation.ts` enables Overview ⇄ Data Import navigation between the two dev previews only; `AppShell` gained an optional `onNavigate` prop and defines no production routes.
+- **Preview route (development only):** `http://127.0.0.1:5173/dev/data-import-preview` (`npm run dev`). Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds (verified by grepping `dist`). `src/app/devNavigation.ts` enables navigation between the dev previews (since Phase 06: Overview, Data Import, Training Programs, Participants); `AppShell` gained an optional `onNavigate` prop and defines no production routes.
 - **Everything is simulated.** No file is read, parsed, uploaded, stored or sent (dropped files are ignored; the sample fixture is used), no network, no persistence, no auth. Formats, destination fields, validation rules, required fields, duplicate/partial-import and retry policies are illustrative and pending backend confirmation. The template download is a disabled placeholder.
 - **State rules:** selecting or removing a file resets the wizard; any mapping change clears the confirmation, resets filters and requires re-passing Validation/Review (`maxStep` capped at 3). Counts come from one source: 200 rows × 8 columns, mapping 6/8, validation 182/12/6, simulated run 197/200 = 98.5%, simulated retry 200/200 = 100%. Failed rows 73–75 are a simulated interruption, not validation findings.
 - **Preview-only controls** (Ready/Loading/Empty/Clean/Failure) live in the floating dev panel, outside the reusable wizard, which receives the condition as a prop.
 - **Deviations from the handoff:** stat numbers are static (no count-up); handoff short i18n keys kept under `dataImport.*`; nav entries enabled only in dev previews.
 - **Not verified:** real screen readers, real touch devices, Firefox/Safari, true 200% zoom, OS-level reduced motion (forced via Chrome flag).
+
+## Phase 06 — Training Programs & Participants (development preview)
+
+Four views ported from the design handoff: Programs overview, Program details, Participants overview and Participant profile (`src/features/training/`).
+
+- Preview URLs (dev server only): `/dev/training-preview/programs`, `/programs/:programId`, `/participants`, `/participants/:participantId`. The dev sidebar links Overview, Data Import, Training Programs and Participants to each other.
+- All data is a synthetic fixture (`fixtures/syntheticTraining.ts`: 6 programs, 24 participants, 28 enrollments). Routes, fixtures and the dev state panel are excluded from production builds.
+- Everything is a proposal, not backend-confirmed. No create/edit/export/enrollment/persistence, no AI predictions, no Skill Passport; those actions are visible but unavailable (`aria-disabled`).
+- Assessment values are shown side by side with a non-causal disclaimer. A missing post score is "not recorded", never 0.
+- Limitations: not verified with screen readers, real touch devices, Firefox/Safari, 200% zoom or OS-level reduced motion.

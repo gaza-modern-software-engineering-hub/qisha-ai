@@ -17,6 +17,30 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         lazy: async () => ({ Component: (await import('../features/login/preview/LoginPreview')).default }),
       },
       {
+        path: '/dev/training-preview/programs',
+        lazy: async () => ({
+          Component: (await import('../features/training/preview/TrainingPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/training-preview/programs/:programId',
+        lazy: async () => ({
+          Component: (await import('../features/training/preview/TrainingPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/training-preview/participants',
+        lazy: async () => ({
+          Component: (await import('../features/training/preview/TrainingPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/training-preview/participants/:participantId',
+        lazy: async () => ({
+          Component: (await import('../features/training/preview/TrainingPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

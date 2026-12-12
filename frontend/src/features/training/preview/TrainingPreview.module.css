@@ -1,0 +1,50 @@
+/* Development preview controls only; never part of the product UI. Floats so layout matches production. */
+.panel {
+  position: fixed;
+  inset-block-end: 12px;
+  inset-inline-end: 12px;
+  z-index: 250;
+  display: grid;
+  gap: 6px;
+  max-inline-size: 260px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--color-text);
+  color: var(--color-support-2);
+  font:
+    12px/1.4 'Plus Jakarta Sans Variable',
+    sans-serif;
+  direction: ltr;
+  text-align: left;
+  box-shadow: 0 12px 28px -12px rgb(23 33 61 / 70%);
+}
+
+.panel b {
+  color: var(--color-accent);
+}
+
+.panel div {
+  display: flex;
+  gap: 4px;
+}
+
+.panel button {
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 8%);
+  color: var(--color-support-2);
+  font: inherit;
+  font-weight: 600;
+  text-transform: capitalize;
+  cursor: pointer;
+}
+
+.panel button[aria-pressed='true'] {
+  background: var(--color-accent);
+  color: var(--color-text);
+}
+
+.panel :focus-visible {
+  outline: 2px solid #fff;
+}
