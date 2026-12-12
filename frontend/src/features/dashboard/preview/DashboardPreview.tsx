@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router';
+import { DEV_NAVIGATION, DEV_ROUTES } from '../../../app/devNavigation';
 import { AppShell } from '../../../components/shell/AppShell';
+import type { NavId } from '../../../components/shell/navigation';
 import { PageContent } from '../../../components/shell/PageContent';
 import { useShell } from '../../../components/shell/ShellContext';
 import { TopBarIconButton, UserChip } from '../../../components/shell/TopBar';
@@ -78,8 +81,18 @@ function PreviewBody() {
 /** Development-only route (/dev/dashboard-preview). Not available in production builds. */
 export default function DashboardPreview() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const onNavigate = (id: NavId) => {
+    const to = DEV_ROUTES[id];
+    if (to) void navigate(to);
+  };
   return (
-    <AppShell footerNote={t('dashboard.previewNote')} topBarTrailing={<PreviewTopBarControls />}>
+    <AppShell
+      groups={DEV_NAVIGATION}
+      footerNote={t('dashboard.previewNote')}
+      topBarTrailing={<PreviewTopBarControls />}
+      onNavigate={onNavigate}
+    >
       <PreviewBody />
     </AppShell>
   );

@@ -17,6 +17,12 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         lazy: async () => ({ Component: (await import('../features/login/preview/LoginPreview')).default }),
       },
       {
+        path: '/dev/data-import-preview',
+        lazy: async () => ({
+          Component: (await import('../features/data-import/preview/DataImportPreview')).default,
+        }),
+      },
+      {
         path: '/dev/dashboard-preview',
         lazy: async () => ({
           Component: (await import('../features/dashboard/preview/DashboardPreview')).default,

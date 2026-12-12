@@ -4,7 +4,7 @@ import type { Locale } from '../../i18n/i18n';
 import { useLocale } from '../../i18n/useLocale';
 import { useReducedMotion } from '../../features/login/useReducedMotion';
 import { MobileDrawer } from './MobileDrawer';
-import { NAVIGATION, type NavigationGroupConfig, type NavigationItemConfig } from './navigation';
+import { NAVIGATION, type NavId, type NavigationGroupConfig, type NavigationItemConfig } from './navigation';
 import { ShellContext } from './ShellContext';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
@@ -30,6 +30,11 @@ export interface AppShellProps {
   footerNote?: string;
   /** Extra top-bar controls (notifications, user chip, …). */
   topBarTrailing?: ReactNode;
+  /**
+   * Called when an available entry other than the current one is chosen. The shell owns no routes:
+   * the host decides what navigating means (production routes are intentionally not defined yet).
+   */
+  onNavigate?: (id: NavId) => void;
 }
 
 /**
@@ -42,6 +47,7 @@ export function AppShell({
   currentId = 'overview',
   footerNote,
   topBarTrailing,
+  onNavigate,
 }: AppShellProps) {
   const { t } = useTranslation();
   const { setLocale } = useLocale();
@@ -98,6 +104,7 @@ export function AppShell({
 
   const onSelect = (item: NavigationItemConfig) => {
     if (!item.available) notify(t('shell.unavailableToast'));
+    else if (item.id !== currentId) onNavigate?.(item.id);
     closeDrawer();
   };
 

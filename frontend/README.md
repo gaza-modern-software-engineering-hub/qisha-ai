@@ -65,3 +65,14 @@ Navigation is grouped Workspace / Intelligence & Analytics / Administration. Onl
 - Remaining measured contrast note: at 1366x650 an item partly under the nav scroll fade measures 4.3-4.5:1 until scrolled (a scroll affordance, not resting text).
 
 **Remaining limitations (not verified):** real screen readers (VoiceOver/NVDA/JAWS), real touch devices, browsers other than Chromium (Firefox/Safari), true 200% browser zoom (approximated with small viewports), OS-level reduced-motion (forced via Chrome flag), and the preview toast text contrast while it is on screen (short-lived, dark background).
+
+## Smart Data Import (Phase 05)
+
+Six-step wizard in `src/features/data-import/` (Upload → Preview → Mapping → Validation → Review → Summary), built from the approved handoff. Typed reducer in `wizard.ts`; synthetic fixture in `fixtures/`; presentation in `steps/`, `parts/`, `ImportWizard.tsx`.
+
+- **Preview route (development only):** `http://127.0.0.1:5173/dev/data-import-preview` (`npm run dev`). Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds (verified by grepping `dist`). `src/app/devNavigation.ts` enables Overview ⇄ Data Import navigation between the two dev previews only; `AppShell` gained an optional `onNavigate` prop and defines no production routes.
+- **Everything is simulated.** No file is read, parsed, uploaded, stored or sent (dropped files are ignored; the sample fixture is used), no network, no persistence, no auth. Formats, destination fields, validation rules, required fields, duplicate/partial-import and retry policies are illustrative and pending backend confirmation. The template download is a disabled placeholder.
+- **State rules:** selecting or removing a file resets the wizard; any mapping change clears the confirmation, resets filters and requires re-passing Validation/Review (`maxStep` capped at 3). Counts come from one source: 200 rows × 8 columns, mapping 6/8, validation 182/12/6, simulated run 197/200 = 98.5%, simulated retry 200/200 = 100%. Failed rows 73–75 are a simulated interruption, not validation findings.
+- **Preview-only controls** (Ready/Loading/Empty/Clean/Failure) live in the floating dev panel, outside the reusable wizard, which receives the condition as a prop.
+- **Deviations from the handoff:** stat numbers are static (no count-up); handoff short i18n keys kept under `dataImport.*`; nav entries enabled only in dev previews.
+- **Not verified:** real screen readers, real touch devices, Firefox/Safari, true 200% zoom, OS-level reduced motion (forced via Chrome flag).
