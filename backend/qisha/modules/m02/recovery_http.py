@@ -1,0 +1,440 @@
+"""Local L2 HTTP binding for W04-03 recovery request, status and decision.
+
+The caller supplies server-owned account and authority facts. The handler owns
+one process-local ledger and serializes access to it. The audit sink is trusted
+to append or raise before appending. A persistent deployment needs a shared
+transaction for the ledger and audit, plus authoritative fact readers and the
+application's session rate limiter.
+"""
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from hmac import compare_digest, digest
+from http.cookies import CookieError, SimpleCookie
+from re import fullmatch
+from secrets import token_bytes
+from threading import Lock
+from uuid import UUID, uuid4
+
+from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
+from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
+
+from .authority import AuthorityScope, IndependentAuthority, authority_failure
+from .policy import Action, CANONICAL_BUNDLE, Scope
+
+
+_CREATE_CELL = CANONICAL_BUNDLE.cell(Role.ORG_ADMIN, "R02", Action.CREATE)
+_REVIEW_CELL = CANONICAL_BUNDLE.cell(Role.EXPERT_APPROVER, "R02", Action.APPROVE)
+_CREATE_ROUTE = r"/api/v1/users/([^/]+)/recovery-codes"
+_RECEIPT_ROUTE = r"/api/v1/recovery-requests/([^/]+)(/decision)?"
+_SCOPE_FIELDS = ("program_id", "cohort_id", "group_id")
+
+_PROBLEMS = {
+    "unknown_parameter": (400, "Unknown parameter", "معامل غير معروف"),
+    "malformed_request": (400, "Invalid request", "طلب غير صالح"),
+    "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
+    "forbidden": (403, "Forbidden", "غير مسموح"),
+    "csrf_rejected": (403, "Request verification failed", "تعذّر التحقق من الطلب"),
+    "reauth_required": (403, "Reauthentication required", "إعادة المصادقة مطلوبة"),
+    "separation_of_duties": (403, "An alternate reviewer is required", "يتطلب مراجعًا بديلًا"),
+    "not_found": (404, "Not found", "غير موجود"),
+    "state_conflict": (409, "State conflict", "تعارض في الحالة"),
+    "idempotency_key_reused": (409, "Idempotency key reused", "أُعيد استخدام مفتاح التكرار"),
+    "precondition_failed": (412, "Precondition failed", "لم يتحقق الشرط المسبق"),
+    "validation_failed": (422, "Validation failed", "لم يجتز الطلب التحقق"),
+    "precondition_required": (428, "Precondition required", "الشرط المسبق مطلوب"),
+    "rate_limited": (429, "Too many requests", "طلبات كثيرة جدًا"),
+    "unavailable": (503, "Service unavailable", "الخدمة غير متاحة"),
+}
+
+
+@dataclass(frozen=True)
+class AccountBinding:
+    scope: tuple[tuple[str, str], ...]
+    account_version: int
+    auth_epoch: int
+    lineage_ref: str
+    lineage_version: int
+    lineage_time: datetime
+    action: str
+    reason_code: str
+
+    @property
+    def scope_ref(self):
+        return self.scope[-1][1]
+
+
+@dataclass(frozen=True)
+class RecoveryRequest:
+    receipt_id: str
+    tenant_id: str
+    requester_id: str
+    subject_id: str
+    binding: AccountBinding
+    expires_at: datetime
+    version_tag: str
+    state: str = "pending"
+    decision: tuple[str, str | None] | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    authority_ref: str | None = None
+    audit_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class Replay:
+    request_digest: bytes
+    receipt_id: str
+    expires_at: datetime
+
+
+def _uuid(value):
+    try:
+        return str(UUID(value)) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _scope(account):
+    scope = account.get("scope_ref", {})
+    if not isinstance(scope, dict) or set(scope) - set(_SCOPE_FIELDS):
+        return ()
+    fields = tuple(field for field in _SCOPE_FIELDS if field in scope)
+    if not fields or fields != _SCOPE_FIELDS[:len(fields)]:
+        return ()
+    normalized = tuple((field, _uuid(scope[field])) for field in fields)
+    return normalized if all(value is not None for _, value in normalized) else ()
+
+
+def _binding(account, now):
+    scope = _scope(account)
+    versions = (account.get("account_version"), account.get("auth_epoch"))
+    first_activation = account.get("first_activation")
+    never_activated = account.get("never_activated")
+    if not scope or any(type(version) is not int or version < 1 for version in versions):
+        return None
+    if (first_activation is None) == (never_activated is None):
+        return None
+    if first_activation is not None:
+        evidence, action, reason = first_activation, "recovery_code", "lost_access"
+    else:
+        evidence, action, reason = never_activated, "activation_code", "initial_activation"
+    if not isinstance(evidence, dict):
+        return None
+    ref = _uuid(evidence.get("event_id"))
+    version = evidence.get("evidence_version")
+    occurred_at = evidence.get("occurred_at")
+    if (ref is None or type(version) is not int or version < 1
+            or not isinstance(occurred_at, datetime) or occurred_at.utcoffset() is None
+            or occurred_at > now or evidence.get("current", True) is not True):
+        return None
+    return AccountBinding(scope, *versions, ref, version, occurred_at, action, reason)
+
+
+def _etag():
+    return f'"{uuid4()}"'
+
+
+def _session_id(value):
+    cookie = SimpleCookie()
+    try:
+        cookie.load(value)
+    except CookieError:
+        return ""
+    morsel = cookie.get("__Host-qisha_session")
+    return morsel.value if morsel else ""
+
+
+def _problem(code, headers, *, retry_after=None):
+    status, english, arabic = _PROBLEMS[code]
+    language = headers.get("accept-language", "ar").lower()
+    body = {
+        "type": f"urn:qisha:problem:{code}",
+        "title": english if language.startswith("en") else arabic,
+        "status": status,
+        "code": code,
+        "request_id": str(uuid4()),
+    }
+    response_headers = {"Content-Type": "application/problem+json", "Cache-Control": "no-store"}
+    if retry_after is not None:
+        response_headers["Retry-After"] = str(retry_after)
+        body["retry_after_seconds"] = retry_after
+    return status, response_headers, body
+
+
+def _json(status, body, **headers):
+    return status, {"Content-Type": "application/json", "Cache-Control": "no-store", **headers}, body
+
+
+def _receipt(request, state):
+    return {"receipt_id": request.receipt_id, "state": state}
+
+
+def _state(request, now):
+    if request.state == "pending" and now >= request.expires_at:
+        return "expired"
+    return request.state
+
+
+def _approval(body, reason_codes):
+    if not isinstance(body, dict) or set(body) != {"outcome", "reason"}:
+        return None
+    outcome, reason = body["outcome"], body["reason"]
+    if outcome not in ("approve", "reject") or not isinstance(reason, dict):
+        return None
+    if set(reason) - {"code", "note"}:
+        return None
+    code = reason.get("code")
+    if not isinstance(code, str) or code not in reason_codes:
+        return None
+    note = reason.get("note")
+    if "note" in reason and (not isinstance(note, str) or len(note) > 1000
+                             or (note and not note.isprintable())):
+        return None
+    return outcome, code, note
+
+
+class _RecoveryHandler:
+    def __init__(self, *, sessions, clock, accounts, current_authority,
+                 decision_reason_codes, request_ttl, record_audit, rate_limit):
+        self.sessions = sessions
+        self.clock = clock
+        self.accounts = accounts
+        self.current_authority = current_authority
+        self.decision_reason_codes = frozenset(decision_reason_codes)
+        self.request_ttl = request_ttl
+        self.record_audit = record_audit
+        self.rate_limit = rate_limit
+        self.lock = Lock()
+        self.requests = {}
+        self.pending = {}
+        self.replays = {}
+        self.digest_key = token_bytes(32)
+
+    def __call__(self, method, path, headers, body=None):
+        headers = {name.lower(): value for name, value in headers.items()}
+        route, _, query = path.partition("?")
+        create = fullmatch(_CREATE_ROUTE, route) if method == "POST" else None
+        receipt = fullmatch(_RECEIPT_ROUTE, route)
+        receipt_route = receipt and (
+            (method == "GET" and receipt[2] is None)
+            or (method == "POST" and receipt[2] is not None)
+        )
+        if not create and not receipt_route:
+            return _problem("not_found", headers)
+        if query:
+            return _problem("unknown_parameter", headers)
+
+        sid = _session_id(headers.get("cookie", ""))
+        with self.lock:
+            actor = self.sessions.current(sid)
+            if actor is None:
+                return _problem("unauthenticated", headers)
+            if method == "POST":
+                proof = RequestProof(
+                    headers.get("x-csrf-token"), headers.get("origin"),
+                    headers.get("referer"), headers.get("sec-fetch-site"),
+                )
+                check = self.sessions.check_unsafe(sid, proof)
+                if check is not SessionCheck.ALLOWED:
+                    code = "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
+                    return _problem(code, headers)
+
+            now = self.clock()
+            if self.rate_limit is not None:
+                try:
+                    retry_after = self.rate_limit(sid, now)
+                except Exception:
+                    return _problem("unavailable", headers)
+                if type(retry_after) is int and retry_after > 0:
+                    return _problem("rate_limited", headers, retry_after=retry_after)
+            if create:
+                return self._create(_uuid(create[1]), actor, headers, body, now)
+            request = self.requests.get((actor.tenant_id, _uuid(receipt[1])))
+            if request is None:
+                return _problem("not_found", headers)
+            account = self.accounts.get((actor.tenant_id, request.subject_id), {})
+            return self._existing(method, request, account, actor, sid, headers, body, now)
+
+    def _event(self, request, actor, now, event_type, outcome, *, reason=None, event_id=None):
+        return AuditEvent(
+            event_id=event_id or str(uuid4()), occurred_at=now, event_type=event_type,
+            tenant_id=actor.tenant_id, actor_id=actor.user_id, actor_role=actor.role.value,
+            resource_type="R02", resource_id=request.receipt_id if request else None,
+            action=event_type, outcome=outcome, reason_code=reason,
+            policy_version=CANONICAL_BUNDLE.version, reference=None,
+            before_reference=None, after_reference=request.state if request else None,
+            coi_result=None,
+        )
+
+    def _append(self, event):
+        try:
+            self.record_audit(event)
+        except Exception:
+            return False
+        return True
+
+    def _deny(self, code, headers, actor, now, *, request=None):
+        event = self._event(request, actor, now, "user.recovery_denied", AuditOutcome.DENIED,
+                            reason=code)
+        if not self._append(event) and code != "not_found":
+            return _problem("unavailable", headers)
+        return _problem(code, headers)
+
+    def _create(self, subject, actor, headers, body, now):
+        if (actor.role is not Role.ORG_ADMIN or _CREATE_CELL is None
+                or _CREATE_CELL.scope is not Scope.TENANT or not _CREATE_CELL.request_only):
+            return self._deny("forbidden", headers, actor, now)
+        account = self.accounts.get((actor.tenant_id, subject))
+        if subject is None or account is None:
+            return self._deny("not_found", headers, actor, now)
+        if body is not None:
+            return _problem("malformed_request", headers)
+        binding = _binding(account, now)
+        if binding is None:
+            return self._deny("forbidden", headers, actor, now)
+        key = _uuid(headers.get("idempotency-key"))
+        if key is None:
+            return _problem("malformed_request", headers)
+
+        key_digest = digest(self.digest_key, key.encode("ascii"), "sha256")
+        request_digest = digest(self.digest_key, f"A-05/{subject}".encode("ascii"), "sha256")
+        replay_key = (actor.tenant_id, actor.user_id, key_digest)
+        replay = self.replays.get(replay_key)
+        if replay is not None:
+            if not compare_digest(replay.request_digest, request_digest):
+                return _problem("idempotency_key_reused", headers)
+            if now >= replay.expires_at:
+                return _problem("state_conflict", headers)
+            request = self.requests[(actor.tenant_id, replay.receipt_id)]
+            if request.binding.scope != binding.scope:
+                return self._deny("not_found", headers, actor, now)
+            return _json(202, _receipt(request, _state(request, now)), **{"Idempotent-Replayed": "true"})
+
+        pending_key = (actor.tenant_id, subject)
+        previous = self.pending.get(pending_key)
+        if previous is not None:
+            pending_request = self.requests[(actor.tenant_id, previous)]
+            if _state(pending_request, now) == "pending":
+                return _problem("state_conflict", headers)
+
+        request = RecoveryRequest(
+            str(uuid4()), actor.tenant_id, actor.user_id, subject, binding,
+            now + self.request_ttl, _etag(), audit_ref=str(uuid4()),
+        )
+        expired = None
+        if previous is not None and pending_request.state == "pending":
+            expired = replace(pending_request, state="expired", version_tag=_etag())
+        event = self._event(request, actor, now, "user.recovery_requested", AuditOutcome.SUCCEEDED,
+                            event_id=request.audit_ref)
+        if not self._append(event):
+            return _problem("unavailable", headers)
+        if expired is not None:
+            self.requests[(actor.tenant_id, previous)] = expired
+        self.requests[(actor.tenant_id, request.receipt_id)] = request
+        self.pending[pending_key] = request.receipt_id
+        self.replays[replay_key] = Replay(request_digest, request.receipt_id, request.expires_at)
+        return _json(202, _receipt(request, "pending"))
+
+    def _existing(self, method, request, account, actor, sid, headers, body, now):
+        requester = actor.user_id == request.requester_id and actor.role is Role.ORG_ADMIN
+        if _scope(account) != request.binding.scope:
+            return self._deny("not_found", headers, actor, now)
+        if method == "GET" and requester:
+            return _json(200, _receipt(request, _state(request, now)))
+        own_request = actor.user_id in (request.requester_id, request.subject_id)
+        if method == "POST" and requester:
+            return self._deny("separation_of_duties", headers, actor, now, request=request)
+        if (actor.role is not Role.EXPERT_APPROVER or _REVIEW_CELL is None
+                or _REVIEW_CELL.scope is not Scope.ASSIGNED or not _REVIEW_CELL.authority_required):
+            return self._deny("not_found", headers, actor, now)
+        try:
+            authority = self.current_authority(actor.tenant_id, actor.user_id)
+        except Exception:
+            return self._deny("not_found", headers, actor, now)
+        # The authority reader can refresh account facts while resolving delegation.
+        # Use the latest scope and binding for the response or state transition.
+        account = self.accounts.get((actor.tenant_id, request.subject_id), {})
+        if _scope(account) != request.binding.scope:
+            return self._deny("not_found", headers, actor, now)
+        if (not isinstance(authority, IndependentAuthority)
+                or not isinstance(authority.scope, AuthorityScope)
+                or authority.tenant_id != actor.tenant_id or authority.user_id != actor.user_id
+                or not authority.scope.covers(request.binding.scope_ref)):
+            return self._deny("not_found", headers, actor, now)
+        failure = authority_failure(
+            authority=authority, tenant_id=actor.tenant_id, user_id=actor.user_id, role=actor.role,
+            scope_ref=request.binding.scope_ref, auth_epoch=actor.auth_epoch, as_of=now,
+            forbidden_persons=frozenset({request.requester_id, request.subject_id}),
+        )
+        if failure is not None:
+            return self._deny("forbidden", headers, actor, now)
+        if own_request:
+            if method == "GET":
+                return self._deny("not_found", headers, actor, now)
+            return self._deny("separation_of_duties", headers, actor, now, request=request)
+        if not self.sessions.has_fresh_step_up(sid):
+            return self._deny("reauth_required", headers, actor, now)
+        if method == "GET":
+            detail = {
+                **_receipt(request, _state(request, now)),
+                "subject_ref": request.subject_id,
+                "scope_ref": dict(request.binding.scope),
+                "request_kind": "recovery",
+                "action": request.binding.action,
+                "expires_at": request.expires_at.astimezone(timezone.utc).isoformat(),
+                "reason_code": request.binding.reason_code,
+            }
+            tag = self._current_tag(request, now)
+            return _json(200, detail, ETag=tag)
+        return self._decide(request, account, actor, authority, headers, body, now)
+
+    @staticmethod
+    def _current_tag(request, now):
+        if _state(request, now) == "expired":
+            return f'{request.version_tag[:-1]}-expired"'
+        return request.version_tag
+
+    def _decide(self, request, account, actor, authority, headers, body, now):
+        if "if-match" not in headers:
+            return _problem("precondition_required", headers)
+        if headers["if-match"] != self._current_tag(request, now):
+            return _problem("precondition_failed", headers)
+        if _state(request, now) != "pending" or _binding(account, now) != request.binding:
+            return _problem("state_conflict", headers)
+        if account.get("institutional_delivery_approved") is not True:
+            return self._deny("forbidden", headers, actor, now, request=request)
+        decision = _approval(body, self.decision_reason_codes)
+        if decision is None:
+            return _problem("validation_failed", headers)
+
+        outcome, code, note = decision
+        decided = replace(
+            request, state="approved" if outcome == "approve" else "rejected",
+            version_tag=_etag(), decision=(code, note), decided_by=actor.user_id, decided_at=now,
+            authority_ref=authority.approval_reference, audit_ref=str(uuid4()),
+        )
+        event = self._event(decided, actor, now, "user.recovery_decided", AuditOutcome.SUCCEEDED,
+                            reason=code, event_id=decided.audit_ref)
+        if not self._append(event):
+            return _problem("unavailable", headers)
+        self.requests[(request.tenant_id, request.receipt_id)] = decided
+        self.pending.pop((request.tenant_id, request.subject_id), None)
+        return _json(200, _receipt(decided, decided.state), ETag=decided.version_tag)
+
+
+def create_recovery_handler(*, sessions, clock, accounts, current_authority,
+                            decision_reason_codes, request_ttl, record_audit, rate_limit=None):
+    """Build a decoded-request handler over the local recovery ledger.
+
+    Account facts are keyed by (tenant UUID, subject UUID). An account supplies
+    a typed scope and versions plus exactly one trusted lineage event.
+    The optional shared session limiter returns retry seconds or None.
+    """
+    if not isinstance(request_ttl, timedelta) or request_ttl <= timedelta(0):
+        raise ValueError("Recovery request TTL must be positive")
+    return _RecoveryHandler(
+        sessions=sessions, clock=clock, accounts=accounts, current_authority=current_authority,
+        decision_reason_codes=decision_reason_codes, request_ttl=request_ttl,
+        record_audit=record_audit, rate_limit=rate_limit,
+    )
