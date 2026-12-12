@@ -1,0 +1,441 @@
+.form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  margin-block-start: 22px;
+  animation: rise 0.7s 0.4s both;
+}
+
+.field {
+  min-inline-size: 0;
+}
+
+.field label {
+  display: block;
+  margin-block-end: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-surface);
+  transition: color 0.25s;
+}
+
+.legend {
+  margin: 0 0 -6px;
+  font-size: 12px;
+  color: var(--color-accent-tint);
+}
+
+.req {
+  color: var(--color-accent-tint);
+}
+
+.field:focus-within label {
+  color: var(--color-accent);
+}
+
+:lang(ar) .field label {
+  font-size: 14px;
+}
+
+.control {
+  display: flex;
+  align-items: center;
+  block-size: 52px;
+  padding-inline-start: 14px;
+  background: var(--color-surface);
+  border: 1.5px solid transparent;
+  border-radius: 12px;
+  box-shadow: 0 6px 16px -8px rgb(23 33 61 / 50%);
+  transition:
+    border-color 0.2s,
+    box-shadow 0.25s,
+    transform 0.2s;
+}
+
+.control:hover {
+  transform: translateY(-1px);
+}
+
+.control:focus-within {
+  transform: none;
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 4px rgb(245 195 106 / 30%),
+    0 10px 24px -10px rgb(23 33 61 / 60%);
+  animation: ring 0.35s ease-out;
+}
+
+.control.bad {
+  border-color: var(--color-danger);
+  box-shadow: 0 0 0 4px rgb(164 38 44 / 25%);
+}
+
+/* Keep a focus cue distinct from the error cue when an invalid field is focused */
+.control.bad:focus-within {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 3px;
+}
+
+@keyframes ring {
+  from {
+    box-shadow:
+      0 0 0 0 rgb(245 195 106 / 55%),
+      0 6px 16px -8px rgb(23 33 61 / 50%);
+  }
+}
+
+.icon {
+  inline-size: 20px;
+  block-size: 20px;
+  flex: none;
+  color: var(--color-muted);
+  transition:
+    color 0.2s,
+    transform 0.25s;
+}
+
+.control:focus-within .icon {
+  color: var(--color-primary);
+  transform: scale(1.1);
+}
+
+.input {
+  flex: 1;
+  min-inline-size: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  padding: 0 12px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-text);
+  font: 500 15.5px var(--font-body);
+  direction: ltr; /* identifier and password are always LTR content */
+  text-align: start;
+}
+
+:lang(ar) .input {
+  font-size: 16px;
+  font-weight: 400;
+}
+
+html[dir='rtl'] .input {
+  text-align: right;
+}
+
+.input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
+}
+
+.eye {
+  inline-size: 42px;
+  block-size: 42px;
+  margin-inline-end: 5px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  transition:
+    background-color 0.2s,
+    color 0.2s;
+}
+
+.eye:hover {
+  background: var(--color-support-2);
+  color: var(--color-primary);
+}
+
+.eye:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: -2px;
+}
+
+.eye svg {
+  inline-size: 20px;
+  block-size: 20px;
+}
+
+.message {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin-block-start: 7px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-danger);
+  font-size: 12.5px;
+  font-weight: 600;
+  animation: shake 0.35s;
+}
+
+.message svg {
+  inline-size: 14px;
+  block-size: 14px;
+  flex: none;
+}
+
+@keyframes shake {
+  25% {
+    transform: translateX(-4px);
+  }
+
+  75% {
+    transform: translateX(4px);
+  }
+}
+
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border-inline-start: 4px solid var(--color-danger);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13.5px;
+  line-height: 1.6;
+  animation: rise 0.3s both;
+}
+
+.alert svg {
+  inline-size: 18px;
+  block-size: 18px;
+  flex: none;
+  margin-block-start: 2px;
+  color: var(--color-danger);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13.5px;
+}
+
+:lang(ar) .row {
+  line-height: 1.8;
+}
+
+.remember {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--color-surface);
+}
+
+.remember input {
+  inline-size: 17px;
+  block-size: 17px;
+  accent-color: var(--color-accent);
+}
+
+.help {
+  padding: 0 0 2px;
+  border: 0;
+  background: linear-gradient(var(--color-accent), var(--color-accent)) 100% 100% / 100% 2px no-repeat;
+  color: var(--color-surface);
+  font: 600 13.5px var(--font-body);
+  cursor: not-allowed;
+}
+
+html[dir='ltr'] .help {
+  background-position: 0 100%;
+}
+
+.submit {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  block-size: 56px;
+  padding: 0 8px;
+  padding-inline-start: 22px;
+  border: 0;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #f5c36a 0%, #f5c36a 55%, #fbe3b0 100%);
+  color: var(--color-text);
+  font: 700 15.5px var(--font-body);
+  cursor: pointer;
+  box-shadow:
+    0 14px 30px -10px rgb(245 195 106 / 55%),
+    inset 0 1px 0 rgb(255 255 255 / 60%);
+  transition:
+    transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 0.25s,
+    filter 0.2s;
+}
+
+:lang(ar) .submit {
+  font-size: 16.5px;
+  font-weight: 600;
+}
+
+.submit > * {
+  position: relative;
+  z-index: 1;
+}
+
+.submit::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 35%, rgb(255 255 255 / 55%) 50%, transparent 65%);
+  transform: translateX(-130%);
+  transition: transform 0.8s;
+  z-index: 0;
+}
+
+html[dir='rtl'] .submit::after {
+  transform: translateX(130%);
+}
+
+.submit:hover::after {
+  transform: translateX(130%);
+}
+
+html[dir='rtl'] .submit:hover::after {
+  transform: translateX(-130%);
+}
+
+.chip {
+  inline-size: 40px;
+  block-size: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--color-primary-dark);
+  color: var(--color-accent);
+  transition: transform 0.25s;
+}
+
+.arrow {
+  inline-size: 18px;
+  block-size: 18px;
+}
+
+html[dir='rtl'] .arrow {
+  transform: scaleX(-1);
+}
+
+.submit:hover {
+  transform: translateY(-2px);
+  box-shadow:
+    0 20px 36px -10px rgb(245 195 106 / 70%),
+    inset 0 1px 0 rgb(255 255 255 / 60%);
+}
+
+.submit:hover .chip {
+  transform: translateX(3px);
+}
+
+html[dir='rtl'] .submit:hover .chip {
+  transform: translateX(-3px);
+}
+
+.submit:active {
+  transform: translateY(1px) scale(0.985);
+  filter: brightness(0.97);
+  box-shadow:
+    0 6px 14px -8px rgb(245 195 106 / 60%),
+    inset 0 2px 4px rgb(23 33 61 / 18%);
+  transition-duration: 0.08s;
+}
+
+.submit:active .chip {
+  transform: scale(0.92);
+}
+
+.submit:focus-visible {
+  outline: 3px solid var(--color-surface);
+  outline-offset: 3px;
+  box-shadow:
+    0 0 0 7px var(--color-primary-dark),
+    0 14px 30px -10px rgb(245 195 106 / 55%);
+}
+
+.submit[aria-disabled='true'] {
+  cursor: progress;
+  filter: saturate(0.85);
+}
+
+.spinner {
+  display: block;
+  inline-size: 18px;
+  block-size: 18px;
+  border: 2.5px solid rgb(245 195 106 / 30%);
+  border-block-start-color: var(--color-accent);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.srOnly {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-height: 780px) and (min-width: 981px) {
+  .form {
+    gap: 12px;
+    margin-block-start: 16px;
+  }
+
+  .control {
+    block-size: 48px;
+  }
+
+  .submit {
+    block-size: 52px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .form,
+  .alert,
+  .message {
+    animation: none;
+  }
+
+  .control:hover,
+  .submit:hover,
+  .submit:hover .chip,
+  .submit:active,
+  .submit:active .chip {
+    transform: none;
+  }
+
+  .submit::after {
+    display: none;
+  }
+}

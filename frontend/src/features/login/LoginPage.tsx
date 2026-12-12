@@ -1,0 +1,73 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { Locale } from '../../i18n/i18n';
+import { useLocale } from '../../i18n/useLocale';
+import { AnalyticsDeck } from './AnalyticsDeck';
+import { unavailableAuthenticator } from './authenticator';
+import { LanguageSwitch } from './LanguageSwitch';
+import styles from './LoginPage.module.css';
+import { SignInPanel } from './SignInPanel';
+import type { Authenticator } from './types';
+import { usePointerEffects } from './usePointerEffects';
+import { useReducedMotion } from './useReducedMotion';
+
+const FADE_MS = 190;
+
+export interface LoginPageProps {
+  /** Injection seam for tests and the dev-only preview. The product route uses the default. */
+  authenticate?: Authenticator;
+  onSuccess?: () => void;
+}
+
+export default function LoginPage({ authenticate = unavailableAuthenticator, onSuccess }: LoginPageProps) {
+  const { t } = useTranslation();
+  const { locale, setLocale } = useLocale();
+  const reducedMotion = useReducedMotion();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const timer = useRef<number>(0);
+  const [fading, setFading] = useState(false);
+
+  usePointerEffects(rootRef, panelRef, !reducedMotion);
+
+  useEffect(() => {
+    document.title = `${t('app.name')} — ${t('login.submit')}`;
+  }, [t, locale]);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const changeLocale = useCallback(
+    (next: Locale) => {
+      if (next === locale || fading) return;
+      if (reducedMotion) {
+        setLocale(next);
+        return;
+      }
+      setFading(true);
+      timer.current = window.setTimeout(() => {
+        setLocale(next);
+        setFading(false);
+      }, FADE_MS);
+    },
+    [locale, fading, reducedMotion, setLocale],
+  );
+
+  return (
+    <div ref={rootRef} className={styles.root}>
+      <div className={styles.bg} aria-hidden="true" />
+      <LanguageSwitch locale={locale} onChange={changeLocale} />
+      <main className={`${styles.stage} ${fading ? styles.fading : ''}`}>
+        <SignInPanel ref={panelRef} authenticate={authenticate} onSuccess={onSuccess} />
+        <section className={styles.hero} aria-label={t('login.hero.kicker')}>
+          <p className={styles.heroKicker}>{t('login.hero.kicker')}</p>
+          <h2 className={styles.heroTitle}>
+            {t('login.hero.pre')}
+            <em>{t('login.hero.em')}</em>
+            {t('login.hero.post')}
+          </h2>
+          <AnalyticsDeck />
+        </section>
+      </main>
+    </div>
+  );
+}

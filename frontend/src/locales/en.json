@@ -5,10 +5,65 @@
     "body": "Design tokens, locale direction and UI primitives are ready.",
     "switchLanguage": "العربية"
   },
-  "common": { "showPassword": "Show", "hidePassword": "Hide", "loading": "Loading…" },
+  "common": {
+    "showPassword": "Show",
+    "hidePassword": "Hide",
+    "loading": "Loading…"
+  },
   "notFound": {
     "title": "Page not found",
     "body": "The page you requested does not exist.",
     "home": "Back to start"
+  },
+  "login": {
+    "language": "Language",
+    "switchTo": {
+      "en": "English",
+      "ar": "العربية"
+    },
+    "kicker": "Institutional portal",
+    "title": "Welcome back",
+    "subtitle": "Sign in to continue to your training analytics.",
+    "identifierLabel": "Institutional identifier",
+    "identifierPlaceholder": "INST-000000",
+    "passwordLabel": "Password",
+    "passwordPlaceholder": "••••••••",
+    "showPassword": "Show password",
+    "hidePassword": "Hide password",
+    "identifierRequired": "Enter your institutional identifier.",
+    "requiredNote": "* Required fields",
+    "passwordRequired": "Enter your password.",
+    "failure": "We couldn’t sign you in. Check your details and try again.",
+    "rememberMe": "Remember this device",
+    "help": "Need help?",
+    "submit": "Sign in",
+    "verifying": "Verifying…",
+    "note": "Design preview — no real sign-in. All figures are synthetic sample data.",
+    "hero": {
+      "kicker": "Skills measurement intelligence",
+      "pre": "Skills, measured with ",
+      "em": "precision",
+      "post": "."
+    },
+    "deck": {
+      "label": "Synthetic dashboard preview",
+      "synthetic": "Synthetic data",
+      "c1Title": "Paired assessments",
+      "learners": "learners",
+      "medianChange": "median change",
+      "complete": "assessments complete",
+      "before": "Before",
+      "after": "After",
+      "chartAlt": "Illustrative bar chart, synthetic data. Before and after scores by skill: {{items}}.",
+      "chartItem": "{{name}}, before {{before}}, after {{after}}",
+      "separator": "; ",
+      "c3Title": "Median score by cohort",
+      "c3Sub": "Last 6 cohorts",
+      "trendAlt": "Illustrative trend line, synthetic data. Median score 72, up 6 points across the last 6 cohorts.",
+      "c2Title": "Skill indicators",
+      "skillAlt": "from {{from}} to {{to}}, change +{{delta}}",
+      "skills": ["Analytical thinking", "Communication", "Problem solving", "Leadership", "Digital fluency"],
+      "short": ["Analytic", "Comms", "Problem", "Lead", "Digital"]
+    }
   }
 }

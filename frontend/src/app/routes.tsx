@@ -1,4 +1,5 @@
 import { Outlet, type RouteObject } from 'react-router';
+import LoginPage from '../features/login/LoginPage';
 import FoundationPage from '../pages/FoundationPage';
 import NotFoundPage from '../pages/NotFoundPage';
 import { useDocumentLocale } from '../i18n/useLocale';
@@ -8,11 +9,23 @@ function Root() {
   return <Outlet />;
 }
 
+// Development-only preview of simulated login states; removed from production builds.
+const devRoutes: RouteObject[] = import.meta.env.DEV
+  ? [
+      {
+        path: '/dev/login-preview',
+        lazy: async () => ({ Component: (await import('../features/login/preview/LoginPreview')).default }),
+      },
+    ]
+  : [];
+
 export const routes: RouteObject[] = [
   {
     element: <Root />,
     children: [
       { path: '/', element: <FoundationPage /> },
+      { path: '/login', element: <LoginPage /> },
+      ...devRoutes,
       { path: '*', element: <NotFoundPage /> },
     ],
   },

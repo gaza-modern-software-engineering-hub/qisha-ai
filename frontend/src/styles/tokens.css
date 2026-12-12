@@ -9,6 +9,8 @@
   --color-muted: #55607e;
   --color-support-1: #c4d3fe;
   --color-support-2: #dce4ff;
+  /* Derived (not a brand color): gold to white tint from the login handoff, used for small gold text on glass. */
+  --color-accent-tint: #fbe3b0;
   --color-on-primary: #ffffff;
   --color-focus: var(--color-primary-dark);
   --color-border: var(--color-support-1);
@@ -38,8 +40,8 @@
   --shadow-card: 0 1px 2px rgb(23 33 61 / 8%), 0 4px 12px rgb(23 33 61 / 6%);
 
   /* Typography */
-  --font-latin: 'Plus Jakarta Sans Variable', system-ui, sans-serif;
-  --font-arabic: 'Noto Sans Arabic Variable', system-ui, sans-serif;
+  --font-latin: 'Plus Jakarta Sans Variable', 'IBM Plex Sans Arabic', system-ui, sans-serif;
+  --font-arabic: 'IBM Plex Sans Arabic', 'Plus Jakarta Sans Variable', system-ui, sans-serif;
   --font-body: var(--font-latin);
   --text-sm: 0.875rem;
   --text-md: 1rem;
