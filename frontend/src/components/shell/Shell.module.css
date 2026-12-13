@@ -122,19 +122,16 @@
   align-items: center;
   justify-content: center;
   align-self: flex-start;
-  padding: 6px 11px;
+  padding: 7px 12px;
   border-radius: 12px;
-  background: var(--color-surface);
-  box-shadow: 0 0 0 3px rgb(255 255 255 / 12%);
+  background: none;
   transition: padding 0.3s var(--ease);
 }
 
-/* The official logo, unmodified, always on its white plate. */
+/* Frost & Gold logo: transparent on navy, no white container, no glow. */
 .plate img {
   display: block;
-  inline-size: 96px;
   block-size: auto;
-  transition: inline-size 0.4s var(--ease);
 }
 
 .closeBtn {
@@ -354,11 +351,7 @@
 
   .side[data-collapsed] .plate {
     align-self: center;
-    padding: 5px 6px;
-  }
-
-  .side[data-collapsed] .plate img {
-    inline-size: 56px;
+    padding: 9px 7px;
   }
 
   .side[data-collapsed] .item,
@@ -734,10 +727,6 @@
 
   .plate {
     margin-inline-end: 46px;
-  }
-
-  .plate img {
-    inline-size: 100px;
   }
 }
 

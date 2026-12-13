@@ -151,11 +151,14 @@
   block-size: 9px;
   margin-inline-end: 5px;
   border-radius: 3px;
-  background: rgb(196 211 254 / 70%);
+  /* Pre-assessment = gold */
+  background: var(--color-pre);
 }
 
 .legend i.after {
-  background: var(--color-accent);
+  /* Post-assessment = navy, outlined in frost so it stays visible on the dark glass */
+  background: linear-gradient(var(--color-primary), var(--color-post));
+  box-shadow: 0 0 0 1px var(--color-logo-frost);
 }
 
 .chart {
@@ -207,11 +210,12 @@
 }
 
 .barBefore {
-  background: rgb(196 211 254 / 55%);
+  background: var(--color-pre);
 }
 
 .barAfter {
-  background: linear-gradient(var(--color-accent), rgb(245 195 106 / 70%));
+  background: linear-gradient(var(--color-primary), var(--color-post));
+  box-shadow: 0 0 0 1px var(--color-logo-frost);
 }
 
 @keyframes grow {

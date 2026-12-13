@@ -1,6 +1,6 @@
 import { forwardRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import logoUrl from '../../assets/brand/qisha-logo.png';
+import { Logo } from '../../components/brand/Logo';
 import { LoginForm, type LoginFormProps } from './LoginForm';
 import styles from './SignInPanel.module.css';
 
@@ -9,8 +9,8 @@ export const SignInPanel = forwardRef<HTMLElement, LoginFormProps>(function Sign
   return (
     <section ref={ref} className={styles.panel} aria-labelledby="login-title">
       <div className={styles.plate}>
-        {/* Official logo: unmodified, always on a white plate (it has an opaque white background). */}
-        <img src={logoUrl} width={176} height={68} alt={t('app.name')} />
+        {/* Frost & Gold logo: transparent dark-background variant, no container or glow. */}
+        <Logo variant="dark" width={184} alt={t('app.name')} />
       </div>
       <div className={styles.core}>
         <p className={styles.kicker}>{t('login.kicker')}</p>

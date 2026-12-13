@@ -165,7 +165,8 @@ export function DumbbellLegend() {
         <i
           style={{
             background: '#fff',
-            border: '3px solid var(--b)',
+            border: '3px solid var(--g)',
+            boxShadow: '0 0 0 1px var(--color-pre-outline)',
             borderRadius: '50%',
             width: 12,
             height: 12,

@@ -12,6 +12,12 @@
   /* Derived (not a brand color): gold to white tint from the login handoff, used for small gold text on glass. */
   --color-accent-tint: #fbe3b0;
   --color-on-primary: #ffffff;
+
+  /* Frost & Gold branding (final). Chart semantics: pre-assessment = gold, post-assessment = navy. */
+  --color-pre: var(--color-accent);
+  --color-post: var(--color-primary-dark);
+  --color-pre-outline: rgb(23 33 61 / 55%);
+  --color-logo-frost: #c4d3fe;
   --color-focus: var(--color-primary-dark);
   --color-border: var(--color-support-1);
 

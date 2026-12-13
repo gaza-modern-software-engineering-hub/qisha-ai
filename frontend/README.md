@@ -86,3 +86,11 @@ Four views ported from the design handoff: Programs overview, Program details, P
 - Everything is a proposal, not backend-confirmed. No create/edit/export/enrollment/persistence, no AI predictions, no Skill Passport; those actions are visible but unavailable (`aria-disabled`).
 - Assessment values are shown side by side with a non-causal disclaimer. A missing post score is "not recorded", never 0.
 - Limitations: not verified with screen readers, real touch devices, Firefox/Safari, 200% zoom or OS-level reduced motion.
+
+## Final branding — Frost & Gold
+
+Approved identity applied across Login, Dashboard, shell (sidebar, collapsed rail, mobile drawer), Smart Data Import, Training Programs and Participants.
+
+- **Logo:** `src/components/brand/Logo.tsx` takes `variant` = `dark` (transparent, for navy: frost-blue symbol #C4D3FE, gold dot + tagline #F5C36A, white wordmark), `light` (transparent, original colours) or `symbol` (compact, collapsed rail). Assets in `src/assets/brand/`; the original `qisha-logo.png` is kept unchanged. No white plate, no glow.
+- **Tokens (`src/styles/tokens.css`):** `--color-pre` (gold), `--color-post` (navy), `--color-pre-outline`, `--color-logo-frost`. Pre-assessment is gold and post-assessment navy in every chart, legend and marker.
+- Decorative light-blue chips/bars became gold; semantic, focus, disabled and missing-data treatments are unchanged. Fonts unchanged (Plus Jakarta Sans, IBM Plex Sans Arabic).

@@ -1,15 +1,41 @@
-import logoUrl from '../../assets/brand/qisha-logo.png';
+import darkUrl from '../../assets/brand/qisha-logo-dark.png';
+import lightUrl from '../../assets/brand/qisha-logo-transparent-light.png';
+import symbolUrl from '../../assets/brand/qisha-symbol-dark.png';
 import styles from './Logo.module.css';
 
-// Official logo, byte-identical copy of assets/branding/qisha-logo.png (355x138 PNG).
-export function Logo({ width = 148, alt = 'QISHA' }: { width?: number; alt?: string }) {
+/**
+ * Frost & Gold logo variants. All are recolours of the official qisha-logo.png (355x138, same geometry):
+ * - dark:   transparent, for navy backgrounds (frost-blue symbol, gold dot + tagline, white wordmark)
+ * - light:  transparent, original colours, for light backgrounds
+ * - symbol: compact symbol (76x98) for the collapsed navigation rail
+ * The original qisha-logo.png is kept unchanged in assets/brand as the official source.
+ */
+export type LogoVariant = 'dark' | 'light' | 'symbol';
+
+const SOURCES: Record<LogoVariant, { src: string; w: number; h: number }> = {
+  dark: { src: darkUrl, w: 355, h: 138 },
+  light: { src: lightUrl, w: 355, h: 138 },
+  symbol: { src: symbolUrl, w: 76, h: 98 },
+};
+
+export function Logo({
+  width = 148,
+  alt = 'QISHA',
+  variant = 'light',
+}: {
+  width?: number;
+  alt?: string;
+  variant?: LogoVariant;
+}) {
+  const s = SOURCES[variant];
   return (
     <img
       className={styles.logo}
-      src={logoUrl}
+      src={s.src}
       width={width}
-      height={Math.round((width * 138) / 355)}
+      height={Math.round((width * s.h) / s.w)}
       alt={alt}
+      data-logo={variant}
     />
   );
 }

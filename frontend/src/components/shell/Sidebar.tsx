@@ -112,7 +112,7 @@ export function Sidebar({
   return (
     <>
       <div className={styles.plate}>
-        <Logo width={96} alt="QISHA" />
+        <Logo variant={rail ? 'symbol' : 'dark'} width={rail ? 32 : 112} alt="QISHA" />
       </div>
       <nav
         ref={navRef}

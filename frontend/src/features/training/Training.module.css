@@ -807,8 +807,8 @@
   border-radius: 13px;
   display: grid;
   place-items: center;
-  background: var(--l);
-  color: var(--p);
+  background: var(--g);
+  color: var(--t);
   flex: none;
   transition:
     background 0.3s,
@@ -852,7 +852,7 @@
 .qK .mini i {
   width: 5px;
   border-radius: 3px;
-  background: var(--b);
+  background: var(--g);
   height: var(--h);
   transform-origin: bottom;
   animation: growy 0.7s var(--ease) both;
@@ -1722,7 +1722,8 @@
   background: var(--p);
 }
 .qLeg .l2 i {
-  background: var(--b);
+  background: var(--g);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 .qLeg .l3 i {
   background: var(--g);
@@ -1829,7 +1830,8 @@
   border-radius: 4px;
   margin-inline-end: 6px;
   vertical-align: -1px;
-  background: var(--b);
+  background: var(--g);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 .qLeg2 .po i {
   background: linear-gradient(var(--p), var(--d));
@@ -1904,7 +1906,8 @@
   width: min(34px, 42%);
   height: var(--h);
   border-radius: 8px 8px 3px 3px;
-  background: var(--b);
+  background: var(--g);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
   transform-origin: bottom;
   animation: growy 0.8s var(--ease) both;
 }
@@ -2022,7 +2025,7 @@
   top: 9px;
   height: 6px;
   border-radius: 6px;
-  background: linear-gradient(90deg, var(--b), var(--p));
+  background: linear-gradient(90deg, var(--g), var(--p));
   z-index: 1;
   transform-origin: left;
   animation: growx 0.9s var(--ease) both;
@@ -2036,7 +2039,8 @@
   border-radius: 50%;
   z-index: 2;
   background: #fff;
-  border: 3px solid var(--b);
+  border: 3px solid var(--g);
+  box-shadow: 0 0 0 1px var(--color-pre-outline);
 }
 .qTk .d.po {
   background: var(--d);
@@ -2045,9 +2049,10 @@
     0 0 0 2px var(--d),
     0 6px 10px -4px rgba(31, 50, 112, 0.6);
 }
+/* Pre-assessment only (post not recorded): still gold, never the post/navy treatment. */
 .qTk .d.one {
-  border-color: var(--p);
-  background: var(--l);
+  border-color: var(--g);
+  background: var(--gt);
 }
 .qAxl {
   display: grid;
@@ -2117,7 +2122,8 @@
   top: 0;
   height: 12px;
   width: var(--pre);
-  background: var(--b);
+  background: var(--g);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 .qSb .z {
   top: 3px;

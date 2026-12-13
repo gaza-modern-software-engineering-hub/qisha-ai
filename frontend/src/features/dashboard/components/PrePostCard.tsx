@@ -55,8 +55,8 @@ function CohortGroup({ c, i, geom, y }: GroupProps) {
         className={styles.bar}
         style={{ ['--i' as string]: i }}
         d={barPath(cx - bw - 1.5, y(c.pre), bw, (c.pre / 100) * ih, 4)}
-        fill="#C4D3FE"
-        stroke="rgba(47,74,153,.5)"
+        fill="#F5C36A"
+        stroke="rgba(23,33,61,.22)"
         strokeWidth={1}
       />
       <path

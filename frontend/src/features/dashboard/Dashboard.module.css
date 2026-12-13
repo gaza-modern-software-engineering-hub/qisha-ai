@@ -397,8 +397,8 @@
 }
 
 .pre {
-  background: var(--color-support-1);
-  box-shadow: inset 0 0 0 1px rgb(47 74 153 / 50%);
+  background: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 
 .post,
@@ -407,8 +407,8 @@
 }
 
 .inp {
-  background: var(--color-support-1);
-  box-shadow: inset 0 0 0 1px rgb(47 74 153 / 50%);
+  background: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 
 .nst {
@@ -433,8 +433,8 @@
 }
 
 .s3 {
-  background: var(--color-support-1);
-  box-shadow: inset 0 0 0 1px rgb(47 74 153 / 50%);
+  background: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 
 .lat {
@@ -501,8 +501,8 @@
   inline-size: 30px;
   block-size: 30px;
   border-radius: 9px;
-  background: var(--color-support-2);
-  color: var(--color-primary);
+  background: var(--color-accent);
+  color: var(--color-text);
   transition:
     background 0.3s,
     color 0.3s;
@@ -571,8 +571,8 @@
 }
 
 .kviz .b {
-  background: var(--color-support-1);
-  box-shadow: inset 0 0 0 1px rgb(47 74 153 / 45%);
+  background: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 
 .kviz .c {
@@ -848,8 +848,8 @@
 }
 
 .stk .ip {
-  background: var(--color-support-1);
-  box-shadow: inset 0 0 0 1px rgb(47 74 153 / 50%);
+  background: var(--color-accent);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
 }
 
 .pgm {
@@ -894,8 +894,8 @@
   inline-size: 32px;
   block-size: 32px;
   border-radius: 10px;
-  background: var(--color-support-2);
-  color: var(--color-primary);
+  background: var(--color-accent);
+  color: var(--color-text);
 }
 
 .act b {

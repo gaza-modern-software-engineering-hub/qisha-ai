@@ -73,7 +73,7 @@ export function SummaryStep({ ctx }: { ctx: StepContext }) {
                   <defs>
                     <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
                       <stop offset="0" stopColor="#F5C36A" />
-                      <stop offset="1" stopColor="#C4D3FE" />
+                      <stop offset="1" stopColor="#F5C36A" />
                     </linearGradient>
                   </defs>
                   <circle className={styles.tr} cx="48" cy="48" r="40" fill="none" strokeWidth="9" />

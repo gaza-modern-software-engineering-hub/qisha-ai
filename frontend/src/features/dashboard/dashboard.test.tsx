@@ -284,7 +284,8 @@ describe('Routing boundary', () => {
         <RouterProvider router={router} />
       </I18nextProvider>,
     );
-    expect(await screen.findByText('DEV PREVIEW')).toBeInTheDocument();
+    // The preview chunk is lazy; on a cold transform cache it can exceed the default 1s wait.
+    expect(await screen.findByText('DEV PREVIEW', {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
-  });
+  }, 15_000);
 });
