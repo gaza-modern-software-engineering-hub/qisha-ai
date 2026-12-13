@@ -15,7 +15,7 @@ from secrets import compare_digest, token_urlsafe
 from threading import RLock
 from urllib.parse import urlsplit
 
-from qisha.modules.m01.contracts import Role, SENSITIVE_ROLES
+from qisha.modules.m01.contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 
@@ -39,13 +39,6 @@ class SessionStatus(str, Enum):
     MFA_PENDING = "mfa_pending"
     CSRF_REJECTED = "csrf_rejected"
     REAUTH_REQUIRED = "reauth_required"
-
-
-class SessionCheck(str, Enum):
-    ALLOWED = "allowed"
-    UNAUTHENTICATED = "unauthenticated"
-    MFA_PENDING = "mfa_pending"
-    CSRF_REJECTED = "csrf_rejected"
 
 
 class AuthReasonCode(str, Enum):
@@ -193,14 +186,6 @@ class Identity:
             raise ValueError("Identity requires an approved role")
         if type(self.auth_epoch) is not int or self.auth_epoch < 1:
             raise ValueError("Identity requires a current authentication epoch")
-
-
-@dataclass(frozen=True)
-class RequestProof:
-    token: str | None = field(repr=False)
-    origin: str | None
-    referer: str | None = field(repr=False)
-    fetch_site: str | None
 
 
 @dataclass(frozen=True)

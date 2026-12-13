@@ -1,10 +1,11 @@
-"""Shared role vocabulary from the approved W04-04 access matrix.
+"""Shared role vocabulary and types for session request checks.
 
 M01 owns identity and session state, so the role catalogue lives here and is
-published as a contract for modules that are allowed to depend on M01. It
-contains identifiers only, never a policy decision or institutional value.
+published here for allowed dependencies alongside the request proof and
+session check result types.
 """
 
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -27,3 +28,18 @@ SENSITIVE_ROLES = frozenset({
     Role.ME_OFFICER,
     Role.EXPERT_APPROVER,
 })
+
+
+class SessionCheck(str, Enum):
+    ALLOWED = "allowed"
+    UNAUTHENTICATED = "unauthenticated"
+    MFA_PENDING = "mfa_pending"
+    CSRF_REJECTED = "csrf_rejected"
+
+
+@dataclass(frozen=True)
+class RequestProof:
+    token: str | None = field(repr=False)
+    origin: str | None
+    referer: str | None = field(repr=False)
+    fetch_site: str | None
