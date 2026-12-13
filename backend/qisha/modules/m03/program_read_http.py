@@ -1,6 +1,7 @@
 """Local L2 HTTP binding for W04-03 P-01, P-03, P-06 and P-08."""
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from hashlib import sha256
 from hmac import compare_digest, digest
 from json import dumps
@@ -33,6 +34,7 @@ _PROBLEMS = {
     "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
     "not_found": (404, "Not found", "غير موجود"),
     "method_not_allowed": (405, "Method not allowed", "الطريقة غير مسموحة"),
+    "storage_unavailable": (503, "Service unavailable", "الخدمة غير متاحة"),
 }
 
 
@@ -129,9 +131,7 @@ def _read_cursor(key, binding, cursor):
     return str(UUID(hex=match[1]))
 
 
-def _page(rows, *, limit, after, key, binding, fields, meta):
-    ordered = sorted((row for row in rows if row["id"] > after), key=lambda row: row["id"])
-    window = ordered[:limit + 1]
+def _page(window, *, limit, key, binding, fields, meta):
     has_more = len(window) > limit
     next_cursor = None
     if has_more:
@@ -144,14 +144,61 @@ def _page(rows, *, limit, after, key, binding, fields, meta):
     })
 
 
-def create_program_read_handler(*, resolve_session, programs, cohorts):
-    """Bind the local GET routes to a trusted resolver and L2 synthetic tables.
+class ProgramReadUnavailable(Exception):
+    """Storage could not safely serve the request."""
 
-    resolve_session receives only the opaque session cookie. It returns None
-    for an invalid session or a server-owned context carrying tenant_id,
-    program_ids and cohort_ids. The scoped ID collections must reflect current
-    read authority. Both table mappings use (tenant_id, resource_id) keys.
-    """
+
+def _memory_window(rows, *, after, size):
+    return sorted((row for row in rows if after is None or row["id"] > after),
+                  key=lambda row: row["id"])[:size]
+
+
+class _MemoryProgramReader:
+    def __init__(self, session, programs, cohorts):
+        self.tenant_id = session.tenant_id
+        self.program_ids = session.program_ids
+        self.cohort_ids = session.cohort_ids
+        self.programs = programs
+        self.cohorts = cohorts
+
+    def program(self, resource_id):
+        if resource_id in self.program_ids:
+            return self.programs.get((self.tenant_id, resource_id))
+
+    def cohort(self, resource_id):
+        if resource_id in self.cohort_ids:
+            row = self.cohorts.get((self.tenant_id, resource_id))
+            if row is not None and row["program_id"] in self.program_ids:
+                return row
+
+    def program_window(self, *, status, after, size):
+        rows = (self.programs.get((self.tenant_id, item)) for item in self.program_ids)
+        return _memory_window(
+            (row for row in rows if row is not None and (status is None or row.get("status") == status)),
+            after=after, size=size,
+        )
+
+    def cohort_window(self, program_id, *, after, size):
+        rows = (self.cohorts.get((self.tenant_id, item)) for item in self.cohort_ids)
+        return _memory_window(
+            (row for row in rows if row is not None and row["program_id"] == program_id),
+            after=after, size=size,
+        )
+
+
+def create_program_read_handler(*, resolve_session, programs, cohorts):
+    """Bind the local GET routes to a trusted resolver and L2 synthetic tables."""
+
+    @contextmanager
+    def open_reader(token):
+        session = resolve_session(token)
+        yield None if session is None else _MemoryProgramReader(session, programs, cohorts)
+
+    return create_scoped_program_read_handler(open_reader=open_reader)
+
+
+def create_scoped_program_read_handler(*, open_reader):
+    """Bind route parsing, error responses and cursors to a request-scoped reader."""
     cursor_key = token_bytes(32)
 
     def handle(method, path, headers, body=None):
@@ -183,50 +230,47 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
             return _problem("unknown_parameter", headers, request_id)
 
         token = _session_token(headers.get("cookie", ""))
-        session = resolve_session(token) if token else None
-        if session is None:
+        if token is None:
             return _problem("unauthenticated", headers, request_id)
 
-        tenant_id = session.tenant_id
-        meta = {"privacy_level": "L2", "synthetic": True, "request_id": request_id}
-        route_match = program_route or cohort_route
-        resource_id = _uuid(route_match[1]) if route_match else None
-        # A continuation is valid only for the same session, route and filter.
-        binding = (tenant_id, token, route, status)
         try:
-            after = _read_cursor(cursor_key, binding, cursor) if cursor is not None else ""
-        except ValueError:
-            return _problem("malformed_request", headers, request_id)
+            with open_reader(token) as reader:
+                if reader is None:
+                    return _problem("unauthenticated", headers, request_id)
+                tenant_id = reader.tenant_id
+                meta = {"privacy_level": "L2", "synthetic": True, "request_id": request_id}
+                route_match = program_route or cohort_route
+                resource_id = _uuid(route_match[1]) if route_match else None
+                # A continuation is valid only for the same session, route and filter.
+                binding = (tenant_id, token, route, status)
+                try:
+                    after = _read_cursor(cursor_key, binding, cursor) if cursor is not None else None
+                except ValueError:
+                    return _problem("malformed_request", headers, request_id)
 
-        if list_programs:
-            rows = (programs.get((tenant_id, item)) for item in session.program_ids)
-            visible = (row for row in rows if row is not None
-                       and (status is None or row.get("status") == status))
-            return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, fields=_PROGRAM_FIELDS, meta=meta)
+                if list_programs:
+                    window = reader.program_window(status=status, after=after, size=limit + 1)
+                    return _page(window, limit=limit, key=cursor_key, binding=binding,
+                                 fields=_PROGRAM_FIELDS, meta=meta)
 
-        if program_route:
-            row = programs.get((tenant_id, resource_id)) if resource_id in session.program_ids else None
-            fields = _PROGRAM_FIELDS
-        else:
-            row = cohorts.get((tenant_id, resource_id)) if resource_id in session.cohort_ids else None
-            if row is not None and row["program_id"] not in session.program_ids:
-                row = None
-            fields = _COHORT_FIELDS
+                if program_route:
+                    row, fields = reader.program(resource_id), _PROGRAM_FIELDS
+                else:
+                    row, fields = reader.cohort(resource_id), _COHORT_FIELDS
+                if row is None:
+                    return _problem("not_found", headers, request_id)
 
-        if row is None:
-            return _problem("not_found", headers, request_id)
+                if list_cohorts:
+                    window = reader.cohort_window(resource_id, after=after, size=limit + 1)
+                    return _page(window, limit=limit, key=cursor_key, binding=binding,
+                                 fields=_COHORT_FIELDS, meta=meta)
 
-        if list_cohorts:
-            rows = (cohorts.get((tenant_id, item)) for item in session.cohort_ids)
-            visible = (cohort for cohort in rows if cohort is not None and cohort["program_id"] == resource_id)
-            return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, fields=_COHORT_FIELDS, meta=meta)
-
-        projection = _project(row, fields)
-        # Include the public version and representation, without request metadata.
-        identity = dumps((tenant_id, projection), sort_keys=True, separators=(",", ":"))
-        etag = sha256(identity.encode("utf-8")).hexdigest()
-        return _json({**projection, "meta": meta}, etag=f'"{etag}"')
+                projection = _project(row, fields)
+                # Exclude request metadata from the representation used for the ETag.
+                identity = dumps((tenant_id, projection), sort_keys=True, separators=(",", ":"))
+                etag = sha256(identity.encode("utf-8")).hexdigest()
+                return _json({**projection, "meta": meta}, etag=f'"{etag}"')
+        except ProgramReadUnavailable:
+            return _problem("storage_unavailable", headers, request_id)
 
     return handle
