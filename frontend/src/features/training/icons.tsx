@@ -7,6 +7,11 @@ const PATHS: Record<string, string> = {
     '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><circle cx="17.5" cy="9" r="2.5"/><path d="M17 14.6c2.6.2 4.2 1.8 4.5 4.4"/>',
   assessments:
     '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="M9 13l2 2 4-4"/>',
+  up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  down: '<path d="M12 5v14M6 13l6 6 6-6"/>',
+  minus: '<path d="M5 12h14"/>',
+  ok: '<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>',
+  no: '<circle cx="12" cy="12" r="9"/><path d="M8.5 12h7"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
   chev: '<path d="M15 6l-6 6 6 6"/>',

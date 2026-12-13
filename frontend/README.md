@@ -1,4 +1,4 @@
-Phase 02 foundation, Phase 03 Login, and development-only previews of the Dashboard (04), Smart Data Import (05) and Training Programs & Participants (06). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
+Phase 02 foundation, Phase 03 Login, and development-only previews of the Dashboard (04), Smart Data Import (05) and Training Programs & Participants (06) and Assessments (07). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
 
 ## Prerequisites
 
@@ -70,7 +70,7 @@ Navigation is grouped Workspace / Intelligence & Analytics / Administration. Onl
 
 Six-step wizard in `src/features/data-import/` (Upload → Preview → Mapping → Validation → Review → Summary), built from the approved handoff. Typed reducer in `wizard.ts`; synthetic fixture in `fixtures/`; presentation in `steps/`, `parts/`, `ImportWizard.tsx`.
 
-- **Preview route (development only):** `http://127.0.0.1:5173/dev/data-import-preview` (`npm run dev`). Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds (verified by grepping `dist`). `src/app/devNavigation.ts` enables navigation between the dev previews (since Phase 06: Overview, Data Import, Training Programs, Participants); `AppShell` gained an optional `onNavigate` prop and defines no production routes.
+- **Preview route (development only):** `http://127.0.0.1:5173/dev/data-import-preview` (`npm run dev`). Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds (verified by grepping `dist`). `src/app/devNavigation.ts` enables navigation between the dev previews (since Phase 07: Overview, Data Import, Training Programs, Participants, Assessments); `AppShell` gained an optional `onNavigate` prop and defines no production routes.
 - **Everything is simulated.** No file is read, parsed, uploaded, stored or sent (dropped files are ignored; the sample fixture is used), no network, no persistence, no auth. Formats, destination fields, validation rules, required fields, duplicate/partial-import and retry policies are illustrative and pending backend confirmation. The template download is a disabled placeholder.
 - **State rules:** selecting or removing a file resets the wizard; any mapping change clears the confirmation, resets filters and requires re-passing Validation/Review (`maxStep` capped at 3). Counts come from one source: 200 rows × 8 columns, mapping 6/8, validation 182/12/6, simulated run 197/200 = 98.5%, simulated retry 200/200 = 100%. Failed rows 73–75 are a simulated interruption, not validation findings.
 - **Preview-only controls** (Ready/Loading/Empty/Clean/Failure) live in the floating dev panel, outside the reusable wizard, which receives the condition as a prop.
@@ -94,3 +94,27 @@ Approved identity applied across Login, Dashboard, shell (sidebar, collapsed rai
 - **Logo:** `src/components/brand/Logo.tsx` takes `variant` = `dark` (transparent, for navy: frost-blue symbol #C4D3FE, gold dot + tagline #F5C36A, white wordmark), `light` (transparent, original colours) or `symbol` (compact, collapsed rail). Assets in `src/assets/brand/`; the original `qisha-logo.png` is kept unchanged. No white plate, no glow.
 - **Tokens (`src/styles/tokens.css`):** `--color-pre` (gold), `--color-post` (navy), `--color-pre-outline`, `--color-logo-frost`. Pre-assessment is gold and post-assessment navy in every chart, legend and marker.
 - Decorative light-blue chips/bars became gold; semantic, focus, disabled and missing-data treatments are unchanged. Fonts unchanged (Plus Jakarta Sans, IBM Plex Sans Arabic).
+
+## Phase 07 — Assessments (development preview)
+
+Five bilingual (AR/EN, RTL/LTR) views in `src/features/assessments/`, built on the Frost & Gold shell and the shared Training components/tokens (pre-assessment = gold, post-assessment = navy; heatmap uses the approved gold scale).
+
+- **Preview URLs (development only, `npm run dev`, DEV-guarded in `src/app/routes.tsx`, absent from production builds):**
+  - Overview: `/dev/assessments-preview`
+  - Assessment details: `/dev/assessments-preview/records/A-1002-01-post`
+  - Participant history: `/dev/assessments-preview/history/P-1002`
+  - Paired comparison: `/dev/assessments-preview/compare/P-1014/PRG-02`
+  - Skill results & cohort × skill heatmap: `/dev/assessments-preview/skills`
+- **Architecture:** `types.ts` (proposed shapes, `AssessmentsAdapter`), `adapter.ts` + `fixtures/syntheticAssessments.ts` (synthetic data consistent with Phase 06), `model.ts` (pure, null-safe logic), views, `Assessments.module.css` (tokens only, new classes), `preview/AssessmentsPreview.tsx`. Missing scores are `null` and rendered as "—", never 0; every difference is descriptive (post − pre) with a non-causal note.
+- **Tooltips** open on hover, keyboard focus and touch tap (tap elsewhere or Esc closes) — `useTooltip` in the training UI was extended without changing its API.
+- **Not product features:** the preview state panel, synthetic data and the `/dev/*` routes. Statuses (Completed / Awaiting / Scheduled), the 0–100 scale and the skill model are proposals pending backend confirmation. No Backend/API/ML/NLP/AI, no real data, no dark mode (tokens keep it feasible).
+- **Responsive checks** were done with browser viewport emulation (1440, 1366, 1024, 768, 390, 360); real iOS Safari / Android Chrome devices were not tested.
+
+### Phase 07 — QA results, deviations and limitations
+
+- **Gates (Node 24.24.0):** `typecheck`, `lint`, `format:check` clean; `npm run test` 12 files / 174 tests passed (126 pre-existing assertions untouched, 48 Assessments tests incl. numerical-consistency and regression tests); `npm run build` passes; `dist/assets/*.js` contains no `assessments-preview`, `syntheticAssessments`, `DEV PREVIEW` or fixture ids.
+- **Responsive audit (headless Chromium/Edge emulation, EN + AR, five views):** 320, 360, 375, 390, 412, 768, 1024, 1366, 1440 px — no document-level horizontal overflow, active section tab visible, mobile inputs 16px, touch targets ≥ 44px, tooltips inside the viewport, no console errors. Not tested on physical iPhone/Android, Safari/WebKit or a screen reader.
+- **Root cause of the earlier mobile displacement (Skill Results):** visually-hidden text in empty heatmap cells was `position:absolute` with no positioned ancestor inside the scroll container, so it escaped the clip and widened the page. Fixed with `position: relative` on `.hmw` (no global `overflow-x: hidden`). Pagination, chart labels and the compare difference block were also fixed at 320 px.
+- **Numbers:** 53 records = 39 completed + 11 awaiting post + 3 scheduled; 28 enrolments = 14 complete pairs + 11 awaiting post + 3 without pre. Averages are kept unrounded; one display rule (`fmt`: nearest whole point, halves away from zero) is used everywhere. "Change" is the mean of per-pair differences, so displayed 42 → 61 shows +18 (not 19; unrounded 42.29 → 60.57, +18.29). Missing scores are `null`, shown as "—", never 0. Cells/cohorts with a single pair are marked "n=1"; no production suppression threshold is assumed.
+- **Design deviations / assumptions:** pre/post skill bars are stacked as two rows (same colours) for legibility; Arabic count nouns use proper plural forms; the journey chart keeps time left-to-right in RTL (deliberate, `direction: ltr`); tooltip clamping/touch support was added to the shared Training tooltip.
+- **Known limitations:** per-skill synthetic values differ slightly from Phase 06 skill values (per-skill authoritative source to be confirmed with Amal); the adapter is synchronous and synthetic; heatmap cells and cards remain tab stops (carry tooltip text); no real API, auth or ML.

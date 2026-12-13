@@ -41,6 +41,36 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         }),
       },
       {
+        path: '/dev/assessments-preview',
+        lazy: async () => ({
+          Component: (await import('../features/assessments/preview/AssessmentsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/assessments-preview/records/:recordId',
+        lazy: async () => ({
+          Component: (await import('../features/assessments/preview/AssessmentsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/assessments-preview/history/:participantId',
+        lazy: async () => ({
+          Component: (await import('../features/assessments/preview/AssessmentsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/assessments-preview/compare/:participantId/:programId',
+        lazy: async () => ({
+          Component: (await import('../features/assessments/preview/AssessmentsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/assessments-preview/skills',
+        lazy: async () => ({
+          Component: (await import('../features/assessments/preview/AssessmentsPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FocusEvent, PointerEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
@@ -104,12 +104,17 @@ export function StateBox({
   prefix,
   action,
   onAction,
+  title,
+  body,
 }: {
   kind: 'nd' | 'er';
-  prefix: string;
   action?: 'retry' | 'reset';
   onAction?: () => void;
-}) {
+} & (
+  | { prefix: string; title?: undefined; body?: undefined }
+  /** Explicit copy (used by other features whose strings live in their own namespace). */
+  | { title: string; body: string; prefix?: undefined }
+)) {
   const t = useT();
   return (
     <div className={`${styles.card} ${styles.qState}`}>
@@ -117,8 +122,8 @@ export function StateBox({
         <span className={`${styles.eic}${kind === 'er' ? ` ${styles.er}` : ''}`}>
           <TIcon name={kind === 'er' ? 'err' : 'empty'} />
         </span>
-        <b>{t(`${prefix}_t`)}</b>
-        <p>{t(`${prefix}_s`)}</p>
+        <b>{title ?? t(`${prefix}_t`)}</b>
+        <p>{body ?? t(`${prefix}_s`)}</p>
         {action ? (
           <div className={styles.row}>
             <button type="button" className={`${styles.bt} ${styles.gh} ${styles.sm}`} onClick={onAction}>
@@ -243,8 +248,22 @@ interface TipData {
 }
 
 export function useTooltip() {
-  const [tip, setTip] = useState<{ data: TipData; x: number; y: number } | null>(null);
+  const [tip, setTip] = useState<{ data: TipData; x: number; y: number; b: number } | null>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const hide = useCallback(() => setTip(null), []);
+  // Keep the tooltip fully inside the viewport: centre on the target, flip below when there is no room above.
+  useLayoutEffect(() => {
+    const el = tipRef.current;
+    if (!el || !tip) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = window.innerHeight;
+    let top = tip.y - 8 - h;
+    if (top < 8) top = tip.b + 8;
+    el.style.left = `${Math.max(8, Math.min(vw - w - 8, tip.x - w / 2))}px`;
+    el.style.top = `${Math.max(8, Math.min(vh - h - 8, top))}px`;
+  }, [tip]);
   const show = useCallback((el: HTMLElement) => {
     const raw = el.getAttribute('data-tt');
     if (!raw) return;
@@ -255,7 +274,7 @@ export function useTooltip() {
       return;
     }
     const r = el.getBoundingClientRect();
-    setTip({ data, x: r.left + r.width / 2, y: r.top });
+    setTip({ data, x: r.left + r.width / 2, y: r.top, b: r.bottom });
   }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && hide();
@@ -266,14 +285,31 @@ export function useTooltip() {
       window.removeEventListener('scroll', hide);
     };
   }, [hide]);
+  // Touch: tap an element to open its tooltip (no hover on touch screens); tap elsewhere to close it.
+  useEffect(() => {
+    const onDown = (e: Event) => {
+      if (!(e.target instanceof Element) || !e.target.closest('[data-tt]')) hide();
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [hide]);
   const bind = {
     onPointerOver: (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       const el = (e.target as HTMLElement).closest<HTMLElement>('[data-tt]');
       if (el) show(el);
     },
     onPointerOut: (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       const el = (e.target as HTMLElement).closest<HTMLElement>('[data-tt]');
       if (el && !el.contains(e.relatedTarget as Node | null)) hide();
+    },
+    // Touch / pen have no hover: a tap opens the tooltip (a tap elsewhere closes it, see the document listener).
+    onPointerDown: (e: PointerEvent) => {
+      if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+      if (!(e.target instanceof Element) || e.target.closest('a,button')) return;
+      const el = e.target.closest<HTMLElement>('[data-tt]');
+      if (el) show(el);
     },
     onFocus: (e: FocusEvent) => {
       const el = (e.target as HTMLElement).closest<HTMLElement>('[data-tt]');
@@ -284,15 +320,7 @@ export function useTooltip() {
     },
   };
   const node = tip ? (
-    <div
-      className={`${styles.tip} ${styles.on}`}
-      role="tooltip"
-      style={{
-        left: Math.max(8, Math.min(window.innerWidth - 248, tip.x - 110)),
-        top: Math.max(8, tip.y - 8),
-        transform: 'translateY(-100%)',
-      }}
-    >
+    <div className={`${styles.tip} ${styles.on}`} role="tooltip" ref={tipRef}>
       <div className={styles.th}>{tip.data.h}</div>
       {tip.data.r.map((r, i) => (
         <div key={i} className={styles.tr}>

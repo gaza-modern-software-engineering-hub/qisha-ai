@@ -1,0 +1,1188 @@
+/*
+ * Assessments (Phase 07). Frost & Gold. Layout, cards, tables, filters and charts reuse the shared Training styles;
+ * this module adds only what is new. Colours come from tokens (pre = gold, post = navy), never hard-coded
+ * except the approved heatmap gold scale, so a future dark theme only has to remap the tokens.
+ */
+@keyframes growx {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+/* ---- section navigation (links, not tabs) ---- */
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  margin-block-start: 12px;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 76%);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgb(196 211 254 / 70%);
+  overflow-x: auto;
+  scrollbar-width: none;
+  box-shadow: 0 8px 20px -16px rgb(31 50 112 / 40%);
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tabs a {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-muted);
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background 0.25s,
+    color 0.25s;
+}
+
+.tabs a svg {
+  inline-size: 17px;
+  block-size: 17px;
+}
+
+.tabs a:hover {
+  color: var(--color-primary-dark);
+  background: var(--color-support-2);
+}
+
+.tabs a[aria-current='page'] {
+  background: linear-gradient(135deg, var(--color-primary), var(--color-primary-dark));
+  color: var(--color-on-primary);
+  box-shadow: 0 8px 16px -10px rgb(31 50 112 / 90%);
+}
+
+.tabs a[aria-current='page']::after {
+  content: '';
+  position: absolute;
+  inset-block-end: 3px;
+  inset-inline: 38%;
+  block-size: 3px;
+  border-radius: 3px;
+  background: var(--color-accent);
+}
+
+.tabs a:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* ---- legend: pre = gold, post = navy ---- */
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--color-muted);
+  font-weight: 600;
+}
+
+.legend i {
+  display: inline-block;
+  inline-size: 11px;
+  block-size: 11px;
+  margin-inline-end: 6px;
+  border-radius: 4px;
+  vertical-align: -1px;
+}
+
+.legend .g i {
+  background: var(--color-pre);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
+}
+
+.legend .n i {
+  background: linear-gradient(var(--color-primary), var(--color-post));
+}
+
+/* ---- change chip (descriptive) ---- */
+.chg {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  block-size: 24px;
+  padding: 0 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgb(245 195 106 / 26%);
+  border: 1px solid rgb(245 195 106 / 85%);
+  color: var(--color-text);
+  white-space: nowrap;
+}
+
+.chg svg {
+  inline-size: 12px;
+  block-size: 12px;
+  stroke-width: 2.6;
+}
+
+.chg.dn {
+  background: var(--color-surface);
+  border-color: var(--color-primary);
+  color: var(--color-primary-dark);
+}
+
+.chg.z {
+  background: var(--color-canvas);
+  border-color: var(--color-support-1);
+  color: var(--color-muted);
+}
+
+.chg.lg {
+  block-size: 36px;
+  padding: 0 16px;
+  font-size: 17px;
+}
+
+.chg.lg svg {
+  inline-size: 15px;
+  block-size: 15px;
+}
+
+.dnote {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--color-muted);
+}
+
+.dnote svg {
+  inline-size: 14px;
+  block-size: 14px;
+  color: var(--color-primary);
+}
+
+.mu {
+  color: var(--color-muted);
+  font-weight: 500;
+}
+
+/* ---- pairing status ---- */
+.stk {
+  display: flex;
+  gap: 3px;
+  block-size: 16px;
+  margin: 4px 0 14px;
+}
+
+.stk i {
+  display: block;
+  border-radius: 6px;
+  min-inline-size: 8px;
+  flex: var(--f) 1 0;
+  transform-origin: var(--so);
+  animation: growx 1s var(--ease) both;
+}
+
+.stk .p,
+.sl .p i {
+  background: linear-gradient(90deg, var(--color-primary), var(--color-post));
+}
+
+.stk .w,
+.sl .w i {
+  background: var(--color-pre);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
+}
+
+.stk .s,
+.sl .s i {
+  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, #fff 3px 5px);
+  box-shadow: inset 0 0 0 1.5px var(--color-muted);
+}
+
+.sl {
+  display: grid;
+  gap: 10px;
+}
+
+.sl div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sl div i {
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 4px;
+  flex: none;
+}
+
+.sl div b {
+  margin-inline-start: auto;
+  font-size: 15px;
+}
+
+/* ---- score cards ---- */
+.cmp {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+  margin-block-start: 12px;
+}
+
+.cmp.two {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.sc {
+  position: relative;
+  overflow: hidden;
+}
+
+.sc.pre {
+  border-block-start: 4px solid var(--color-pre);
+}
+
+.sc.post {
+  border-block-start: 4px solid var(--color-post);
+}
+
+.sc .tp {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-muted);
+}
+
+.sc .big {
+  margin-block-start: 12px;
+  font-size: 58px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: var(--color-text);
+}
+
+.sc .big small {
+  font-size: 15px;
+  color: var(--color-muted);
+  font-weight: 600;
+  margin-inline-start: 6px;
+  letter-spacing: 0;
+}
+
+.sc .big.none {
+  font-size: 34px;
+  color: var(--color-muted);
+}
+
+.sc .meta {
+  margin-block-start: 14px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.meter {
+  position: relative;
+  block-size: 10px;
+  border-radius: 99px;
+  background: var(--color-canvas);
+  margin-block-start: 16px;
+}
+
+.meter i {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: var(--v);
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--color-primary), var(--color-post));
+  transform-origin: var(--so);
+  animation: growx 1s var(--ease) both;
+}
+
+.sc.pre .meter i {
+  background: linear-gradient(90deg, var(--color-accent-tint), var(--color-pre));
+}
+
+.mid {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 10px;
+  text-align: center;
+  min-inline-size: 150px;
+}
+
+.mid .ln {
+  inline-size: 2px;
+  block-size: 26px;
+  border-radius: 2px;
+  background: linear-gradient(var(--color-pre), var(--color-post));
+}
+
+.mid small {
+  font-size: 11.5px;
+  color: var(--color-muted);
+  font-weight: 600;
+  max-inline-size: 150px;
+  line-height: 1.45;
+}
+
+/* ---- heatmap (real table) ---- */
+.hmw {
+  /* Containing block for visually-hidden (position:absolute) text inside cells, so it cannot widen the page. */
+  position: relative;
+  padding: 3px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.hm {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 4px;
+  font-size: 13px;
+  min-inline-size: 520px;
+}
+
+.hm th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-muted);
+  padding: 6px;
+  text-align: center;
+}
+
+.hm th[scope='row'] {
+  text-align: start;
+  white-space: nowrap;
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.hm td {
+  block-size: 48px;
+  min-inline-size: 64px;
+  text-align: center;
+  border-radius: 11px;
+  font-size: 14px;
+  font-weight: 700;
+  background: var(--color-accent);
+  color: var(--color-text);
+  transition: transform 0.2s;
+  box-shadow: inset 0 0 0 1px rgb(23 33 61 / 8%);
+}
+
+.hm td small {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.85;
+  line-height: 1.2;
+}
+
+.hm td svg {
+  inline-size: 12px;
+  block-size: 12px;
+  stroke-width: 2.6;
+  margin-inline-end: 3px;
+  vertical-align: -1px;
+}
+
+.hm td:hover {
+  transform: scale(1.04);
+}
+
+.hm td:focus-visible {
+  outline: 3px solid var(--color-primary-dark);
+  outline-offset: 1px;
+}
+
+.hm td.neg,
+.scale .sw.neg {
+  background: var(--color-surface);
+  box-shadow: inset 0 0 0 2px var(--color-primary);
+  color: var(--color-primary-dark);
+}
+
+.hm td.zr,
+.scale .sw.zr {
+  background: var(--color-canvas);
+  box-shadow: none;
+  border: 1.5px dashed var(--color-muted);
+  color: var(--color-text);
+}
+
+.hm td.na,
+.scale .sw.na {
+  background: repeating-linear-gradient(135deg, rgb(85 96 126 / 16%) 0 5px, var(--color-canvas) 5px 10px);
+  color: #3e4866;
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.scale {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-block-start: 10px;
+  font-size: 11.5px;
+  color: var(--color-muted);
+  font-weight: 600;
+  flex-wrap: wrap;
+}
+
+.scale .bar {
+  inline-size: 150px;
+  block-size: 12px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #fdf1d6, #f5c36a, #e3a53f);
+  box-shadow: inset 0 0 0 1px rgb(23 33 61 / 15%);
+}
+
+:global(html[dir='rtl']) .scale .bar {
+  background: linear-gradient(270deg, #fdf1d6, #f5c36a, #e3a53f);
+}
+
+.scale .gl {
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.scale .sw {
+  inline-size: 18px;
+  block-size: 14px;
+  border-radius: 5px;
+  display: inline-block;
+  margin-inline-start: 8px;
+}
+
+/* ---- skill cards ---- */
+.skg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.skc {
+  gap: 12px;
+}
+
+.skc h3 {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.skc .row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.skc .vv {
+  font-size: 13px;
+  color: var(--color-muted);
+  font-weight: 600;
+}
+
+.skc .vv b {
+  color: var(--color-text);
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+
+.skc .ft {
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+
+/* ---- timeline ---- */
+.tl {
+  list-style: none;
+  display: grid;
+  gap: 2px;
+  padding: 0;
+  margin: 0;
+}
+
+.tl li {
+  position: relative;
+  padding-inline-start: 30px;
+}
+
+.tl li::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 9px;
+  inset-block: 0 -2px;
+  inline-size: 2px;
+  background: rgb(196 211 254 / 80%);
+}
+
+.tl li:first-child::before {
+  inset-block-start: 26px;
+}
+
+.tl li:last-child::before {
+  inset-block-end: calc(100% - 26px);
+}
+
+.tl li:only-child::before {
+  display: none;
+}
+
+.tl .dot {
+  position: absolute;
+  inset-inline-start: 2px;
+  inset-block-start: 19px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 50%;
+  background: var(--color-pre);
+  box-shadow:
+    0 0 0 4px #fff,
+    0 0 0 5.5px var(--color-support-1);
+}
+
+.tl .dot.po {
+  background: var(--color-post);
+}
+
+.tl .dot.ns {
+  background: #fff;
+  border: 2px dashed var(--color-muted);
+}
+
+.tl a {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  min-block-size: 48px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  text-decoration: none;
+  color: inherit;
+  transition: background 0.2s;
+}
+
+.tl a:hover {
+  background: rgb(220 228 255 / 50%);
+}
+
+.tl a:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 1px;
+}
+
+.tl .dd {
+  font-size: 12px;
+  color: var(--color-muted);
+  font-weight: 600;
+  min-inline-size: 84px;
+}
+
+.tl .pg {
+  flex: 1 1 160px;
+  min-inline-size: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.tl .pg small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--color-muted);
+  font-weight: 500;
+}
+
+.tl .scv {
+  font-size: 18px;
+  font-weight: 700;
+  min-inline-size: 36px;
+  text-align: end;
+}
+
+/* ---- journey chart (SVG, axes always LTR) ---- */
+.jr {
+  inline-size: 100%;
+}
+
+.jr svg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  overflow: visible;
+  direction: ltr;
+}
+
+.jr text {
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: 12.5px;
+  fill: var(--color-muted);
+  font-weight: 600;
+}
+
+.jr .gl {
+  stroke: var(--color-support-1);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.jr .ln {
+  stroke: var(--color-primary);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  fill: none;
+}
+
+.jr .pt {
+  outline: none;
+  cursor: pointer;
+}
+
+.jr .pt .pre,
+.jr .pt .pst {
+  transition: r 0.2s;
+}
+
+.jr .pt:hover .pre,
+.jr .pt:focus .pre,
+.jr .pt:hover .pst,
+.jr .pt:focus .pst {
+  r: 9;
+}
+
+.jr .hit {
+  fill: transparent;
+}
+
+.jr .pt:focus-visible .pre,
+.jr .pt:focus-visible .pst {
+  stroke: var(--color-text);
+  stroke-width: 2.5;
+}
+
+.jr .pre {
+  fill: var(--color-pre);
+  stroke: var(--color-post);
+  stroke-width: 2;
+}
+
+.jr .pst {
+  fill: var(--color-post);
+  stroke: #fff;
+  stroke-width: 2.5;
+}
+
+/* ---- info list ---- */
+.dl {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+
+.dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-block-end: 1px dashed rgb(196 211 254 / 90%);
+  font-size: 13px;
+}
+
+.dl div:last-child {
+  border-block-end: 0;
+}
+
+.dl dt {
+  color: var(--color-muted);
+  font-weight: 600;
+}
+
+.dl dd {
+  font-weight: 700;
+  text-align: end;
+  margin: 0;
+}
+
+/* ---- shows / does not show ---- */
+.sn {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.sn > div {
+  border-radius: 14px;
+  padding: 14px 16px;
+  border: 1px solid rgb(196 211 254 / 80%);
+  background: rgb(242 243 248 / 60%);
+}
+
+.sn h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  margin-block-end: 8px;
+}
+
+.sn h2 svg {
+  inline-size: 18px;
+  block-size: 18px;
+  color: var(--color-primary);
+}
+
+.sn .no {
+  background: rgb(245 195 106 / 14%);
+  border-color: rgb(245 195 106 / 60%);
+}
+
+.sn .no h2 svg {
+  color: var(--color-text);
+}
+
+.sn ul {
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text);
+  padding: 0;
+  margin: 0;
+}
+
+.sn li {
+  display: flex;
+  gap: 8px;
+}
+
+.sn li::before {
+  content: '';
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  margin-block-start: 8px;
+  background: var(--color-primary);
+}
+
+.sn .no li::before {
+  background: var(--color-pre);
+  box-shadow: 0 0 0 1px var(--color-pre-outline);
+}
+
+/* ---- pickers and context ---- */
+.pick {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.pick .lbl {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--color-muted);
+}
+
+.pick select {
+  min-block-size: 40px;
+  min-inline-size: 240px;
+  max-inline-size: 100%;
+}
+
+.ctx {
+  display: grid;
+  gap: 14px;
+}
+
+.ctx .r {
+  display: grid;
+  gap: 6px;
+}
+
+.ctx .r .t {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  gap: 8px;
+}
+
+.stage {
+  padding-block-end: env(safe-area-inset-bottom);
+}
+
+.gap {
+  margin-block-start: 12px;
+}
+
+/* ---- breakpoints ---- */
+@media (width <= 1180px) {
+  .skg {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (width <= 900px) {
+  .cmp,
+  .cmp.two {
+    grid-template-columns: 1fr;
+  }
+
+  .mid {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    min-inline-size: 0;
+  }
+
+  .mid .ln {
+    inline-size: 26px;
+    block-size: 2px;
+  }
+
+  .mid small {
+    max-inline-size: none;
+  }
+
+  .sn {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (width <= 640px) {
+  .jr text {
+    font-size: 20px;
+  }
+
+  .skg {
+    grid-template-columns: 1fr;
+  }
+
+  .sc .big {
+    font-size: 46px;
+  }
+
+  .pick select {
+    min-block-size: 40px;
+    min-inline-size: 0;
+    inline-size: 100%;
+  }
+
+  .pick {
+    inline-size: 100%;
+  }
+
+  .tl .scv {
+    margin-inline-start: auto;
+  }
+
+  .tabs a {
+    min-block-size: 48px;
+  }
+
+  .hm td {
+    min-block-size: 48px;
+  }
+}
+
+/* Touch devices: comfortable 48px targets for controls added by this module. */
+@media (pointer: coarse) {
+  .tabs a,
+  .tl a {
+    min-block-size: 48px;
+  }
+}
+
+/* Applied to toolbars, segmented controls and pagination so every control meets a 48px touch target. */
+@media (pointer: coarse), (width <= 640px) {
+  .t48 :is(button, select, input[type='search'], a) {
+    min-block-size: 48px;
+  }
+
+  .t48 button {
+    min-inline-size: 48px;
+  }
+
+  .t48 a[class*='rowgo'] {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  /* 16px prevents iOS Safari from zooming the page when a field gets focus. */
+  .t48 :is(select, input) {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stk i,
+  .meter i,
+  .dtrack i,
+  .skbar i {
+    animation: none;
+  }
+
+  .hm td,
+  .tl a,
+  .skrow,
+  .jr .pt .pre,
+  .jr .pt .pst {
+    transition: none;
+  }
+
+  .hm td:hover {
+    transform: none;
+  }
+}
+
+/* ---- skill rows on the details view ---- */
+.skrows {
+  display: grid;
+  gap: 4px;
+}
+
+.skrow {
+  display: grid;
+  grid-template-columns: minmax(96px, 0.8fr) minmax(0, 2fr) 40px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  min-block-size: 48px;
+}
+
+.skrow:hover,
+.skrow:focus-visible {
+  background: rgb(220 228 255 / 45%);
+  outline: none;
+}
+
+.skrow:focus-visible {
+  box-shadow: 0 0 0 3px var(--color-primary);
+}
+
+.skrow strong {
+  text-align: end;
+  font-size: 15px;
+}
+
+.skbar {
+  position: relative;
+  display: block;
+  block-size: 12px;
+  border-radius: 99px;
+  background: var(--color-canvas);
+}
+
+.skbar i {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: var(--v);
+  border-radius: 99px;
+  background: var(--color-pre);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
+  transform-origin: var(--so);
+  animation: growx 0.9s var(--ease) both;
+}
+
+.skbar i.po {
+  background: linear-gradient(90deg, var(--color-primary), var(--color-post));
+  box-shadow: none;
+}
+
+.skbar.na {
+  background: repeating-linear-gradient(135deg, rgb(85 96 126 / 16%) 0 5px, var(--color-canvas) 5px 10px);
+}
+
+.mark {
+  position: absolute;
+  inset-block: -3px;
+  inset-inline-start: var(--v);
+  inline-size: 4px;
+  margin-inline-start: -2px;
+  border-radius: 2px;
+  background: var(--color-pre);
+  box-shadow: 0 0 0 1.5px var(--color-pre-outline);
+}
+
+.pairrow {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.pv {
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.sw.zr,
+.sw.neg,
+.sw.na {
+  display: inline-block;
+}
+
+/* Grid items must be allowed to shrink so inner scroll containers (tables, heatmap) scroll instead of widening the page. */
+.mw0 {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.hint {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-muted);
+  margin: 0;
+}
+
+/* Program names under the bar chart: equal columns that wrap instead of widening the page. */
+.xlab {
+  display: flex;
+  gap: 6px;
+  padding-inline-start: 36px;
+  padding-block-start: 6px;
+}
+
+.xlab span {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.brk {
+  padding: 0 16px 14px;
+}
+
+/* ---- skill card: pre and post on separate rows (same colours, no overlap) ---- */
+.dual {
+  display: grid;
+  gap: 8px;
+}
+
+.drow {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 34px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+
+.drow b {
+  color: var(--color-text);
+  font-size: 15px;
+  text-align: end;
+}
+
+.dtrack {
+  position: relative;
+  display: block;
+  block-size: 10px;
+  border-radius: 99px;
+  background: var(--color-canvas);
+}
+
+.dtrack i {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: var(--v);
+  border-radius: 99px;
+  transform-origin: var(--so);
+  animation: growx 0.9s var(--ease) both;
+}
+
+.dpre .dtrack i {
+  background: var(--color-pre);
+  box-shadow: inset 0 0 0 1px var(--color-pre-outline);
+}
+
+.dpost .dtrack i {
+  background: linear-gradient(90deg, var(--color-primary), var(--color-post));
+}
+
+/* Single-pair heatmap cell: a small dotted corner mark, never a group benchmark. */
+.hm td.one {
+  position: relative;
+}
+
+.hm td.one::after {
+  content: '';
+  position: absolute;
+  inset-block-start: 5px;
+  inset-inline-end: 5px;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-text);
+  background: transparent;
+}
+
+/* Pagination wraps instead of widening the page (8 numbered pages at 48px do not fit in 292px). */
+.pgs {
+  flex-wrap: wrap;
+  max-inline-size: 100%;
+}
+
+.t48 label {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.t48 input[type='search'] {
+  min-inline-size: 0;
+  inline-size: 100%;
+}
+
+.dl a {
+  display: inline-block;
+  min-block-size: 24px;
+  line-height: 24px;
+}
+
+@media (pointer: coarse), (width <= 640px) {
+  .dl a {
+    min-block-size: 44px;
+    line-height: 44px;
+  }
+}

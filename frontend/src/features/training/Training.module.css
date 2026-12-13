@@ -2717,3 +2717,13 @@
 .qRw .ct > span {
   margin-top: 3px;
 }
+
+/* Touch screens: breadcrumb links reach a 44px target (no visual change on desktop). */
+@media (pointer: coarse) {
+  .qCrumb a {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
