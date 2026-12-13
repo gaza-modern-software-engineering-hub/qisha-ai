@@ -247,6 +247,7 @@ class _Session:
     mfa_pending: bool
     reauthenticated_at: datetime | None
     flow_reference: str | None = None
+    step_up_factor_verified: bool = False
 
 
 def _digest(value):
@@ -282,12 +283,12 @@ class SessionService:
         self._lock = RLock()
 
     def _issue(self, store, now, *, identity, mfa_pending, issued_at, reauthenticated_at,
-               flow_reference=None):
+               flow_reference=None, step_up_factor_verified=False):
         identifier = token_urlsafe(32)
         csrf_token = token_urlsafe(32)
         store[_digest(identifier)] = _Session(
             _digest(csrf_token), issued_at, now, identity, mfa_pending,
-            reauthenticated_at, flow_reference,
+            reauthenticated_at, flow_reference, step_up_factor_verified,
         )
         prefix = "__Host-qisha_pre_session" if identity is None else "__Host-qisha_session"
         same_site = self._policy.same_site
@@ -604,11 +605,13 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.CSRF_REJECTED,
                                             AuthReasonCode.CSRF_REJECTED)
             identity = record.identity
+            factor_verified = False
             try:
                 verified = self._reauthenticate_identity(identity, password)
-                if (verified and identity.role in SENSITIVE_ROLES
-                        and self._policy.mfa_option is not MfaOption.DISABLED):
-                    verified = self._verify_factor(identity, self._policy.mfa_option, factor_proof)
+                if (verified and self._policy.mfa_option is not MfaOption.DISABLED
+                        and (identity.role in SENSITIVE_ROLES or factor_proof is not None)):
+                    factor_verified = self._verify_factor(identity, self._policy.mfa_option, factor_proof) is True
+                    verified = factor_verified
             except Exception:
                 verified = False
             if not verified:
@@ -621,7 +624,8 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.REAUTH_REJECTED)
             issued = self._issue(self._sessions, now, identity=identity, mfa_pending=False,
-                                 issued_at=record.issued_at, reauthenticated_at=now)
+                                 issued_at=record.issued_at, reauthenticated_at=now,
+                                 step_up_factor_verified=factor_verified)
             event = self._event(
                 now=now, event_type=AuthEventType.REAUTH, outcome=AuditOutcome.SUCCEEDED,
                 action="reauthenticate", identity=identity,
@@ -639,9 +643,8 @@ class SessionService:
 
         SoD is evaluated on the person elsewhere; this method never changes the
         user identifier or authentication epoch. A sensitive target requires a
-        fresh step-up and the configured factor proof, so a session that was
-        reauthenticated while holding a non-sensitive role cannot switch into a
-        sensitive role without proving the factor. The caller supplies current
+        fresh step-up with an explicitly verified factor. The factor may be
+        verified at reauthentication or provided during this switch. The caller supplies current
         role assignments, re-read from authoritative state for every switch.
         """
         with self._lock:
@@ -695,11 +698,14 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.REAUTH_REQUIRED,
                                             AuthReasonCode.REAUTH_REJECTED)
             if target in SENSITIVE_ROLES:
-                try:
-                    factor_verified = self._verify_factor(
-                        record.identity, self._policy.mfa_option, factor_proof)
-                except Exception:
-                    factor_verified = False
+                factor_verified = factor_proof is None and record.step_up_factor_verified
+                if factor_proof is not None:
+                    try:
+                        factor_verified = self._verify_factor(
+                            record.identity, self._policy.mfa_option, factor_proof
+                        ) is True
+                    except Exception:
+                        factor_verified = False
                 if not factor_verified:
                     self._emit(self._event(
                         now=now, event_type=AuthEventType.ROLE_SWITCHED,
@@ -759,6 +765,15 @@ class SessionService:
             return True
 
     def revoke_account(self, tenant_id, user_id, *, actor=None):
+        return self._revoke_identity_sessions(tenant_id, user_id, actor, "revoke_account")
+
+    def revoke_role(self, tenant_id, user_id, role, *, actor=None):
+        """Revoke sessions bound to one role on one tenant account."""
+        if not isinstance(role, Role):
+            raise ValueError("A role revocation requires a known role")
+        return self._revoke_identity_sessions(tenant_id, user_id, actor, "revoke_role", role=role)
+
+    def _revoke_identity_sessions(self, tenant_id, user_id, actor, action, *, role=None):
         if actor is not None and not isinstance(actor, Identity):
             raise ValueError("A revocation actor must be a current identity")
         if actor is not None and actor.tenant_id != tenant_id:
@@ -767,12 +782,13 @@ class SessionService:
             now = self._clock()
             keys = [key for key, record in self._sessions.items()
                     if record.identity is not None
-                    and (record.identity.tenant_id, record.identity.user_id) == (tenant_id, user_id)]
+                    and (record.identity.tenant_id, record.identity.user_id) == (tenant_id, user_id)
+                    and (role is None or record.identity.role is role)]
             for key in keys:
                 self._sessions.pop(key)
                 self._emit(self._event(
-                    now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.SUCCEEDED,
-                    action="revoke_account", identity=actor,
+                    now=now, event_type=AuthEventType.SESSION,
+                    outcome=AuditOutcome.SUCCEEDED, action=action, identity=actor,
                     reason_code=AuthReasonCode.SESSION_REVOKED,
                     session_reference=key.hex()[:16],
                 ))

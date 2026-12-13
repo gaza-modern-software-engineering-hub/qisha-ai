@@ -45,6 +45,7 @@ REQUESTER, TRAINER, APPROVER, OTHER_APPROVER, FOREIGN_APPROVER = map(
     synthetic_id, ("requester", "trainer", "approver", "other-approver", "foreign-approver")
 )
 UNBOUND_APPROVER = synthetic_id("unbound-approver")
+ME, MANAGER, REVIEW_GRANTEE = map(synthetic_id, ("me", "manager", "review-grantee"))
 RUN, OTHER_RUN, FOREIGN_RUN, UNKNOWN_RUN = map(
     synthetic_id, ("run", "other-run", "foreign-run", "unknown-run")
 )
@@ -63,6 +64,9 @@ class GrantContractTests(unittest.TestCase):
         roles = (
             (TENANT_A, REQUESTER, Role.ORG_ADMIN),
             (TENANT_A, TRAINER, Role.TRAINER),
+            (TENANT_A, ME, Role.ME_OFFICER),
+            (TENANT_A, MANAGER, Role.TRAINING_MANAGER),
+            (TENANT_A, REVIEW_GRANTEE, Role.EXPERT_APPROVER),
             (TENANT_A, APPROVER, Role.EXPERT_APPROVER),
             (TENANT_A, OTHER_APPROVER, Role.EXPERT_APPROVER),
             (TENANT_A, UNBOUND_APPROVER, Role.EXPERT_APPROVER),
@@ -238,6 +242,7 @@ class GrantContractTests(unittest.TestCase):
                 run_audited=run_audited,
                 record_audit=self._record_audit,
             )
+            self.addCleanup(self.handler.close)
         request_headers = {
             "Accept-Language": "en",
             "Cookie": f"__Host-qisha_session={actor.identifier}",
@@ -251,15 +256,17 @@ class GrantContractTests(unittest.TestCase):
         status, response_headers, payload = self.handler(method, path, request_headers, body)
         return status, {name.lower(): value for name, value in response_headers.items()}, payload
 
-    def _request_grant(self):
+    def _request_grant(self, grant_type="TEACH", grantee=TRAINER, *, key="request-key",
+                       extra=None):
+        body = {
+            "grant_type": grant_type, "grantee_user_id": grantee, "scope": SCOPE.copy(),
+            "valid_from": START.isoformat().replace("+00:00", "Z"),
+            "valid_to": END.isoformat().replace("+00:00", "Z"), "reason": {"code": REASON},
+        }
+        body.update(extra or {})
         return self._send(
             "POST", GRANTS, self.requester,
-            headers={"Idempotency-Key": synthetic_id("request-key")},
-            body={
-                "grant_type": "TEACH", "grantee_user_id": TRAINER, "scope": SCOPE.copy(),
-                "valid_from": START.isoformat().replace("+00:00", "Z"),
-                "valid_to": END.isoformat().replace("+00:00", "Z"), "reason": {"code": REASON},
-            },
+            headers={"Idempotency-Key": synthetic_id(key)}, body=body,
         )
 
     def _get_grant(self, grant_id, actor=None):
@@ -345,6 +352,7 @@ class GrantContractTests(unittest.TestCase):
         # The requester and trainer are conflicted, and the other Experts
         # remain assigned only in the wrong group or tenant.
         isolated = type(self)(self._testMethodName)
+        self.addCleanup(isolated.doCleanups)
         isolated.setUp()
         del isolated.authorities[TENANT_A, APPROVER]
         # Read persisted state through A-11/A-13 while the pending
@@ -419,6 +427,74 @@ class GrantContractTests(unittest.TestCase):
                 self._assert_denial_audited(since, user, tenant)
                 self.assertFalse(any(event.event_type == "grant.approved" for event in self.audit[since:]))
                 self._assert_grant_unchanged(etag, pending)
+
+    def test_independent_rejection_is_final_and_never_enables_teaching_access(self):
+        etag, pending = self._reviewable_grant()
+        grant_id = pending["id"]
+        outsider = self._as_expert(TENANT_A, OTHER_APPROVER)
+        self.assertEqual(self._decide("reject", outsider, grant_id, etag)[0], 404)
+        reviewer = self._sign_in(TENANT_A, APPROVER)
+        status, _, problem = self._decide("reject", reviewer, grant_id, etag)
+        self.assertEqual((status, problem["code"]), (403, "reauth_required"))
+        reviewer = self._step_up(reviewer)
+        self.assertEqual(self._decide("reject", reviewer, grant_id, '"stale"')[0], 412)
+        self._assert_grant_unchanged(etag, pending)
+
+        since = len(self.audit)
+        status, headers, body = self._decide("reject", reviewer, grant_id, etag)
+        self.assertEqual((status, body.get("state")), (200, "REJECTED"))
+        self.assertIsNone(body["approved_by"])
+        self.assertIsNone(body["audit_ref"])
+        self._event("grant.rejected", APPROVER, grant_id, since)
+        current_etag = headers["etag"]
+        self.assertNotEqual(current_etag, etag)
+        self.assertEqual(self._decide("approve", reviewer, grant_id, current_etag)[0], 409)
+        self._assert_forbidden_results()
+
+    def test_non_teach_grant_lifecycles_use_canonical_types_roles_and_purposes(self):
+        reviewer = self._as_expert(TENANT_A, APPROVER)
+        cases = (
+            ("QUALITY", ME, Role.ME_OFFICER, "QUALITY_ASSURANCE"),
+            ("REVIEW", REVIEW_GRANTEE, Role.EXPERT_APPROVER, "REVIEW_DECISION"),
+            ("TM_INDIVIDUAL", MANAGER, Role.TRAINING_MANAGER, "PROGRAM_MANAGEMENT"),
+            ("DELEGATED_REVIEW", ME, Role.ME_OFFICER, "REVIEW_DECISION"),
+            ("EXPORT", ME, Role.ME_OFFICER, "AGGREGATE_EXPORT"),
+        )
+        for grant_type, subject, role, purpose in cases:
+            with self.subTest(grant_type=grant_type):
+                since = len(self.audit)
+                status, _, grant = self._request_grant(grant_type, subject, key=grant_type)
+                self.assertEqual(status, 201)
+                self.assertEqual((grant["grant_type"], grant["grantee_role"], grant["purpose_code"]),
+                                 (grant_type, role.value, purpose))
+                self._event("grant.requested", REQUESTER, grant["id"], since)
+                etag, _ = self._get_grant(grant["id"], reviewer)
+                since = len(self.audit)
+                status, headers, active = self._decide("approve", reviewer, grant["id"], etag)
+                self.assertEqual((status, active["state"]), (200, "ACTIVE"))
+                event = self._event("grant.approved", APPROVER, grant["id"], since)
+                self.assertEqual(active["audit_ref"], event.event_id)
+
+                grantee = self._sign_in(TENANT_A, subject)
+                status, _, listed = self._send("GET", f"{GRANTS}?grant_type={grant_type}", grantee)
+                self.assertEqual(status, 200)
+                self.assertEqual([item["id"] for item in listed["data"]], [grant["id"]])
+                self.assertEqual(self._read_results()[0], 403)
+                since = len(self.audit)
+                status, _, revoked = self._decide("revoke", reviewer, grant["id"], headers["etag"])
+                self.assertEqual((status, revoked["state"]), (200, "REVOKED"))
+                self._event("grant.revoked", APPROVER, grant["id"], since)
+
+    def test_grant_request_cannot_change_type_or_purpose_or_widen_a_role(self):
+        self.assertEqual(self._request_grant("QUALITY", ME)[0], 201)
+        self.assertEqual(self._request_grant("EXPORT", ME)[0], 409)
+        self.assertEqual(self._request_grant("QUALITY", TRAINER, key="wrong-role")[0], 403)
+        self.assertEqual(self._request_grant("EXPORT", REQUESTER, key="org-admin")[0], 403)
+        self.assertEqual(self._request_grant("SENSITIVE_ROLE", ME, key="role-path")[0], 403)
+        status, _, body = self._request_grant(
+            "QUALITY", ME, key="purpose", extra={"purpose_code": "AGGREGATE_EXPORT"}
+        )
+        self.assertEqual((status, body["code"]), (422, "validation_failed"))
 
     def test_revocation_denies_the_very_next_use_in_the_same_session(self):
         etag, pending = self._reviewable_grant()

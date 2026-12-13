@@ -1,4 +1,4 @@
-"""Local synthetic HTTP binding for W04-03 TEACH grants and R12 reads."""
+"""Local synthetic HTTP binding for scoped grant decisions and TEACH R12 reads."""
 
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -24,9 +24,11 @@ from .recovery_http import _json, _problem, _reason, _session_id, _uuid
 
 
 _GRANTS = "/api/v1/grants"
-_GRANT_ROUTE = _GRANTS + r"/([^/]+)(?:/(approve|revoke))?"
+_GRANT_ROUTE = _GRANTS + r"/([^/]+)(?:/(approve|reject|revoke))?"
 _RESULTS_ROUTE = r"/api/v1/calculation-runs/([^/]+)/individual-results"
 _SCOPE_KEYS = ("program_id", "cohort_id", "group_id")
+_REQUESTABLE_GRANTS = {grant_type.name: grant_type for grant_type in GRANT_CAPABILITIES
+                       if grant_type is not GrantType.SENSITIVE_ROLE}
 _TEACH = GrantType.TEACH
 _PURPOSE = GRANT_CAPABILITIES[_TEACH].purpose_code
 _FLAGS = FeatureFlags(nlp_enabled=False, l3_enabled=False, export_enabled=False)
@@ -75,10 +77,12 @@ def _tag(row, state):
 
 
 def _grant_payload(row, state):
+    grant_type = GrantType(row["grant_type"])
     return {
-        "id": row["id"], "grant_type": _TEACH.name, "grantee_user_id": row["grantee_id"],
-        "grantee_role": Role.TRAINER.value, "scope": _scope_fields(loads(row["scope"])),
-        "purpose_code": _PURPOSE, "state": state.name, "requested_by": row["requester_id"],
+        "id": row["id"], "grant_type": grant_type.name, "grantee_user_id": row["grantee_id"],
+        "grantee_role": row["grantee_role"], "scope": _scope_fields(loads(row["scope"])),
+        "purpose_code": GRANT_CAPABILITIES[grant_type].purpose_code, "state": state.name,
+        "requested_by": row["requester_id"],
         "approved_by": row["approved_by"], "audit_ref": row["approval_ref"],
         "valid_from": row["starts_at"].replace("+00:00", "Z"),
         "valid_to": row["ends_at"].replace("+00:00", "Z"), "version": row["version"],
@@ -88,11 +92,12 @@ def _grant_payload(row, state):
 
 def _policy_grant(row, status):
     program, cohort, group = loads(row["scope"])
+    grant_type = GrantType(row["grant_type"])
     return Grant(
-        grant_id=row["id"], tenant_id=row["tenant_id"], grant_type=_TEACH,
-        grantee_user_id=row["grantee_id"], grantee_role=Role.TRAINER,
+        grant_id=row["id"], tenant_id=row["tenant_id"], grant_type=grant_type,
+        grantee_user_id=row["grantee_id"], grantee_role=Role(row["grantee_role"]),
         requested_by=row["requester_id"], requester_role=Role.ORG_ADMIN,
-        approved_by=row["approved_by"], purpose_code=_PURPOSE,
+        approved_by=row["approved_by"], purpose_code=GRANT_CAPABILITIES[grant_type].purpose_code,
         evidence_ref=row["request_ref"],
         valid_from=datetime.fromisoformat(row["starts_at"]),
         valid_to=datetime.fromisoformat(row["ends_at"]), status=status,
@@ -118,6 +123,11 @@ class _GrantHandler:
         self._reason_codes = frozenset(reason_codes)
         self._ledger = GrantLedger(run_audited, record_audit)
         self._lock = Lock()
+
+    def close(self):
+        """Release the ledger owned by this binding."""
+        with self._lock:
+            self._ledger.close()
 
     def assignments(self, *, tenant_id, user_id, as_of):
         """Current server-side staff facts for the M02 policy port."""
@@ -258,7 +268,7 @@ class _GrantHandler:
 
     def _state(self, row, now):
         state = GrantStatus(row["state"])
-        if state is GrantStatus.REVOKED:
+        if state in (GrantStatus.REJECTED, GrantStatus.REVOKED):
             return state
         if now >= datetime.fromisoformat(row["ends_at"]):
             return GrantStatus.EXPIRED
@@ -287,7 +297,13 @@ class _GrantHandler:
             return self._deny("forbidden", headers, actor, now)
 
         fields = {"grant_type", "grantee_user_id", "scope", "valid_from", "valid_to", "reason"}
-        if not isinstance(body, dict) or set(body) != fields or body["grant_type"] != _TEACH.name:
+        if not isinstance(body, dict) or set(body) != fields or not isinstance(body["grant_type"], str):
+            return self._deny("validation_failed", headers, actor, now)
+        if body["grant_type"] == GrantType.SENSITIVE_ROLE.name:
+            # A sensitive role is granted through a scoped role assignment.
+            return self._deny("forbidden", headers, actor, now)
+        grant_type = _REQUESTABLE_GRANTS.get(body["grant_type"])
+        if grant_type is None:
             return self._deny("validation_failed", headers, actor, now)
         subject = _uuid(body["grantee_user_id"])
         scope = _scope(body["scope"])
@@ -299,12 +315,15 @@ class _GrantHandler:
         identity = self._identities.get((actor.tenant_id, subject))
         if identity is None or not self._scope_exists(actor.tenant_id, scope):
             return self._deny("not_found", headers, actor, now)
-        if identity.role is not Role.TRAINER or subject == actor.user_id:
+        if subject == actor.user_id or identity.role not in GRANT_CAPABILITIES[grant_type].grantee_roles:
+            return self._deny("forbidden", headers, actor, now)
+        if not self._grantee_role_current(actor.tenant_id, subject, identity.role):
             return self._deny("forbidden", headers, actor, now)
 
         code, note = reason
-        request_digest = sha256(dumps((subject, scope, start.isoformat(), end.isoformat(), code, note))
-                                .encode("utf-8")).hexdigest()
+        facts = (subject, grant_type.value, identity.role.value, scope, start.isoformat(),
+                 end.isoformat(), code, note)
+        request_digest = sha256(dumps(facts).encode("utf-8")).hexdigest()
         replay_key = sha256(key.encode("ascii")).hexdigest()
         replay = self._ledger.replay(actor.tenant_id, actor.user_id, replay_key)
         if replay is not None:
@@ -326,12 +345,13 @@ class _GrantHandler:
             sql.execute(
                 """
                 INSERT INTO grant_requests (
-                    tenant_id, id, grantee_id, requester_id, replay_key, request_digest,
-                    scope, starts_at, ends_at, state, request_ref, request_note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tenant_id, id, grantee_id, grant_type, grantee_role, requester_id,
+                    replay_key, request_digest, scope, starts_at, ends_at, state, request_ref, request_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (actor.tenant_id, grant_id, subject, actor.user_id, replay_key, request_digest,
-                 dumps(scope), start.isoformat(), end.isoformat(), state.value, event.event_id, note),
+                (actor.tenant_id, grant_id, subject, grant_type.value, identity.role.value,
+                 actor.user_id, replay_key, request_digest, dumps(scope), start.isoformat(),
+                 end.isoformat(), state.value, event.event_id, note),
             )
 
         error = self._write(event, insert, headers, actor, now,
@@ -349,24 +369,24 @@ class _GrantHandler:
         subject = filters.get("grantee_user_id", [None])[0]
         if subject is not None and _uuid(subject) is None:
             return self._deny("validation_failed", headers, actor, now)
-        if actor.role not in (Role.ORG_ADMIN, Role.EXPERT_APPROVER, Role.TRAINER):
-            return self._deny("forbidden", headers, actor, now)
-        if actor.role is Role.TRAINER and subject not in (None, actor.user_id):
-            return _response_list([])
-        if actor.role is Role.TRAINER:
+        if actor.role not in (Role.ORG_ADMIN, Role.EXPERT_APPROVER):
+            if subject not in (None, actor.user_id):
+                return _response_list([])
             subject = actor.user_id
+        grant_type = filters.get("grant_type", [None])[0]
         data = []
         for row in self._ledger.list(actor.tenant_id, _uuid(subject)):
             if not self._can_see(actor, row, now):
                 continue
             state = self._state(row, now)
-            if filters.get("state", [state.name])[0].upper() == state.name and (
-                filters.get("grant_type", [_TEACH.name])[0] == _TEACH.name
-            ):
+            if (filters.get("state", [state.name])[0].upper() == state.name
+                    and (grant_type is None or grant_type == GrantType(row["grant_type"]).name)):
                 data.append(_grant_payload(row, state))
         return _response_list(data)
 
     def _can_see(self, actor, row, now, *, revoke=False):
+        if actor.user_id == row["grantee_id"]:
+            return True
         scope = loads(row["scope"])
         if actor.role is Role.EXPERT_APPROVER:
             return actor.user_id in self._parties(row) or self._authorized_reviewer(
@@ -393,7 +413,7 @@ class _GrantHandler:
                         parties=parties, revoke=action == "revoke")
         if not guard():
             return self._deny("forbidden", headers, actor, now, resource_id=grant_id)
-        if action == "approve" and not self._sessions.has_fresh_step_up(actor.session_id):
+        if action in ("approve", "reject") and not self._sessions.has_fresh_step_up(actor.session_id):
             return self._deny("reauth_required", headers, actor, now, resource_id=grant_id)
         if "if-match" not in headers:
             return self._deny("precondition_required", headers, actor, now, resource_id=grant_id)
@@ -407,7 +427,15 @@ class _GrantHandler:
 
         if action == "approve":
             return self._approve(row, state, guard, headers, actor, now, reason)
+        if action == "reject":
+            return self._reject(row, state, headers, actor, now, reason)
         return self._revoke(row, state, guard, headers, actor, now, reason)
+
+    def _grantee_role_current(self, tenant, subject, role):
+        identity = self._identities.get((tenant, subject))
+        return identity is not None and self._sessions.has_current_identity(
+            tenant, subject, role, identity.auth_epoch
+        )
 
     def _approve(self, row, state, guard, headers, actor, now, reason):
         grant_id = row["id"]
@@ -417,8 +445,14 @@ class _GrantHandler:
         # The pending candidate carries its verified request event. Only the
         # committed approval event can satisfy the separate R12 use check.
         candidate = replace(_policy_grant(row, state), approved_by=actor.user_id, audit_ref=row["request_ref"])
+
+        def can_commit():
+            return (guard() and self._sessions.has_fresh_step_up(actor.session_id)
+                    and self._grantee_role_current(actor.tenant_id, candidate.grantee_user_id,
+                                                   candidate.grantee_role))
+
         decision = review_grant(
-            grant=candidate, actor=actor, as_of=now, authority_current=lambda *_: guard(),
+            grant=candidate, actor=actor, as_of=now, authority_current=lambda *_: can_commit(),
             resolve_audit_reference=partial(self._ledger.has_event, event_type="grant.requested",
                                             actor=row["requester_id"]),
             fresh_step_up=self._sessions.has_fresh_step_up(actor.session_id), record_event=self._ledger.record,
@@ -441,11 +475,48 @@ class _GrantHandler:
                 (state.value, actor.user_id, event.event_id, note, actor.tenant_id, grant_id),
             )
 
-        error = self._write(event, activate, headers, actor, now, guard=guard)
+        error = self._write(event, activate, headers, actor, now, guard=can_commit)
         if error:
             return error
         committed = self._ledger.get(actor.tenant_id, grant_id)
         return _json(200, _grant_payload(committed, state), ETag=_tag(committed, state))
+
+    def _reject(self, row, state, headers, actor, now, reason):
+        grant_id = row["id"]
+        if state is not GrantStatus.AWAITING_DECISION:
+            return self._deny("state_conflict", headers, actor, now, resource_id=grant_id)
+        if not self._ledger.has_event(
+            actor.tenant_id, row["request_ref"], grant_id, "grant.requested", row["requester_id"]
+        ):
+            return self._deny("forbidden", headers, actor, now, resource_id=grant_id)
+
+        code, note = reason
+        rejected = GrantStatus.REJECTED
+        event = self._event(actor, now, "grant.rejected", AuditOutcome.SUCCEEDED, grant_id,
+                            code, reference=row["request_ref"], after=rejected.value)
+
+        def reject(sql):
+            sql.execute(
+                """
+                UPDATE grant_requests
+                SET state = ?, rejection_ref = ?, rejection_note = ?, version = version + 1
+                WHERE tenant_id = ? AND id = ?
+                """,
+                (rejected.value, event.event_id, note, actor.tenant_id, grant_id),
+            )
+
+        def can_commit():
+            at = self._clock()
+            return (self._sessions.has_fresh_step_up(actor.session_id)
+                    and self._authorized_reviewer(actor, loads(row["scope"]), at,
+                                                  parties=self._parties(row))
+                    and at < datetime.fromisoformat(row["ends_at"]))
+
+        error = self._write(event, reject, headers, actor, now, guard=can_commit)
+        if error:
+            return error
+        committed = self._ledger.get(actor.tenant_id, grant_id)
+        return _json(200, _grant_payload(committed, rejected), ETag=_tag(committed, rejected))
 
     def _revoke(self, row, state, guard, headers, actor, now, reason):
         grant_id = row["id"]
@@ -475,7 +546,8 @@ class _GrantHandler:
 
     def _active_grant(self, actor, scope, now):
         for row in self._ledger.list(actor.tenant_id, actor.user_id):
-            if (row["state"] == GrantStatus.ACTIVE.value and _covers(loads(row["scope"]), scope)
+            if (row["grant_type"] == _TEACH.value and row["grantee_role"] == actor.role.value
+                    and row["state"] == GrantStatus.ACTIVE.value and _covers(loads(row["scope"]), scope)
                     and datetime.fromisoformat(row["starts_at"]) <= now < datetime.fromisoformat(row["ends_at"])
                     and self._ledger.has_event(actor.tenant_id, row["approval_ref"], row["id"],
                                                "grant.approved", row["approved_by"])):
@@ -518,7 +590,7 @@ class _GrantHandler:
 def create_grants_handler(*, sessions, clock, identities, tenant_data_levels, staff_assignments,
                           current_authority, current_revocation_authority, calculation_runs,
                           reason_codes, run_audited, record_audit=None):
-    """Bind A-11/12/13/14/16 and M-05 to trusted local L2 facts.
+    """Bind scoped grants and the TEACH M-05 projection to trusted local L2 facts.
 
     Supply M12's audited transaction runner from the local composition caller.
     The handler owns the connections and serializes decisions, writes and reads.
