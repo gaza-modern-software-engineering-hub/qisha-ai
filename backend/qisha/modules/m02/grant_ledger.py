@@ -1,0 +1,130 @@
+"""Transactional SQLite ledger for the local synthetic grant binding."""
+
+from dataclasses import asdict
+from json import dumps
+from sqlite3 import Row, connect
+from uuid import uuid4
+
+from qisha.modules.m12.contracts import AuditOutcome
+
+
+_GRANT_SCHEMA = """
+CREATE TABLE grant_requests (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    grantee_id TEXT NOT NULL,
+    requester_id TEXT NOT NULL,
+    replay_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    request_ref TEXT NOT NULL,
+    request_note TEXT,
+    approved_by TEXT,
+    approval_ref TEXT,
+    approval_note TEXT,
+    revoked_by TEXT,
+    revoked_at TEXT,
+    revoke_reason TEXT,
+    revoke_note TEXT,
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, requester_id, replay_key),
+    FOREIGN KEY (request_ref) REFERENCES grant_audit(event_id) DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (approval_ref) REFERENCES grant_audit(event_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE INDEX grant_subject ON grant_requests (tenant_id, grantee_id, state);
+"""
+
+_AUDIT_SCHEMA = """
+CREATE TABLE grant_audit (
+    event_id TEXT PRIMARY KEY,
+    tenant_id TEXT,
+    resource_id TEXT,
+    event_type TEXT NOT NULL,
+    actor_id TEXT,
+    content TEXT NOT NULL
+);
+"""
+
+
+class GrantLedger:
+    """Own the primary and independent denial transactions for one L2 binding.
+
+    The SQLite stores are process-local. The optional observer is a synthetic
+    test hook that runs before appending to the authoritative store and may
+    raise to fail the operation. External observer effects are not transactional.
+    The caller serializes access to both connections.
+    """
+
+    def __init__(self, run_audited, observe):
+        self._db = connect(":memory:", isolation_level=None, check_same_thread=False)
+        self._db.row_factory = Row
+        self._db.execute("PRAGMA foreign_keys = ON")
+        self._db.executescript(_AUDIT_SCHEMA + _GRANT_SCHEMA)
+        self._denials = connect(":memory:", isolation_level=None, check_same_thread=False)
+        self._denials.executescript(_AUDIT_SCHEMA)
+        self._run_audited = run_audited
+        self._observe = observe
+
+    def get(self, tenant, grant_id):
+        return self._db.execute(
+            "SELECT * FROM grant_requests WHERE tenant_id = ? AND id = ?", (tenant, grant_id)
+        ).fetchone()
+
+    def replay(self, tenant, actor, key):
+        return self._db.execute(
+            "SELECT * FROM grant_requests WHERE tenant_id = ? AND requester_id = ? AND replay_key = ?",
+            (tenant, actor, key),
+        ).fetchone()
+
+    def list(self, tenant, grantee=None):
+        if grantee is None:
+            return self._db.execute(
+                "SELECT * FROM grant_requests WHERE tenant_id = ? ORDER BY id", (tenant,)
+            ).fetchall()
+        return self._db.execute(
+            "SELECT * FROM grant_requests WHERE tenant_id = ? AND grantee_id = ? ORDER BY id",
+            (tenant, grantee),
+        ).fetchall()
+
+    def _append(self, connection, event):
+        if self._observe is not None and self._observe(event) is False:
+            raise OSError("Audit append rejected")
+        content = asdict(event)
+        content["occurred_at"] = event.occurred_at.isoformat()
+        connection.execute(
+            "INSERT INTO grant_audit VALUES (?, ?, ?, ?, ?, ?)",
+            (event.event_id, event.tenant_id, event.resource_id, event.event_type,
+             event.actor_id, dumps(content)),
+        )
+
+    def record(self, event):
+        connection = self._denials if event.outcome is AuditOutcome.DENIED else self._db
+        self._append(connection, event)
+
+    def has_event(self, tenant, reference, grant_id, event_type, actor):
+        return self._db.execute(
+            """
+            SELECT 1 FROM grant_audit
+            WHERE event_id = ? AND tenant_id = ? AND resource_id = ?
+              AND event_type = ? AND actor_id = ?
+            """,
+            (reference, tenant, grant_id, event_type, actor),
+        ).fetchone() is not None
+
+    def write(self, event, *, authorize, mutate, denied_event):
+        return self._run_audited(
+            connection=self._db,
+            tenant_id=event.tenant_id,
+            actor_id=event.actor_id,
+            logical_key=event.resource_id,
+            physical_attempt_id=str(uuid4()),
+            authorize=authorize,
+            mutate=mutate,
+            append_success=lambda sql, _: self._append(sql, event),
+            append_denial=lambda attempt: self.record(denied_event(attempt["reason_code"])),
+            report_gap=lambda gap: self.record(denied_event(gap["code"])),
+        )
