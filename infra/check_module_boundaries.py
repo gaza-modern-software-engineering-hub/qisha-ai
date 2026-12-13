@@ -110,7 +110,20 @@ def check_source(tree, path, project_names, graph):
                 graph[module].add(target)
                 if target not in ALLOWED_IMPORTS[module]:
                     report("FORBIDDEN_IMPORT", node, f"{module} -> {target}")
-            if public or (not module and not composition) or "*" in qualified:
+            # Entry-point wrappers can delegate without adding a package binding.
+            owner = parents.get(node)
+            internal_delegate = (
+                len(path.parts) == 4 and path.name in {"__init__.py", "ports.py"}
+                and isinstance(node, ast.ImportFrom) and node.level == 1
+                and node.module and target == module
+                and isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and isinstance(parents.get(owner), ast.Module)
+            )
+            if (
+                (public and not internal_delegate)
+                or (not module and not composition)
+                or "*" in qualified
+            ):
                 report("IMPORT_BOUNDARY", node, display)
                 continue
 

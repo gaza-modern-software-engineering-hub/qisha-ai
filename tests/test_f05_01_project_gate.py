@@ -95,6 +95,28 @@ class ProjectGateTests(unittest.TestCase):
                 self.assertIn("IMPORT_BOUNDARY", output)
                 self.assertIn(Path(bridge).name, output)
 
+    def test_interface_delegates_only_to_same_module_inside_a_function(self):
+        cases = (
+            ("__init__.py", "def project():\n    from .disclosure import project", 0),
+            ("ports.py", "def render():\n    from .disclosure import project", 0),
+            ("ports.py", "from .disclosure import project", 1),
+            ("contracts.py", "def project():\n    from .disclosure import project", 1),
+            ("__init__.py", "def render():\n    from ..m15.numbers import format_exact", 1),
+            ("ports.py", "def render():\n    from qisha.modules.m15.numbers import format_exact", 1),
+        )
+        for filename, source, expected in cases:
+            with self.subTest(filename=filename, source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scaffold(root)
+                write_fixture(root, "backend/qisha/modules/m11/disclosure.py")
+                write_fixture(root, "backend/qisha/modules/m15/numbers.py")
+                write_fixture(root, Path("backend/qisha/modules/m11") / filename, source)
+                code, output = run_checker("--project-root", str(root))
+                self.assertEqual(code, expected, output)
+                if expected:
+                    self.assertIn("IMPORT_BOUNDARY", output)
+                    self.assertIn(filename, output)
+
     def test_project_gate_reports_cycle_in_actual_import_edges(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
