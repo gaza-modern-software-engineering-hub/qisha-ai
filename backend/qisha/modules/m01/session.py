@@ -498,10 +498,9 @@ class SessionService:
         """Convenience accessor; resolve() is the typed contract."""
         return self.resolve(identifier).identity
 
-    @staticmethod
-    def recovery_proof_store(records):
+    def recovery_proof_store(self, records):
         """Bind server-owned L2 proof contexts to the protected M01 adapter."""
-        return LocalRecoveryProofs(records)
+        return LocalRecoveryProofs(records, self._policy.allowed_origins)
 
     @contextmanager
     def credential_change(self):
@@ -514,13 +513,14 @@ class SessionService:
         with self._lock:
             try:
                 identity = self._current_identity(tenant_id, user_id)
-                return (
-                    isinstance(identity, Identity)
-                    and (identity.tenant_id, identity.user_id, identity.role, identity.auth_epoch)
-                    == (tenant_id, user_id, role, auth_epoch)
-                    and (not callable(self._assigned_roles)
-                         or role in self._assigned_roles(identity))
-                )
+                if (not isinstance(identity, Identity) or type(auth_epoch) is not int
+                        or (identity.tenant_id, identity.user_id, identity.role, identity.auth_epoch)
+                        != (tenant_id, user_id, role, auth_epoch)):
+                    return False
+                if not callable(self._assigned_roles):
+                    return True
+                roles = self._assigned_roles(identity)
+                return isinstance(roles, (frozenset, set, tuple, list)) and role in roles
             except Exception:
                 return False
 

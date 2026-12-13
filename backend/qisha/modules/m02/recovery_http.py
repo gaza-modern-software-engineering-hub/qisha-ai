@@ -1,14 +1,17 @@
 """Local L2 HTTP binding for W04-03 recovery requests and credential recovery.
 
 The caller supplies server-owned account and authority facts. The handler owns
-one process-local ledger and serializes access to it. The audit sink is trusted
-to append or raise before appending. The session service fences logins and
-session checks during local credential publication. A persistent deployment
-requires the PostgreSQL transaction and protected institutional broker in
-W04-02 sections 20.1 and 21.1.
+one process-local ledger and serializes access to it. The audit sink must append
+once or raise before appending. Callbacks must not reenter the handler or write
+to fenced state during publication. The shared session service fences logins and
+session checks. The host must serialize any other writes to the local stores.
+The guarantee is process-local and assumes normal in-memory dict writes.
+A persistent deployment requires the PostgreSQL transaction and protected
+institutional broker in W04-02 sections 20.1 and 21.1.
 """
 
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest, digest
@@ -30,6 +33,7 @@ _REVIEW_CELL = CANONICAL_BUNDLE.cell(Role.EXPERT_APPROVER, "R02", Action.APPROVE
 _CREATE_ROUTE = r"/api/v1/users/([^/]+)/recovery-codes"
 _RECEIPT_ROUTE = r"/api/v1/recovery-requests/([^/]+)(?:/(decision|issue|revoke|redeem))?"
 _SCOPE_FIELDS = ("program_id", "cohort_id", "group_id")
+_HEADER_NAME = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 
 _PROBLEMS = {
     "unknown_parameter": (400, "Unknown parameter", "معامل غير معروف"),
@@ -110,6 +114,8 @@ def _uuid(value):
 
 
 def _scope(account):
+    if not isinstance(account, dict):
+        return ()
     scope = account.get("scope_ref", {})
     if not isinstance(scope, dict) or set(scope) - set(_SCOPE_FIELDS):
         return ()
@@ -122,10 +128,12 @@ def _scope(account):
 
 def _binding(account, now):
     scope = _scope(account)
+    if not scope:
+        return None
     versions = (account.get("account_version"), account.get("auth_epoch"))
     first_activation = account.get("first_activation")
     never_activated = account.get("never_activated")
-    if not scope or any(type(version) is not int or version < 1 for version in versions):
+    if any(type(version) is not int or version < 1 for version in versions):
         return None
     if (first_activation is None) == (never_activated is None):
         return None
@@ -159,6 +167,21 @@ def _session_id(value):
     return morsel.value if morsel else ""
 
 
+def _normalized_headers(headers):
+    if not isinstance(headers, Mapping):
+        return None
+    normalized = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or not fullmatch(_HEADER_NAME, name):
+            return None
+        name = name.lower()
+        if (name in normalized or not isinstance(value, str)
+                or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value)):
+            return None
+        normalized[name] = value
+    return normalized
+
+
 def _problem(code, headers, *, retry_after=None):
     status, english, arabic = _PROBLEMS[code]
     language = headers.get("accept-language", "ar").lower()
@@ -185,7 +208,7 @@ def _receipt(request, state):
 
 
 def _state(request, now):
-    if request.state in ("pending", "issued") and now >= request.expires_at:
+    if request.state in ("pending", "approved", "issued") and now >= request.expires_at:
         return "expired"
     return request.state
 
@@ -253,7 +276,9 @@ class _RecoveryHandler:
         self.digest_key = token_bytes(32)
 
     def __call__(self, method, path, headers, body=None):
-        headers = {name.lower(): value for name, value in headers.items()}
+        if not isinstance(method, str) or not isinstance(path, str):
+            return _problem("malformed_request", {})
+        headers = _normalized_headers(headers)
         route, _, query = path.partition("?")
         create = fullmatch(_CREATE_ROUTE, route) if method == "POST" else None
         receipt = fullmatch(_RECEIPT_ROUTE, route)
@@ -262,15 +287,16 @@ class _RecoveryHandler:
             with self.lock, self.sessions.credential_change():
                 return self._redeem(_uuid(receipt[1]), headers, body, query, self.clock())
 
+        if headers is None:
+            return _problem("malformed_request", {})
         receipt_route = receipt and (
             (method == "GET" and action is None)
             or (method == "POST" and action in ("decision", "issue", "revoke"))
         )
         if not create and not receipt_route:
             return _problem("not_found", headers)
-
         sid = _session_id(headers.get("cookie", ""))
-        with self.lock:
+        with self.lock, self.sessions.credential_change():
             actor = self.sessions.current(sid)
             if actor is None:
                 return _problem("unauthenticated", headers)
@@ -294,17 +320,17 @@ class _RecoveryHandler:
                     return _problem("unavailable", headers)
                 if type(retry_after) is int and retry_after > 0:
                     return _problem("rate_limited", headers, retry_after=retry_after)
+                if self.sessions.current(sid) != actor:
+                    return _problem("unauthenticated", headers)
+                now = self.clock()
             if create:
                 return self._create(_uuid(create[1]), actor, headers, body, now)
             request = self.requests.get((actor.tenant_id, _uuid(receipt[1])))
             if request is None:
                 return self._deny("not_found", headers, actor, now)
+            if action == "issue":
+                return self._issue(request, actor, sid, headers, body, now)
             account = self.accounts.get((actor.tenant_id, request.subject_id), {})
-            if action in ("issue", "revoke"):
-                with self.sessions.credential_change():
-                    if action == "issue":
-                        return self._issue(request, actor, sid, headers, body, now)
-                    return self._existing(method, action, request, account, actor, sid, headers, body, now)
             return self._existing(method, action, request, account, actor, sid, headers, body, now)
 
     def _event(self, request, actor, now, event_type, outcome, *, reason=None, event_id=None):
@@ -409,6 +435,7 @@ class _RecoveryHandler:
             authority = self.current_authority(actor.tenant_id, actor.user_id)
         except Exception:
             return self._deny("not_found", headers, actor, now)
+        stepped_up = self.sessions.has_fresh_step_up(sid)
         now = self.clock()
         # The authority reader can refresh account facts while resolving delegation.
         # Use the latest scope and binding for the response or state transition.
@@ -417,6 +444,7 @@ class _RecoveryHandler:
             return self._deny("not_found", headers, actor, now)
         if (not isinstance(authority, IndependentAuthority)
                 or not isinstance(authority.scope, AuthorityScope)
+                or type(authority.auth_epoch) is not int
                 or authority.tenant_id != actor.tenant_id or authority.user_id != actor.user_id
                 or not authority.scope.covers(request.binding.scope_ref)):
             return self._deny("not_found", headers, actor, now)
@@ -431,7 +459,7 @@ class _RecoveryHandler:
             if method == "GET":
                 return self._deny("not_found", headers, actor, now)
             return self._deny("separation_of_duties", headers, actor, now, request=request)
-        if not self.sessions.has_fresh_step_up(sid):
+        if not stepped_up:
             return self._deny("reauth_required", headers, actor, now)
         if method == "GET":
             detail = {
@@ -484,13 +512,22 @@ class _RecoveryHandler:
         return _json(200, _receipt(decided, decided.state), ETag=decided.version_tag)
 
 
-    def _approval_is_current(self, request, now):
+    def _current_approval(self, request):
         try:
             authority = self.current_authority(request.tenant_id, request.decided_by)
         except Exception:
-            return False
+            return None
+        if self.sessions.has_current_identity(
+            request.tenant_id, request.decided_by, Role.EXPERT_APPROVER, request.approver_epoch,
+        ):
+            return authority
+        return None
+
+    @staticmethod
+    def _approval_is_current(request, authority, now):
         return (
             isinstance(authority, IndependentAuthority)
+            and type(authority.auth_epoch) is int
             and authority.approval_reference == request.authority_ref
             and authority_failure(
                 authority=authority, tenant_id=request.tenant_id, user_id=request.decided_by,
@@ -498,9 +535,6 @@ class _RecoveryHandler:
                 auth_epoch=request.approver_epoch, as_of=now,
                 forbidden_persons=frozenset({request.requester_id, request.subject_id}),
             ) is None
-            and self.sessions.has_current_identity(
-                request.tenant_id, request.decided_by, Role.EXPERT_APPROVER, request.approver_epoch,
-            )
         )
 
     def _issue(self, request, actor, sid, headers, body, now):
@@ -510,24 +544,31 @@ class _RecoveryHandler:
             or _scope(self.accounts.get(subject_key, {})) != request.binding.scope
         ):
             return self._deny("not_found", headers, actor, now)
+        if request.subject_id == actor.user_id:
+            return self._deny("separation_of_duties", headers, actor, now, request=request)
         if not self.sessions.has_fresh_step_up(sid):
             return self._deny("reauth_required", headers, actor, now)
-        if request.state not in ("approved", "issued") or now >= request.expires_at:
-            return _problem("state_conflict", headers)
-        if not self._approval_is_current(request, now):
-            return self._deny("forbidden", headers, actor, now, request=request)
+        if _state(request, now) not in ("approved", "issued"):
+            return self._deny("state_conflict", headers, actor, now, request=request)
+        authority = self._current_approval(request)
+        stepped_up = self.sessions.has_fresh_step_up(sid)
+        now = self.clock()
         account = self.accounts.get(subject_key, {})
         if _scope(account) != request.binding.scope:
             return self._deny("not_found", headers, actor, now)
+        if not self._approval_is_current(request, authority, now):
+            return self._deny("forbidden", headers, actor, now, request=request)
+        if _state(request, now) not in ("approved", "issued"):
+            return self._deny("state_conflict", headers, actor, now, request=request)
         if (_binding(account, now) != request.binding
                 or account.get("institutional_delivery_approved") is not True):
             return self._deny("forbidden", headers, actor, now, request=request)
-        if not self.sessions.has_fresh_step_up(sid):
+        if not stepped_up:
             return self._deny("reauth_required", headers, actor, now)
 
         key = _uuid(headers.get("idempotency-key"))
         if key is None:
-            return _problem("malformed_request", headers)
+            return self._deny("malformed_request", headers, actor, now, request=request)
         request_digest = digest(
             self.digest_key, f"A-20/{request.receipt_id}".encode("ascii"), "sha256",
         )
@@ -538,22 +579,26 @@ class _RecoveryHandler:
         if replay is not None and (body is not None or not compare_digest(
             replay.request_digest, request_digest,
         )):
-            return _problem("idempotency_key_reused", headers)
+            return self._deny("idempotency_key_reused", headers, actor, now, request=request)
         if body is not None:
-            return _problem("validation_failed", headers)
+            return self._deny("validation_failed", headers, actor, now, request=request)
         if replay is not None:
             if now >= replay.expires_at:
-                return _problem("state_conflict", headers)
+                return self._deny("state_conflict", headers, actor, now, request=request)
+            event = self._event(request, actor, now, "user.recovery_issue_replayed",
+                                AuditOutcome.PERMITTED)
+            if not self._append(event):
+                return _problem("unavailable", headers)
             return _json(
                 200, _receipt(request, "issued"), **{"Idempotent-Replayed": "true"},
             )
         if request.state != "approved":
-            return _problem("state_conflict", headers)
+            return self._deny("state_conflict", headers, actor, now, request=request)
         outstanding = self.outstanding_codes.get(subject_key)
         if outstanding is not None:
             previous = self.requests[request.tenant_id, outstanding]
             if _state(previous, now) == "issued":
-                return _problem("state_conflict", headers)
+                return self._deny("state_conflict", headers, actor, now, request=request)
 
         code = token_urlsafe(32)
         issued = replace(
@@ -582,17 +627,17 @@ class _RecoveryHandler:
 
     def _revoke(self, request, actor, headers, body, now):
         if "if-match" not in headers:
-            return _problem("precondition_required", headers)
+            return self._deny("precondition_required", headers, actor, now, request=request)
         if headers["if-match"] != self._current_tag(request, now):
-            return _problem("precondition_failed", headers)
-        if request.state not in ("pending", "approved", "issued") or now >= request.expires_at:
-            return _problem("state_conflict", headers)
+            return self._deny("precondition_failed", headers, actor, now, request=request)
+        if _state(request, now) not in ("pending", "approved", "issued"):
+            return self._deny("state_conflict", headers, actor, now, request=request)
         reason = (
             _reason(body["reason"], self.decision_reason_codes)
             if isinstance(body, dict) and set(body) == {"reason"} else None
         )
         if reason is None:
-            return _problem("validation_failed", headers)
+            return self._deny("validation_failed", headers, actor, now, request=request)
 
         verifier = request.verifier
         revoked = replace(
@@ -621,6 +666,32 @@ class _RecoveryHandler:
         ))
         return _recovery_response(403)
 
+    def _redemption_context(self, request, headers, body):
+        authority = self._current_approval(request)
+        requester_current = self.sessions.has_current_identity(
+            request.tenant_id, request.requester_id, Role.ORG_ADMIN, request.verifier.requester_epoch,
+        )
+        now = self.clock()
+        bound = self.recovery_proofs.resolve(headers, body["institutional_proof"], now)
+        if (bound is None or not requester_current or _state(request, now) != "issued"
+                or not self._approval_is_current(request, authority, now)):
+            return None
+        context, proof = bound
+        if (_uuid(proof.get("tenant_id")) != request.tenant_id
+                or proof.get("receipt_id") != request.receipt_id
+                or proof["issued_at"] < request.verifier.issued_at
+                or proof.get("subject_id") != request.subject_id
+                or proof.get("scope_ref") != dict(request.binding.scope)
+                or proof.get("purpose") != request.binding.action
+                or type(proof.get("authority_epoch")) is not int
+                or proof["authority_epoch"] != request.binding.auth_epoch):
+            return None
+        account = self.accounts.get((request.tenant_id, request.subject_id))
+        if (type(account) is not dict or _binding(account, now) != request.binding
+                or account.get("institutional_delivery_approved") is not True):
+            return None
+        return context, proof, account, now
+
     def _redeem(self, receipt_id, headers, body, query, now):
         # This process-local limit is shared across receipt IDs and credentials.
         cutoff = now - timedelta(minutes=1)
@@ -630,42 +701,30 @@ class _RecoveryHandler:
             return _recovery_response(429)
         self.redemption_attempts.append(now)
 
-        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if (receipt_id is None or query or content_type != "application/json"
+        if (headers is None or receipt_id is None or query
+                or headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"
                 or self.recovery_proofs is None or not _redemption_body(body)):
             return self._redeem_denied(now)
         bound = self.recovery_proofs.resolve(headers, body["institutional_proof"], now)
         if bound is None:
             return self._redeem_denied(now)
-        context, proof = bound
+        _, proof = bound
         tenant_id = _uuid(proof.get("tenant_id"))
         if tenant_id is None or proof.get("receipt_id") != receipt_id:
             return self._redeem_denied(now)
         key = (tenant_id, receipt_id)
         request = self.requests.get(key)
-        if request is None or request.state != "issued" or now >= request.expires_at:
+        if (request is None or _state(request, now) != "issued"
+                or request.requester_id == request.subject_id):
             return self._redeem_denied(now)
         verifier = request.verifier
         if (
             verifier is None or verifier.consumed_at is not None or verifier.revoked_at is not None
-            or proof["issued_at"] < verifier.issued_at
-            or proof.get("subject_id") != request.subject_id
-            or proof.get("scope_ref") != dict(request.binding.scope)
-            or proof.get("purpose") != request.binding.action
-            or type(proof.get("authority_epoch")) is not int
-            or proof["authority_epoch"] != request.binding.auth_epoch
             or not compare_digest(verifier.digest, self._code_digest(request, body["code"]))
-            or not self._approval_is_current(request, now)
-            or not self.sessions.has_current_identity(
-                tenant_id, request.requester_id, Role.ORG_ADMIN, verifier.requester_epoch,
-            )
         ):
             return self._redeem_denied(now)
-        subject_key = (tenant_id, request.subject_id)
-        account = self.accounts.get(subject_key)
-        if (type(account) is not dict or _binding(account, now) != request.binding
-                or account.get("institutional_delivery_approved") is not True):
-            return self._redeem_denied(now)
+        if self._redemption_context(request, headers, body) is None:
+            return self._redeem_denied(self.clock())
         if self.hash_password is None:
             return _recovery_response(503)
         try:
@@ -677,6 +736,11 @@ class _RecoveryHandler:
         if password_hash in (body["new_password"], body["new_password"].encode("utf-8")):
             return _recovery_response(503)
 
+        binding = self._redemption_context(request, headers, body)
+        if binding is None:
+            return self._redeem_denied(self.clock())
+        context, proof, account, now = binding
+        subject_key = (tenant_id, request.subject_id)
         redeemed = replace(
             request, state="redeemed", version_tag=_etag(), audit_ref=str(uuid4()),
             verifier=replace(verifier, consumed_at=now),
@@ -713,7 +777,8 @@ def create_recovery_handler(*, sessions, clock, accounts, current_authority,
     a typed scope and versions plus exactly one trusted lineage event.
     The optional shared session limiter returns retry seconds or None.
     For L2 redemption, the trusted fixture broker supplies a plain dict of
-    pre-provisioned contexts and the host supplies a password hash callable.
+    pre-provisioned contexts for configured session origins and the host supplies
+    a password hash callable.
     Session authentication and identity callbacks read the same accounts dict.
     """
     if not isinstance(request_ttl, timedelta) or request_ttl <= timedelta(0):
