@@ -36,7 +36,8 @@ $scratch = Join-Path $scratchRoot ('qisha-batch3-' + [guid]::NewGuid().ToString(
 $dataDir = Join-Path $scratch 'pgdata'
 $initPassword = Join-Path $scratch 'init-password.txt'
 $logDir = Join-Path $checkout '.qisha-local/test-logs'
-$mode = if ($Reference) { 'reference' } else { 'compatibility' }
+# Reference mode reproduces the original Python and PostgreSQL versions with the patched driver.
+$mode = if ($Reference) { 'reference-platform with patched driver' } else { 'compatibility' }
 $log = Join-Path $logDir ("s1-bl-022-batch-3-$mode-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 
 # Restore this PowerShell session's settings even when database setup fails.
@@ -66,8 +67,16 @@ try {
     $env:PYTHONPATH = Join-Path $checkout 'backend'
     "Mode: $mode" | Tee-Object -FilePath $log
     Invoke-CheckedNative $Python @('-VV') | Tee-Object -FilePath $log -Append
-    if (-not $DriverPath) { $DriverPath = Join-Path $checkout '.qisha-local/batch3-python' }
+    if (-not $DriverPath) { $DriverPath = Join-Path $checkout '.qisha-local/batch3-python-3.3.10' }
     $DriverPath = (Resolve-Path -LiteralPath $DriverPath).Path
+    $libraryPath = Join-Path $DriverPath 'psycopg_binary.libs'
+    foreach ($pattern in @('libssl-*.dll', 'libcrypto-*.dll')) {
+        $dll = @(Get-ChildItem -LiteralPath $libraryPath -Filter $pattern -File)
+        if ($dll.Count -ne 1 -or $dll[0].VersionInfo.ProductVersion -cne '3.6.5') {
+            throw 'The pinned binary wheel must bundle OpenSSL 3.6.5.'
+        }
+    }
+    'Bundled OpenSSL 3.6.5' | Tee-Object -FilePath $log -Append
     $env:PYTHONPATH += [IO.Path]::PathSeparator + $DriverPath
     $env:PSYCOPG_IMPL = 'binary'
     @'
@@ -80,8 +89,10 @@ import psycopg_binary
 expected = Path(sys.argv[1]).resolve()
 if not all(Path(module.__file__).resolve().is_relative_to(expected) for module in (psycopg, psycopg_binary)):
     raise SystemExit('Driver must load from the isolated directory')
-if (psycopg.__version__, version('psycopg-binary'), psycopg.pq.__impl__) != ('3.3.4', '3.3.4', 'binary'):
+if (psycopg.__version__, version('psycopg-binary'), psycopg.pq.__impl__) != ('3.3.10', '3.3.10', 'binary'):
     raise SystemExit('The pinned binary driver is required')
+if psycopg.pq.version() != 180004:
+    raise SystemExit('The pinned binary wheel must load libpq 18.4')
 print(f'psycopg {psycopg.__version__}, psycopg-binary {version("psycopg-binary")}, libpq {psycopg.pq.version()}')
 '@ | & $Python -B - $DriverPath | Tee-Object -FilePath $log -Append
     if ($LASTEXITCODE -ne 0) { throw 'Driver provenance or version check failed.' }
