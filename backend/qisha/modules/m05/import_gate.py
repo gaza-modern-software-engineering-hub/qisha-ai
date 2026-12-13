@@ -11,6 +11,8 @@ from hashlib import sha256
 from io import StringIO
 from uuid import UUID
 
+from qisha.modules.m06.contracts import field_key as _header_key, is_predictive_field
+
 
 _FIELD_CLASSES = frozenset({"required", "optional", "session_bound", "prohibited"})
 _FIELD_TYPES = frozenset({
@@ -27,7 +29,6 @@ _CONTEXT_HEADERS = {
 _LIMITS = ("max_bytes", "max_rows", "max_columns", "max_cell_chars")
 _REDACTION_FAILURE = "IMP-REJ-REDACTION-EVIDENCE"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-_ARABIC_HEADER_FOLD = str.maketrans("أإآٱىة", "اااايه", "ـ")
 _PSEUDO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _CODE = re.compile(r"[^\W_][\w.-]*")
 _DIGIT = r"[0-9٠-٩۰-۹]"
@@ -39,15 +40,6 @@ _DATETIME = _DATE + r"T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:Z|[+-][0-9]{2}:[0-9]{2}
 
 class TemplateVersionMismatch(Exception):
     """The inspected template version differs from the locked import batch."""
-
-
-def _header_key(value):
-    normalized = unicodedata.normalize("NFKC", value).casefold().translate(_ARABIC_HEADER_FOLD)
-    return "".join(
-        str(unicodedata.decimal(char)) if char.isdecimal() else char
-        for char in normalized
-        if char not in "_-" and not char.isspace() and not unicodedata.combining(char)
-    )
 
 
 _CONTEXT_KEYS = frozenset(map(_header_key, _CONTEXT_HEADERS))
@@ -153,6 +145,7 @@ def _template_is_usable(template, batch):
 def _prohibited(key, field):
     return (
         key in _PROHIBITED_KEYS
+        or is_predictive_field(key)
         or key.startswith(("cdrisc", "gses"))
         or field.get("classification") == "prohibited"
         or field.get("sensitivity") == "S4"
