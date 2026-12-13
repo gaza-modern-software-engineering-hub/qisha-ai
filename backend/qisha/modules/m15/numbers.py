@@ -59,7 +59,14 @@ class WithheldMetric(TypedDict):
 
 
 def parse_number(text: str | None, *, decimal_sep: str | None = None) -> ExactNumber | None:
-    """Read BR-090 decimal input using the separator declared by the caller."""
+    """Parse signed decimal text exactly under BR-090. A blank cell is missing.
+
+    Import supplies the versioned template separator (including its default),
+    applies file and field limits, and owns sanitized row diagnostics.
+    Measurement validates instrument bounds, score ranges, approved targets,
+    weights, and coverage before calculating results.
+    Python's integer string conversion guard applies during parsing.
+    """
     if decimal_sep not in (None, ".", ",", "٫"):
         raise ValueError("Invalid declared decimal separator")
     if text is None:
