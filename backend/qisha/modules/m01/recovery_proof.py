@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from datetime import datetime
 from hashlib import sha256
 from hmac import compare_digest
-from http.cookies import CookieError, SimpleCookie
+
+from .contracts import recovery_context_cookie
 
 
 def _aware(value):
@@ -30,21 +31,14 @@ class LocalRecoveryProofs:
         if (not isinstance(headers, Mapping) or not isinstance(proof, str)
                 or not proof or len(proof) > 512 or not _aware(now)):
             return None
-        cookie_header = headers.get("cookie", "")
-        if (not isinstance(cookie_header, str)
-                or sum(part.partition("=")[0].strip() == "__Host-Qisha-Recovery"
-                       for part in cookie_header.split(";")) != 1):
+        context = recovery_context_cookie(headers.get("cookie"))
+        if context is None:
             return None
-        cookie = SimpleCookie()
         try:
-            cookie.load(cookie_header)
             submitted_digest = sha256(proof.encode("utf-8")).hexdigest()
-        except (CookieError, UnicodeError):
+        except UnicodeError:
             return None
-        context = cookie.get("__Host-Qisha-Recovery")
-        if context is None or not context.value:
-            return None
-        record = self._records.get(context.value)
+        record = self._records.get(context)
         if type(record) is not dict:
             return None
         issued_at = record.get("issued_at")
@@ -69,7 +63,7 @@ class LocalRecoveryProofs:
             or not compare_digest(proof_digest, submitted_digest)
         ):
             return None
-        return context.value, record
+        return context, record
 
     def mark_consumed(self, context, record, now):
         self._records[context] = {**record, "consumed_at": now}

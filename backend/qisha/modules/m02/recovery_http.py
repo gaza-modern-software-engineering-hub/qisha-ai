@@ -11,6 +11,7 @@ institutional broker in W04-02 sections 20.1 and 21.1.
 """
 
 from collections import deque
+from contextlib import nullcontext
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -284,7 +285,7 @@ class _RecoveryHandler:
         receipt = fullmatch(_RECEIPT_ROUTE, route)
         action = receipt[2] if receipt else None
         if method == "POST" and action == "redeem":
-            with self.lock, self.sessions.credential_change():
+            with self.lock, self.sessions.credential_change(), self._transaction():
                 return self._redeem(_uuid(receipt[1]), headers, body, query, self.clock())
 
         if headers is None:
@@ -296,7 +297,7 @@ class _RecoveryHandler:
         if not create and not receipt_route:
             return _problem("not_found", headers)
         sid = _session_id(headers.get("cookie", ""))
-        with self.lock, self.sessions.credential_change():
+        with self.lock, self.sessions.credential_change(), self._transaction():
             actor = self.sessions.current(sid)
             if actor is None:
                 return _problem("unauthenticated", headers)
@@ -310,6 +311,9 @@ class _RecoveryHandler:
                     code = "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
                     return _problem(code, headers)
 
+            self._lock_tenant(actor.tenant_id)
+            if self.sessions.current(sid) != actor:
+                return _problem("unauthenticated", headers)
             now = self.clock()
             if query:
                 return self._deny("unknown_parameter", headers, actor, now)
@@ -324,14 +328,52 @@ class _RecoveryHandler:
                     return _problem("unauthenticated", headers)
                 now = self.clock()
             if create:
-                return self._create(_uuid(create[1]), actor, headers, body, now)
-            request = self.requests.get((actor.tenant_id, _uuid(receipt[1])))
+                return self._create(_uuid(create[1]), actor, sid, headers, body, now)
+            request = self._get_request(actor.tenant_id, _uuid(receipt[1]))
+            if self.sessions.current(sid) != actor:
+                return _problem("unauthenticated", headers)
+            now = self.clock()
             if request is None:
                 return self._deny("not_found", headers, actor, now)
             if action == "issue":
                 return self._issue(request, actor, sid, headers, body, now)
-            account = self.accounts.get((actor.tenant_id, request.subject_id), {})
-            return self._existing(method, action, request, account, actor, sid, headers, body, now)
+            account = (self._get_account(actor.tenant_id, request.subject_id) or {})
+            if self.sessions.current(sid) != actor:
+                return _problem("unauthenticated", headers)
+            return self._existing(method, action, request, account, actor, sid, headers, body, self.clock())
+
+    def _transaction(self):
+        return nullcontext()
+
+    def _lock_tenant(self, tenant):
+        pass
+
+    def _get_account(self, tenant, subject):
+        return self.accounts.get((tenant, subject))
+
+    def _get_request(self, tenant, receipt):
+        return self.requests.get((tenant, receipt))
+
+    def _get_active(self, state, tenant, subject):
+        index = self.pending if state == "pending" else self.outstanding_codes
+        return self._get_request(tenant, index.get((tenant, subject)))
+
+    def _save_request(self, request):
+        self.requests[request.tenant_id, request.receipt_id] = request
+        subject = (request.tenant_id, request.subject_id)
+        for state, index in (("pending", self.pending), ("issued", self.outstanding_codes)):
+            if request.state == state:
+                index[subject] = request.receipt_id
+            elif index.get(subject) == request.receipt_id:
+                del index[subject]
+
+    def _get_replay(self, operation, tenant, actor, key_digest):
+        ledger = self.replays if operation == "create" else self.issue_replays
+        return ledger.get((tenant, actor, key_digest))
+
+    def _save_replay(self, operation, tenant, actor, key_digest, replay):
+        ledger = self.replays if operation == "create" else self.issue_replays
+        ledger[tenant, actor, key_digest] = replay
 
     def _event(self, request, actor, now, event_type, outcome, *, reason=None, event_id=None):
         return AuditEvent(
@@ -360,11 +402,14 @@ class _RecoveryHandler:
             return _problem("unavailable", headers)
         return _problem(code, headers)
 
-    def _create(self, subject, actor, headers, body, now):
+    def _create(self, subject, actor, sid, headers, body, now):
         if (actor.role is not Role.ORG_ADMIN or _CREATE_CELL is None
                 or _CREATE_CELL.scope is not Scope.TENANT or not _CREATE_CELL.request_only):
             return self._deny("forbidden", headers, actor, now)
-        account = self.accounts.get((actor.tenant_id, subject))
+        account = self._get_account(actor.tenant_id, subject)
+        if self.sessions.current(sid) != actor:
+            return _problem("unauthenticated", headers)
+        now = self.clock()
         if subject is None or account is None:
             return self._deny("not_found", headers, actor, now)
         if body is not None:
@@ -379,14 +424,18 @@ class _RecoveryHandler:
         key_digest = digest(self.digest_key, key.encode("ascii"), "sha256")
         request_digest = digest(self.digest_key, f"A-05/{subject}".encode("ascii"), "sha256")
         replay_key = (actor.tenant_id, actor.user_id, key_digest)
-        replay = self.replays.get(replay_key)
+        replay = self._get_replay("create", *replay_key)
         if replay is not None:
             if not compare_digest(replay.request_digest, request_digest):
                 return self._deny("idempotency_key_reused", headers, actor, now)
+            request = self._get_request(actor.tenant_id, replay.receipt_id)
+            if self.sessions.current(sid) != actor:
+                return _problem("unauthenticated", headers)
+            now = self.clock()
             if now >= replay.expires_at:
                 return self._deny("state_conflict", headers, actor, now)
-            request = self.requests[(actor.tenant_id, replay.receipt_id)]
-            if request.binding.scope != binding.scope:
+            if (request is None or request.requester_id != actor.user_id
+                    or request.subject_id != subject or request.binding.scope != binding.scope):
                 return self._deny("not_found", headers, actor, now)
             event = self._event(request, actor, now, "user.recovery_request_replayed",
                                 AuditOutcome.PERMITTED)
@@ -394,29 +443,28 @@ class _RecoveryHandler:
                 return _problem("unavailable", headers)
             return _json(202, _receipt(request, _state(request, now)), **{"Idempotent-Replayed": "true"})
 
-        pending_key = (actor.tenant_id, subject)
-        previous = self.pending.get(pending_key)
-        if previous is not None:
-            pending_request = self.requests[(actor.tenant_id, previous)]
-            if _state(pending_request, now) == "pending":
-                return self._deny("state_conflict", headers, actor, now)
+        pending_request = self._get_active("pending", actor.tenant_id, subject)
+        if self.sessions.current(sid) != actor:
+            return _problem("unauthenticated", headers)
+        now = self.clock()
+        if pending_request is not None and _state(pending_request, now) == "pending":
+            return self._deny("state_conflict", headers, actor, now)
 
         request = RecoveryRequest(
             str(uuid4()), actor.tenant_id, actor.user_id, subject, binding,
             now + self.request_ttl, _etag(), audit_ref=str(uuid4()),
         )
         expired = None
-        if previous is not None and pending_request.state == "pending":
+        if pending_request is not None and pending_request.state == "pending":
             expired = replace(pending_request, state="expired", version_tag=_etag())
         event = self._event(request, actor, now, "user.recovery_requested", AuditOutcome.SUCCEEDED,
                             event_id=request.audit_ref)
         if not self._append(event):
             return _problem("unavailable", headers)
         if expired is not None:
-            self.requests[(actor.tenant_id, previous)] = expired
-        self.requests[(actor.tenant_id, request.receipt_id)] = request
-        self.pending[pending_key] = request.receipt_id
-        self.replays[replay_key] = Replay(request_digest, request.receipt_id, request.expires_at)
+            self._save_request(expired)
+        self._save_request(request)
+        self._save_replay("create", *replay_key, Replay(request_digest, request.receipt_id, request.expires_at))
         return _json(202, _receipt(request, "pending"))
 
     def _existing(self, method, action, request, account, actor, sid, headers, body, now):
@@ -439,7 +487,7 @@ class _RecoveryHandler:
         now = self.clock()
         # The authority reader can refresh account facts while resolving delegation.
         # Use the latest scope and binding for the response or state transition.
-        account = self.accounts.get((actor.tenant_id, request.subject_id), {})
+        account = (self._get_account(actor.tenant_id, request.subject_id) or {})
         if _scope(account) != request.binding.scope:
             return self._deny("not_found", headers, actor, now)
         if (not isinstance(authority, IndependentAuthority)
@@ -507,8 +555,7 @@ class _RecoveryHandler:
                             reason=code, event_id=decided.audit_ref)
         if not self._append(event):
             return _problem("unavailable", headers)
-        self.requests[(request.tenant_id, request.receipt_id)] = decided
-        self.pending.pop((request.tenant_id, request.subject_id), None)
+        self._save_request(decided)
         return _json(200, _receipt(decided, decided.state), ETag=decided.version_tag)
 
 
@@ -541,7 +588,7 @@ class _RecoveryHandler:
         subject_key = (request.tenant_id, request.subject_id)
         if (
             actor.role is not Role.ORG_ADMIN or actor.user_id != request.requester_id
-            or _scope(self.accounts.get(subject_key, {})) != request.binding.scope
+            or _scope((self._get_account(*subject_key) or {})) != request.binding.scope
         ):
             return self._deny("not_found", headers, actor, now)
         if request.subject_id == actor.user_id:
@@ -553,7 +600,7 @@ class _RecoveryHandler:
         authority = self._current_approval(request)
         stepped_up = self.sessions.has_fresh_step_up(sid)
         now = self.clock()
-        account = self.accounts.get(subject_key, {})
+        account = (self._get_account(*subject_key) or {})
         if _scope(account) != request.binding.scope:
             return self._deny("not_found", headers, actor, now)
         if not self._approval_is_current(request, authority, now):
@@ -575,7 +622,7 @@ class _RecoveryHandler:
         replay_key = (actor.tenant_id, actor.user_id, digest(
             self.digest_key, f"A-20/key/{key}".encode("ascii"), "sha256",
         ))
-        replay = self.issue_replays.get(replay_key)
+        replay = self._get_replay("issue", *replay_key)
         if replay is not None and (body is not None or not compare_digest(
             replay.request_digest, request_digest,
         )):
@@ -583,7 +630,10 @@ class _RecoveryHandler:
         if body is not None:
             return self._deny("validation_failed", headers, actor, now, request=request)
         if replay is not None:
-            if now >= replay.expires_at:
+            if (now >= replay.expires_at or replay.receipt_id != request.receipt_id
+                    or request.state != "issued" or request.verifier is None
+                    or request.verifier.consumed_at is not None or request.verifier.revoked_at is not None
+                    or request.verifier.requester_epoch != actor.auth_epoch):
                 return self._deny("state_conflict", headers, actor, now, request=request)
             event = self._event(request, actor, now, "user.recovery_issue_replayed",
                                 AuditOutcome.PERMITTED)
@@ -594,11 +644,21 @@ class _RecoveryHandler:
             )
         if request.state != "approved":
             return self._deny("state_conflict", headers, actor, now, request=request)
-        outstanding = self.outstanding_codes.get(subject_key)
-        if outstanding is not None:
-            previous = self.requests[request.tenant_id, outstanding]
-            if _state(previous, now) == "issued":
-                return self._deny("state_conflict", headers, actor, now, request=request)
+        previous = self._get_active("issued", *subject_key)
+        authority = self._current_approval(request)
+        account = self._get_account(*subject_key) or {}
+        stepped_up = self.sessions.has_fresh_step_up(sid)
+        now = self.clock()
+        if _scope(account) != request.binding.scope:
+            return self._deny("not_found", headers, actor, now)
+        if (not self._approval_is_current(request, authority, now) or _binding(account, now) != request.binding
+                or account.get("institutional_delivery_approved") is not True):
+            return self._deny("forbidden", headers, actor, now, request=request)
+        if not stepped_up:
+            return self._deny("reauth_required", headers, actor, now)
+        if (_state(request, now) != "approved"
+                or (previous is not None and _state(previous, now) == "issued")):
+            return self._deny("state_conflict", headers, actor, now, request=request)
 
         code = token_urlsafe(32)
         issued = replace(
@@ -616,9 +676,8 @@ class _RecoveryHandler:
                             event_id=issued.audit_ref)
         if not self._append(event):
             return _problem("unavailable", headers)
-        self.requests[request.tenant_id, request.receipt_id] = issued
-        self.outstanding_codes[subject_key] = issued.receipt_id
-        self.issue_replays[replay_key] = Replay(request_digest, issued.receipt_id, issued.expires_at)
+        self._save_request(issued)
+        self._save_replay("issue", *replay_key, Replay(request_digest, issued.receipt_id, issued.expires_at))
         return response
 
     def _code_digest(self, request, code):
@@ -651,12 +710,7 @@ class _RecoveryHandler:
         )
         if not self._append(event):
             return _problem("unavailable", headers)
-        self.requests[request.tenant_id, request.receipt_id] = revoked
-        subject_key = (request.tenant_id, request.subject_id)
-        if self.pending.get(subject_key) == request.receipt_id:
-            self.pending.pop(subject_key)
-        if self.outstanding_codes.get(subject_key) == request.receipt_id:
-            self.outstanding_codes.pop(subject_key)
+        self._save_request(revoked)
         return _json(200, _receipt(revoked, revoked.state), ETag=revoked.version_tag)
 
     def _redeem_denied(self, now):
@@ -686,11 +740,15 @@ class _RecoveryHandler:
                 or type(proof.get("authority_epoch")) is not int
                 or proof["authority_epoch"] != request.binding.auth_epoch):
             return None
-        account = self.accounts.get((request.tenant_id, request.subject_id))
+        account = self._get_account(request.tenant_id, request.subject_id)
         if (type(account) is not dict or _binding(account, now) != request.binding
                 or account.get("institutional_delivery_approved") is not True):
             return None
         return context, proof, account, now
+
+    def _begin_redemption(self, tenant):
+        self._lock_tenant(tenant)
+        return True
 
     def _redeem(self, receipt_id, headers, body, query, now):
         # This process-local limit is shared across receipt IDs and credentials.
@@ -712,8 +770,10 @@ class _RecoveryHandler:
         tenant_id = _uuid(proof.get("tenant_id"))
         if tenant_id is None or proof.get("receipt_id") != receipt_id:
             return self._redeem_denied(now)
-        key = (tenant_id, receipt_id)
-        request = self.requests.get(key)
+        if not self._begin_redemption(tenant_id):
+            return self._redeem_denied(now)
+        request = self._get_request(tenant_id, receipt_id)
+        now = self.clock()
         if (request is None or _state(request, now) != "issued"
                 or request.requester_id == request.subject_id):
             return self._redeem_denied(now)
@@ -736,11 +796,11 @@ class _RecoveryHandler:
         if password_hash in (body["new_password"], body["new_password"].encode("utf-8")):
             return _recovery_response(503)
 
+        publication = self._prepare_redemption(request)
         binding = self._redemption_context(request, headers, body)
         if binding is None:
             return self._redeem_denied(self.clock())
         context, proof, account, now = binding
-        subject_key = (tenant_id, request.subject_id)
         redeemed = replace(
             request, state="redeemed", version_tag=_etag(), audit_ref=str(uuid4()),
             verifier=replace(verifier, consumed_at=now),
@@ -755,15 +815,20 @@ class _RecoveryHandler:
             event_id=redeemed.audit_ref,
         )
 
+        return self._publish_redemption(redeemed, updated_account, context, proof, event, now, publication)
+
+    def _prepare_redemption(self, request):
+        return None
+
+    def _publish_redemption(self, redeemed, account, context, proof, event, now, publication):
         # The local ledger and SessionService locks keep consumers out during
         # publication. The sink must append once or raise before writing; on
         # failure all staged changes remain unpublished. SessionService checks
         # the new account epoch on every use, including pending MFA sessions.
         if not self._append(event):
             return _recovery_response(503)
-        self.accounts[subject_key] = updated_account
-        self.requests[key] = redeemed
-        self.outstanding_codes.pop(subject_key, None)
+        self.accounts[redeemed.tenant_id, redeemed.subject_id] = account
+        self._save_request(redeemed)
         self.recovery_proofs.mark_consumed(context, proof, now)
         return _json(200, {"state": "redeemed"})
 
