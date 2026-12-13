@@ -7,6 +7,7 @@ It returns typed outcomes so a future API layer can map them without coupling
 the domain contract to an HTTP framework.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -16,6 +17,7 @@ from threading import RLock
 from urllib.parse import urlsplit
 
 from qisha.modules.m01.contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck
+from qisha.modules.m01.recovery_proof import LocalRecoveryProofs
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 
@@ -495,6 +497,32 @@ class SessionService:
     def current(self, identifier):
         """Convenience accessor; resolve() is the typed contract."""
         return self.resolve(identifier).identity
+
+    def recovery_proof_store(self, records):
+        """Bind server-owned L2 proof contexts to the protected M01 adapter."""
+        return LocalRecoveryProofs(records, self._policy.allowed_origins)
+
+    @contextmanager
+    def credential_change(self):
+        """Fence local sign-in and session checks across an account credential update."""
+        with self._lock:
+            yield
+
+    def has_current_identity(self, tenant_id, user_id, role, auth_epoch):
+        """Revalidate a previously bound actor without requiring their session."""
+        with self._lock:
+            try:
+                identity = self._current_identity(tenant_id, user_id)
+                if (not isinstance(identity, Identity) or type(auth_epoch) is not int
+                        or (identity.tenant_id, identity.user_id, identity.role, identity.auth_epoch)
+                        != (tenant_id, user_id, role, auth_epoch)):
+                    return False
+                if not callable(self._assigned_roles):
+                    return True
+                roles = self._assigned_roles(identity)
+                return isinstance(roles, (frozenset, set, tuple, list)) and role in roles
+            except Exception:
+                return False
 
     def check_unsafe(self, identifier, proof):
         with self._lock:
