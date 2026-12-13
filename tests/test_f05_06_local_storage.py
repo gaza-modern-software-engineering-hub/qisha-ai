@@ -2,6 +2,7 @@
 
 Local evidence for AC-234/264/310 and TP-130 on pre-persistence rejection,
 TP-131 on row reconciliation, and the staging rollback part of AC-275/TP-133.
+S1-BL-029 adds staging audit checks for ADR-012, TP-029, AC-235 and AC-258.
 """
 
 import json
@@ -9,6 +10,7 @@ import sqlite3
 import unittest
 from contextlib import closing
 from datetime import timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +27,7 @@ from qisha.modules.m02.policy import FeatureFlags, Principal, Resource, authoriz
 from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m05.import_gate import template_content_sha256, upload_file
 from qisha.modules.m05.local_import_storage import LocalImportStorage
+from qisha.modules.m12.audit_chain import initialize_chain, run_local_audited, verify_chain
 
 
 _SCHEMA = """
@@ -70,9 +73,21 @@ class LocalImportStorageTests(unittest.TestCase):
             TENANT, "R10", BATCH_ID, PROGRAM, COHORT, UPLOADER,
             "awaiting_upload", "L2", created_by=UPLOADER,
         )
+        self.denial_path = self.db_path.with_name("staging-denials.sqlite")
+        initialize_chain(self.db)
+        success_anchor = verify_chain(self.db, TENANT, "success")
+        with closing(sqlite3.connect(self.denial_path)) as denials:
+            initialize_chain(denials)
+            denial_anchor = verify_chain(denials, TENANT, "denial")
+        self.audit_gaps = []
         self.storage = LocalImportStorage(
             self.db, batch=self.batch, template_version_id=TEMPLATE_ID,
             purpose=PURPOSE, clock=lambda: NOW,
+            run_audit_attempt=partial(
+                run_local_audited, denial_path=self.denial_path,
+                success_anchor=success_anchor, denial_anchor=denial_anchor,
+                report_gap=self.audit_gaps.append,
+            ),
         )
         self.template = {
             **FIXTURE_LIMITS,
@@ -145,6 +160,7 @@ class LocalImportStorageTests(unittest.TestCase):
         self.assertFalse(self.db_path.with_suffix(".sqlite-journal").exists())
 
     def test_rejected_uploads_leave_the_database_byte_identical(self):
+        denial_before = self.denial_path.read_bytes()
         review_body = f"pseudo_id,raw_score,feedback_text\n{PSEUDO_ID},{SCORE},{FEEDBACK}\n".encode()
         for body, code, review_ref in (
             (score_csv(UNKNOWN_HEADER), "IMP-REJ-UNDECLARED-FIELD", None),
@@ -161,6 +177,9 @@ class LocalImportStorageTests(unittest.TestCase):
                 self.assertEqual(response["rejection"]["reasons"][0]["code"], code)
                 self.assertEqual(response["rejection"]["source_sha256"], sha256(body).hexdigest())
                 self._assert_no_staging()
+                self.assertEqual(verify_chain(self.db, TENANT, "success").seq, 0)
+                self.assertEqual(self.denial_path.read_bytes(), denial_before)
+                self.assertEqual(self.audit_gaps, [])
                 self.assertFalse(any(sql.upper() == "BEGIN IMMEDIATE" for sql in self.statements))
                 self.assertEqual(self.db_path.read_bytes(), before)
 
@@ -275,6 +294,7 @@ class LocalImportStorageTests(unittest.TestCase):
         self.assertNotIn(FEEDBACK, repr(response))
         self._assert_no_staging()
         self.assertEqual(self.db_path.read_bytes(), revoked_image)
+        self._staging_audit_event(self.denial_path, "denial", reason_code="authorization_denied")
 
     def test_valid_review_allows_only_vetted_rows_and_digest_to_be_committed(self):
         body = f"pseudo_id,raw_score,feedback_text\n{PSEUDO_ID},{SCORE},{FEEDBACK}\n".encode()
@@ -298,3 +318,104 @@ class LocalImportStorageTests(unittest.TestCase):
         self.assertTrue(any(
             "FROM redaction_review" in sql for sql in self.statements[begin:commit]
         ))
+
+    def _staging_audit_event(self, path, stream, *, reason_code=None):
+        with closing(sqlite3.connect(path)) as reader:
+            self.assertEqual(verify_chain(reader, TENANT, stream).seq, 1)
+            (tenant, attempt, content), = reader.execute(
+                "SELECT tenant_id, physical_attempt_id, content FROM audit_event",
+            ).fetchall()
+        event = json.loads(content)
+        expected = {
+            "actor_id": UPLOADER,
+            "logical_key": BATCH_ID,
+            "physical_attempt_id": attempt,
+            "outcome": "succeeded" if stream == "success" else "denied",
+        }
+        if reason_code is not None:
+            expected["reason_code"] = reason_code
+        self.assertEqual(tenant, TENANT)
+        self.assertTrue("occurred_at" in event, "Audit timestamp is missing")
+        del event["occurred_at"]
+        self.assertTrue(event == expected, "Audit content must contain only minimal references")
+        return attempt, content
+
+    def test_staging_and_m12_success_share_one_transaction(self):
+        body = score_csv()
+
+        response = self._upload(body)
+
+        self.assertEqual(response["status"], 201)
+        _, content = self._staging_audit_event(self.db_path, "success")
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            self.assertEqual(reader.execute(
+                "SELECT state, source_sha256 FROM import_batch",
+            ).fetchone(), ("staged", sha256(body).hexdigest()))
+            (cells,) = reader.execute("SELECT cells FROM source_record").fetchone()
+            self.assertEqual(json.loads(cells), {"pseudo_id": PSEUDO_ID, "raw_score": SCORE})
+        controls = [statement for statement in self.statements
+                    if statement in {"BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"}]
+        self.assertEqual(controls, ["BEGIN IMMEDIATE", "COMMIT"])
+        begin = self.statements.index("BEGIN IMMEDIATE")
+        commit = self.statements.index("COMMIT")
+        within = self.statements[begin + 1:commit]
+        for statement in ("UPDATE import_batch", "INSERT INTO source_record", "INSERT INTO audit_event"):
+            self.assertTrue(any(statement in sql for sql in within), statement)
+        for marker in (body.decode(), PSEUDO_ID, SCORE, "synthetic-session"):
+            self.assertFalse(marker in content, "Success audit exposed synthetic request data")
+
+    def test_staging_rollback_denial_survives_a_successful_retry(self):
+        body = score_csv() + b"SYN-L2-914,0\n"
+        self.db.executescript("""
+            CREATE TRIGGER synthetic_fail_second_row BEFORE INSERT ON source_record
+            WHEN NEW.row_number = 2 BEGIN
+                SELECT RAISE(ABORT, 'synthetic-l2-private-storage-error');
+            END;
+        """)
+
+        failed = self._upload(body)
+
+        self.assertEqual(failed, {"status": 503, "code": "staging_unavailable"})
+        self.assertIn("ROLLBACK", self.statements)
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            self.assertEqual(verify_chain(reader, TENANT, "success").seq, 0)
+            self.assertEqual(reader.execute("SELECT count(*) FROM source_record").fetchone(), (0,))
+            self.assertEqual(reader.execute(
+                "SELECT state, source_sha256 FROM import_batch",
+            ).fetchone(), ("awaiting_upload", None))
+        denial = self._staging_audit_event(self.denial_path, "denial", reason_code="operation_unavailable")
+        for marker in (body.decode(), PSEUDO_ID, SCORE, "SYN-L2-914", "synthetic-session",
+                       "synthetic-l2-private-storage-error"):
+            self.assertFalse(marker in denial[1], "Denial audit exposed synthetic request data")
+        self.db.execute("DROP TRIGGER synthetic_fail_second_row")
+
+        retried = self._upload(body)
+
+        self.assertEqual(retried["status"], 201)
+        success_id, _ = self._staging_audit_event(self.db_path, "success")
+        self.assertNotEqual(success_id, denial[0])
+        self.assertTrue(
+            self._staging_audit_event(self.denial_path, "denial", reason_code="operation_unavailable")
+            == denial,
+            "Retry changed the first attempt's committed denial",
+        )
+
+    def test_failed_m12_success_append_rolls_back_staging_and_partial_audit(self):
+        self.db.executescript("""
+            CREATE TRIGGER synthetic_fail_success_audit AFTER INSERT ON audit_event BEGIN
+                SELECT RAISE(FAIL, 'synthetic-l2-private-audit-error');
+            END;
+        """)
+
+        response = self._upload(score_csv())
+
+        self.assertEqual(response, {"status": 503, "code": "staging_unavailable"})
+        self.assertIn("ROLLBACK", self.statements)
+        with closing(sqlite3.connect(self.db_path)) as reader:
+            self.assertEqual(reader.execute(
+                "SELECT state, source_sha256, rows_read, trailing_blanks FROM import_batch",
+            ).fetchone(), ("awaiting_upload", None, None, None))
+            self.assertEqual(reader.execute("SELECT count(*) FROM source_record").fetchone(), (0,))
+            self.assertEqual(verify_chain(reader, TENANT, "success").seq, 0)
+        _, content = self._staging_audit_event(self.denial_path, "denial", reason_code="audit_unavailable")
+        self.assertFalse("synthetic-l2-private-audit-error" in content, "Audit exposed sink details")

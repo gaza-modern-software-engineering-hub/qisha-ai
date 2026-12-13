@@ -3,23 +3,27 @@
 import json
 from datetime import datetime
 
+from ..m12.contracts import AuditOutcome
 from .import_gate import TemplateVersionMismatch, _resolve_verified_review
 
 
 class LocalImportStorage:
     """Bind an idle, request-owned SQLite connection to one authorized L2 batch.
 
-    The local schema is installed by the integration suite. All evidence and
-    authority changes must use the same database, including revocation from
-    another connection. BEGIN IMMEDIATE then makes the evidence read and
-    staging one ordered operation with respect to those changes.
+    The caller binds the F05-07 M12 attempt runner to its independent denial
+    store, trusted checkpoints and gap reporter. The runner owns the primary
+    transaction for the review-authority check, staging writes and success audit.
     """
 
-    def __init__(self, connection, *, batch, template_version_id, purpose, clock):
+    def __init__(
+        self, connection, *, batch, template_version_id, purpose, clock,
+        run_audit_attempt,
+    ):
         if batch.privacy_level != "L2" or batch.resource_type != "R10":
             raise ValueError("Local staging requires an L2 import batch")
         self.connection = connection
         self.clock = clock
+        self.run_audit_attempt = run_audit_attempt
         self.batch_id = batch.resource_id
         self.binding = {
             "tenant_id": batch.tenant_id, "program_id": batch.program_id,
@@ -50,8 +54,6 @@ class LocalImportStorage:
         self, *, batch_id, template_version_id, template_sha256, source_sha256,
         rows, rows_read, trailing_blanks, expected_review=None,
     ):
-        if batch_id != self.batch_id:
-            return False
         if (
             type(rows) not in (list, tuple)
             or type(rows_read) is not int or type(trailing_blanks) is not int
@@ -65,20 +67,26 @@ class LocalImportStorage:
             )
         ):
             raise ValueError("Invalid staging row contract")
-        self.connection.execute("BEGIN IMMEDIATE")
-        try:
-            if not self._can_stage(
-                template_version_id, template_sha256, source_sha256, expected_review,
-            ):
-                self.connection.execute("ROLLBACK")
+        template_mismatch = False
+
+        def authorize_staging():
+            nonlocal template_mismatch
+            try:
+                return batch_id == self.batch_id and self._can_stage(
+                    template_version_id, template_sha256, source_sha256, expected_review,
+                )
+            except TemplateVersionMismatch:
+                template_mismatch = True
                 return False
-            updated = self.connection.execute(
+
+        def stage_rows(sql):
+            updated = sql.execute(
                 """UPDATE import_batch SET state = 'staged', source_sha256 = ?,
                           rows_read = ?, trailing_blanks = ?
                    WHERE tenant_id = ? AND batch_id = ?""",
                 (source_sha256, rows_read, trailing_blanks, self.binding["tenant_id"], self.batch_id),
             )
-            inserted = self.connection.executemany(
+            inserted = sql.executemany(
                 """INSERT INTO source_record (tenant_id, batch_id, row_number, cells)
                    VALUES (?, ?, ?, ?)""",
                 (
@@ -89,12 +97,22 @@ class LocalImportStorage:
             )
             if updated.rowcount != 1 or inserted.rowcount != len(rows):
                 raise RuntimeError("Staging effects did not reconcile")
-            self.connection.execute("COMMIT")
+
+        outcome = self.run_audit_attempt(
+            connection=self.connection,
+            tenant_id=self.binding["tenant_id"],
+            actor_id=self.binding["submitter_id"],
+            logical_key=self.batch_id,
+            authorize=authorize_staging,
+            mutate=stage_rows,
+        )
+        if outcome["outcome"] == AuditOutcome.SUCCEEDED.value:
             return True
-        except BaseException:
-            if self.connection.in_transaction:
-                self.connection.execute("ROLLBACK")
-            raise
+        if outcome.get("reason_code") == "authorization_denied":
+            if template_mismatch:
+                raise TemplateVersionMismatch
+            return False
+        raise RuntimeError("staging_unavailable")
 
     def _can_stage(self, template_version_id, template_sha256, digest, expected_review):
         batch = self.connection.execute(
