@@ -268,8 +268,6 @@ class _RecoveryHandler:
         )
         if not create and not receipt_route:
             return _problem("not_found", headers)
-        if query:
-            return _problem("unknown_parameter", headers)
 
         sid = _session_id(headers.get("cookie", ""))
         with self.lock:
@@ -287,6 +285,8 @@ class _RecoveryHandler:
                     return _problem(code, headers)
 
             now = self.clock()
+            if query:
+                return self._deny("unknown_parameter", headers, actor, now)
             if self.rate_limit is not None:
                 try:
                     retry_after = self.rate_limit(sid, now)
@@ -298,7 +298,7 @@ class _RecoveryHandler:
                 return self._create(_uuid(create[1]), actor, headers, body, now)
             request = self.requests.get((actor.tenant_id, _uuid(receipt[1])))
             if request is None:
-                return _problem("not_found", headers)
+                return self._deny("not_found", headers, actor, now)
             account = self.accounts.get((actor.tenant_id, request.subject_id), {})
             if action in ("issue", "revoke"):
                 with self.sessions.credential_change():
@@ -342,13 +342,13 @@ class _RecoveryHandler:
         if subject is None or account is None:
             return self._deny("not_found", headers, actor, now)
         if body is not None:
-            return _problem("malformed_request", headers)
+            return self._deny("malformed_request", headers, actor, now)
         binding = _binding(account, now)
         if binding is None:
             return self._deny("forbidden", headers, actor, now)
         key = _uuid(headers.get("idempotency-key"))
         if key is None:
-            return _problem("malformed_request", headers)
+            return self._deny("malformed_request", headers, actor, now)
 
         key_digest = digest(self.digest_key, key.encode("ascii"), "sha256")
         request_digest = digest(self.digest_key, f"A-05/{subject}".encode("ascii"), "sha256")
@@ -356,12 +356,16 @@ class _RecoveryHandler:
         replay = self.replays.get(replay_key)
         if replay is not None:
             if not compare_digest(replay.request_digest, request_digest):
-                return _problem("idempotency_key_reused", headers)
+                return self._deny("idempotency_key_reused", headers, actor, now)
             if now >= replay.expires_at:
-                return _problem("state_conflict", headers)
+                return self._deny("state_conflict", headers, actor, now)
             request = self.requests[(actor.tenant_id, replay.receipt_id)]
             if request.binding.scope != binding.scope:
                 return self._deny("not_found", headers, actor, now)
+            event = self._event(request, actor, now, "user.recovery_request_replayed",
+                                AuditOutcome.PERMITTED)
+            if not self._append(event):
+                return _problem("unavailable", headers)
             return _json(202, _receipt(request, _state(request, now)), **{"Idempotent-Replayed": "true"})
 
         pending_key = (actor.tenant_id, subject)
@@ -369,7 +373,7 @@ class _RecoveryHandler:
         if previous is not None:
             pending_request = self.requests[(actor.tenant_id, previous)]
             if _state(pending_request, now) == "pending":
-                return _problem("state_conflict", headers)
+                return self._deny("state_conflict", headers, actor, now)
 
         request = RecoveryRequest(
             str(uuid4()), actor.tenant_id, actor.user_id, subject, binding,
@@ -405,6 +409,7 @@ class _RecoveryHandler:
             authority = self.current_authority(actor.tenant_id, actor.user_id)
         except Exception:
             return self._deny("not_found", headers, actor, now)
+        now = self.clock()
         # The authority reader can refresh account facts while resolving delegation.
         # Use the latest scope and binding for the response or state transition.
         account = self.accounts.get((actor.tenant_id, request.subject_id), {})
@@ -421,7 +426,7 @@ class _RecoveryHandler:
             forbidden_persons=frozenset({request.requester_id, request.subject_id}),
         )
         if failure is not None:
-            return self._deny("forbidden", headers, actor, now)
+            return self._deny("not_found", headers, actor, now)
         if own_request:
             if method == "GET":
                 return self._deny("not_found", headers, actor, now)
@@ -452,16 +457,16 @@ class _RecoveryHandler:
 
     def _decide(self, request, account, actor, authority, headers, body, now):
         if "if-match" not in headers:
-            return _problem("precondition_required", headers)
+            return self._deny("precondition_required", headers, actor, now, request=request)
         if headers["if-match"] != self._current_tag(request, now):
-            return _problem("precondition_failed", headers)
+            return self._deny("precondition_failed", headers, actor, now, request=request)
         if _state(request, now) != "pending" or _binding(account, now) != request.binding:
-            return _problem("state_conflict", headers)
+            return self._deny("state_conflict", headers, actor, now, request=request)
         if account.get("institutional_delivery_approved") is not True:
             return self._deny("forbidden", headers, actor, now, request=request)
         decision = _approval(body, self.decision_reason_codes)
         if decision is None:
-            return _problem("validation_failed", headers)
+            return self._deny("validation_failed", headers, actor, now, request=request)
 
         outcome, code, note = decision
         decided = replace(
