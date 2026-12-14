@@ -1,0 +1,73 @@
+"""Bind local roster routes to M01 sessions and the M02 R05 policy."""
+
+from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
+
+from .policy import POLICY_VERSION, Action, Decision, FeatureFlags, Principal, ReasonCode, Resource, authorize
+
+
+_DUTIES = {
+    Role.TRAINING_MANAGER: "manager",
+    Role.TRAINER: "trainer",
+    Role.ME_OFFICER: "me",
+}
+
+
+class LocalRosterAccess:
+    policy_version = POLICY_VERSION
+
+    def __init__(self, *, sessions, assignments, record_event):
+        self._sessions = sessions
+        self._assignments = assignments
+        self._record = record_event
+
+    def session_guard(self):
+        """Keep the local session current while the roster event and write publish."""
+        return self._sessions.credential_change()
+
+    def authenticate(self, session_id, headers, *, unsafe):
+        if unsafe:
+            proof = RequestProof(
+                headers.get("x-csrf-token"), headers.get("origin"),
+                headers.get("referer"), headers.get("sec-fetch-site"),
+            )
+            check = self._sessions.check_unsafe(session_id, proof, allow_scoped=True)
+            if check is not SessionCheck.ALLOWED:
+                return None, "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
+        actor = self._sessions.current(session_id, allow_scoped=True)
+        if actor is None:
+            return None, "unauthenticated"
+        return Principal(actor.tenant_id, actor.user_id, actor.role, session_id, actor.auth_epoch), None
+
+    def permit(self, actor, *, scope, resource_id, state, action, now):
+        action = Action(action)
+        role_bound = self._sessions.role_covers(
+            actor, (scope["program_id"], scope["cohort_id"], scope["group_id"]),
+        )
+        # M&E creation is reserved for the committed T-02 import route.
+        local_creation_allowed = action is not Action.CREATE or actor.active_role is Role.TRAINING_MANAGER
+        result = authorize(
+            principal=actor,
+            resource=Resource(
+                actor.tenant_id, "R05", resource_id, scope["program_id"], scope["cohort_id"],
+                None, state, "L2", group_id=scope["group_id"],
+            ),
+            action=action, purpose="roster_management", as_of=now,
+            features=FeatureFlags(False, False, False),
+            assignments=self._assignments if role_bound and local_creation_allowed else None,
+            assignment_duty=_DUTIES.get(actor.active_role), grant=None,
+            resolve_audit_reference=None,
+            fresh_step_up=action is Action.APPROVE and self._sessions.has_fresh_step_up(actor.session_id),
+            authority_current=None, artifact_parties=frozenset(), eligible_reviewers=frozenset(),
+            record_event=self._record,
+        )
+        if result.decision is Decision.PERMIT:
+            return None
+        if result.reason_code is ReasonCode.AUDIT_UNAVAILABLE:
+            return "unavailable"
+        if result.decision is Decision.REAUTH_REQUIRED:
+            return "reauth_required"
+        return "not_found" if result.decision is Decision.NOT_FOUND else "forbidden"
+
+    @staticmethod
+    def pseudonyms_only(actor):
+        return actor.active_role is Role.TRAINER
