@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from qisha.modules import m11
+from qisha.modules.m11.disclosure import _apply_count_proof, _read_cells
 from qisha.modules.m00.contracts import ExactNumber
 from qisha.modules.m15.numbers import format_available_metric, format_nonavailability
 
@@ -243,3 +244,140 @@ class DisclosureProjectionTests(unittest.TestCase):
                     self.project({**base, "derived_category": count(contributors, fixed_slot=False)}),
                     expected,
                 )
+
+    def test_omitted_and_malformed_history_hold_known_slots_but_empty_history_can_publish(self):
+        cells = {"known": count(people(1, 7)), "unknown": count(people(1, 7), fixed_slot=False)}
+        self.assertEqual(m11.project_aggregate(cells), {"known": WITHHELD})
+        for history in (None, {}, "", [None], [{"cells": cells, "projection": {}}]):
+            with self.subTest(history=history):
+                self.assertEqual(self.project(cells, prior_releases=history), {"known": WITHHELD})
+        self.assertEqual(self.project(cells), {
+            "known": format_available_metric(ExactNumber(6), "count", "en"),
+        })
+
+    def test_joint_history_detects_singleton_without_pairwise_small_differences(self):
+        b, c, d, e = (people(index, index + 5) for index in (1, 11, 21, 31))
+        rows = {"r1": count(b + c + ("l2-singleton",)), "r2": count(d + e),
+                "r3": count(b + d), "r4": count(c + e)}
+        # r1 + r2 - r3 - r4 isolates the singleton. Individual comparisons
+        # have at least five people in every nonempty directional difference.
+        for left in rows.values():
+            for right in rows.values():
+                delta = set(left["contributors"]) - set(right["contributors"])
+                self.assertTrue(not delta or len(delta) >= 5)
+        history = tuple({"cells": {key: cell}, "projection": self.project({key: cell}), "threshold": 5}
+                        for key, cell in rows.items())
+        unrelated = count(people(51, 57))
+        self.assertEqual(self.project({"r2": rows["r2"], "unrelated": unrelated}, prior_releases=history), {
+            "r2": WITHHELD, "unrelated": format_available_metric(ExactNumber(6), "count", "en"),
+        })
+        self.assertEqual(self.project(rows), dict.fromkeys(rows, WITHHELD))
+        observed = [(frozenset(rows[key]["contributors"]), 5) for key in ("r1", "r3", "r4")]
+        held = set()
+        _apply_count_proof(_read_cells({"r2": rows["r2"]}, "en"), held, 5, observed, ())
+        self.assertEqual(held, {"r2"})
+
+    def test_history_preserves_safe_replay_and_holds_renamed_or_higher_floor_slices(self):
+        before = {"slot": count(people(1, 7), filter_id="initial")}
+        observed = self.project(before)
+        release = {"cells": before, "projection": observed, "threshold": 5}
+        self.assertEqual(self.project(before, prior_releases=[release, release]), observed)
+        self.assertEqual(self.project(before, prior_releases=[{"cells": before, "projection": observed}]),
+                         {"slot": WITHHELD})
+        self.assertEqual(self.project({"renamed": before["slot"]}, prior_releases=[release]),
+                         {"renamed": WITHHELD})
+        self.assertEqual(self.project(before, prior_releases=[release], threshold=7), {"slot": WITHHELD})
+        held_at_seven = {**release, "threshold": 7, "projection": {"slot": WITHHELD}}
+        self.assertEqual(self.project(before, prior_releases=[held_at_seven]), {"slot": WITHHELD})
+        self.assertEqual(self.project({"slot": {**before["slot"], "filter_id": "changed"}},
+                                      prior_releases=[held_at_seven]), {"slot": WITHHELD})
+
+    def test_count_proof_holds_proper_fragment_of_a_protected_count(self):
+        fragment = people(1, 7)
+        target = fragment + people(21, 27)
+        history = [{"cells": {"old": count(target)}, "projection": {"old": WITHHELD}}]
+        self.assertEqual(self.project({"fragment": count(fragment)}, prior_releases=history),
+                         {"fragment": WITHHELD})
+
+    def test_renamed_statistic_cannot_republish_a_withheld_population(self):
+        metric = {**count(people(1, 7)), "unit": "raw", "value": ExactNumber(1, 3)}
+        history = [{"cells": {"old": metric}, "projection": {"old": WITHHELD}, "threshold": 5}]
+        self.assertEqual(self.project({"renamed": {**metric, "filter_id": "another-slice"}},
+                                      prior_releases=history), {"renamed": WITHHELD})
+
+    def test_unverified_pct_and_mean_cannot_add_an_equation_to_a_count(self):
+        current = {"V": count(people(1, 7))}
+        current["attainment"] = {**count(people(1, 7)), "unit": "pct", "value": ExactNumber(50, 3),
+                                 "denominator": "V"}
+        current["mean"] = {**count(people(1, 7)), "unit": "raw", "value": ExactNumber(1, 3)}
+        self.assertEqual(self.project(current), {
+            "V": format_available_metric(ExactNumber(6), "count", "en"),
+            "attainment": WITHHELD, "mean": WITHHELD,
+        })
+
+    def test_exact_ratio_is_redundant_only_with_both_proven_counts(self):
+        all_people = people(1, 13)
+        ratio = {**count(all_people), "unit": "pct", "value": ExactNumber(125, 3),
+                 "denominator": "V", "dependencies": ("A",)}
+        cells = {"V": count(all_people), "A": count(people(1, 6)), "ratio": ratio}
+        for locale in ("ar", "en"):
+            with self.subTest(locale=locale):
+                self.assertEqual(self.project(cells, locale=locale)["ratio"],
+                                 format_available_metric(ExactNumber(125, 3), "pct", locale,
+                                                         denominator="V"))
+                self.assertEqual(self.project({**cells, "ratio": {**ratio, "value": ExactNumber(42)}},
+                                              locale=locale)["ratio"], WITHHELD)
+        for invalid_denominator in (count(people(21, 33)),
+                                    {**count(all_people), "unit": "raw"}):
+            self.assertEqual(self.project({**cells, "V": invalid_denominator})["ratio"], WITHHELD)
+
+    def test_dependencies_fail_closed_for_cycles_and_unrelated_populations(self):
+        common = count(people(1, 7))
+        for parents in ({"a": ("a",)}, {"a": ("b",), "b": ("a",)},
+                        {"a": ("absent",)}, {"a": ("unrelated",)}):
+            with self.subTest(parents=parents):
+                cells = {"a": common, "b": common, "dependent": {**common, "dependencies": ("a",)},
+                         "unrelated": count(people(11, 17))}
+                cells.update({key: {**common, "dependencies": deps} for key, deps in parents.items()})
+                result = self.project(cells)
+                self.assertEqual((result["a"], result["dependent"]), (WITHHELD, WITHHELD))
+                self.assertEqual(result["unrelated"]["state"], "available")
+
+    def test_catalogue_requires_the_actual_numerator_and_difference_populations(self):
+        everyone = people(1, 16)
+        eligible = {"E": count(everyone), "V": count(people(1, 11)),
+                    "A": count(people(1, 6)), "impostor": count(people(1, 6))}
+        attainment = {**count(people(1, 11)), "value": ExactNumber(50), "unit": "pct",
+                      "denominator": "V", "dependencies": ("A",)}
+        difference = {**count(people(11, 16)), "dependencies": ("E", "V")}
+        result = self.project({**eligible, "attainment_pct": attainment, "missing_or_insufficient": difference})
+        self.assertEqual(result["attainment_pct"]["exact"], "50")
+        self.assertEqual(result["missing_or_insufficient"]["exact"], "5")
+        actual = self.project({**eligible, "attainment_pct": {**attainment, "dependencies": ("impostor",)},
+                               "mean_post_pct": attainment,
+                               "missing_or_insufficient": {**count(people(6, 11)),
+                                                           "dependencies": ("E", "V")}})
+        self.assertEqual(actual["attainment_pct"], WITHHELD)
+        self.assertEqual(actual["mean_post_pct"], WITHHELD)
+        self.assertEqual(actual["missing_or_insufficient"], WITHHELD)
+
+    def test_unsafe_reason_overlaps_protected_count_even_without_explicit_dependency(self):
+        cells = {"tiny": count(people(1, 5)),
+                 "failure": {"contributors": people(1, 7), "fixed_slot": True,
+                             "reason_code": "CALCULATION_FAILED"}}
+        for locale in ("ar", "en"):
+            self.assertEqual(self.project(cells, locale=locale), dict.fromkeys(cells, WITHHELD))
+
+    def test_malformed_evidence_is_rejected_and_duplicate_partition_is_held(self):
+        base = count(people(1, 7))
+        for cell in (None, {**base, "fixed_slot": 1}, {**base, "filter_id": []},
+                     {**base, "dependencies": None}, {**base, "dependencies": "E"},
+                     {**base, "contributors": ["a", "b", "c", "d", " d "]},
+                     {**base, "contributors": ["a", "b", "c", "d", "e\u200b"]},
+                     {**base, "contributors": None}):
+            with self.subTest(cell=cell), self.assertRaises(ValueError):
+                self.project({"slot": cell})
+        cells = {"total": count(people(1, 13)), "a": base, "b": count(people(7, 13))}
+        self.assertEqual(self.project(cells, additive_groups={"total": ("a", "b", "a")}),
+                         dict.fromkeys(cells, WITHHELD))
+        self.assertEqual(self.project(cells, additive_groups={"total": ("a", "absent")})["total"], WITHHELD)
