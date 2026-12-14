@@ -30,13 +30,16 @@ _PROBLEMS = {
     "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
     "csrf_rejected": (403, "Request verification failed", "تعذّر التحقق من الطلب"),
     "forbidden": (403, "Forbidden", "غير مسموح"),
+    "separation_of_duties": (403, "Separation of duties", "يتطلب مراجعًا بديلًا"),
     "reauth_required": (403, "Reauthentication required", "إعادة المصادقة مطلوبة"),
     "not_found": (404, "Not found", "غير موجود"),
     "state_conflict": (409, "State conflict", "تعارض في الحالة"),
     "idempotency_key_reused": (409, "Idempotency key reused", "أُعيد استخدام مفتاح التكرار"),
+    "precondition_failed": (412, "Precondition failed", "النسخة الحالية لا تطابق الطلب"),
     "unsupported_media_type": (415, "Unsupported media type", "نوع محتوى غير مدعوم"),
     "validation_failed": (422, "Validation failed", "لم يجتز الطلب التحقق"),
     "field_not_permitted": (422, "Field not permitted", "حقل غير مسموح"),
+    "precondition_required": (428, "Precondition required", "يلزم تحديد النسخة"),
     "unavailable": (503, "Service unavailable", "الخدمة غير متاحة"),
 }
 

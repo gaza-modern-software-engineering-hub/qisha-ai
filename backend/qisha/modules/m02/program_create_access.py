@@ -1,9 +1,7 @@
 """M01 session and canonical M02 policy binding for the local M03 create adapter."""
 
-from contextlib import contextmanager
-
 from . import policy
-from .http_request import normalized_headers, session_id, unsafe_request_problem
+from .http_request import local_request_principal, normalized_headers
 
 
 _FEATURES = policy.FeatureFlags(nlp_enabled=False, l3_enabled=False, export_enabled=False)
@@ -19,18 +17,8 @@ class LocalProgramCreateAccess:
         self.sessions = sessions
         self.record_audit = record_audit
 
-    @contextmanager
     def session(self, headers):
-        identifier = session_id(headers.get("cookie", ""))
-        with self.sessions.credential_change():
-            problem = unsafe_request_problem(self.sessions, identifier, headers)
-            identity = self.sessions.current(identifier) if problem is None else None
-            if identity is None:
-                yield None, problem or "unauthenticated"
-                return
-            yield policy.Principal(
-                identity.tenant_id, identity.user_id, identity.role, identifier, identity.auth_epoch
-            ), None
+        return local_request_principal(self.sessions, headers, unsafe=True)
 
     def authorize(self, actor, program_id, state, operation, now):
         resource = policy.Resource(

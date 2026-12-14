@@ -1,10 +1,14 @@
 """Shared HTTP request binding for local handlers that use M01 sessions."""
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 from re import fullmatch
 
 from qisha.modules.m01.contracts import RequestProof, SessionCheck
+
+
+from .policy import Principal
 
 
 _HEADER_NAME = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
@@ -46,3 +50,17 @@ def unsafe_request_problem(sessions, identifier, headers):
     if check is SessionCheck.CSRF_REJECTED:
         return "csrf_rejected"
     return "unauthenticated"
+
+
+@contextmanager
+def local_request_principal(sessions, headers, *, unsafe):
+    identifier = session_id(headers.get("cookie", ""))
+    with sessions.credential_change():
+        problem = unsafe_request_problem(sessions, identifier, headers) if unsafe else None
+        identity = sessions.current(identifier) if problem is None else None
+        if identity is None:
+            yield None, problem or "unauthenticated"
+            return
+        yield Principal(
+            identity.tenant_id, identity.user_id, identity.role, identifier, identity.auth_epoch
+        ), None

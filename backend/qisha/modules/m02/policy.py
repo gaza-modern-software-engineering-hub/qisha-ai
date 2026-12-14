@@ -9,7 +9,7 @@ or exceptional evidence fact, and emits sanitized audit contracts whose reason
 codes and policy version are recorded on every decision.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from secrets import token_urlsafe
@@ -972,6 +972,20 @@ def authorize(*, principal, resource, action, purpose, as_of, features,
                                 POLICY_VERSION)
 
 
+def _endpoint_cell(bundle, principal, resource, action, purpose):
+    """Use the narrower W04-03 endpoint cells without changing R03/R04 callers."""
+    role = principal.active_role
+    cell = bundle.cell(role, resource.resource_type, action)
+    if (purpose, resource.resource_type, action) == ("P-10", "R03", Action.READ):
+        return cell if cell is not None and cell.scope is Scope.ASSIGNED else None
+    if (purpose, resource.resource_type, action) == ("P-11", "R03", Action.CREATE):
+        return replace(cell, scope=Scope.ASSIGNED) if cell is not None else None
+    if (purpose, resource.resource_type, action) == ("P-12", "R04", Action.READ):
+        if role in (Role.ORG_ADMIN, Role.TRAINING_MANAGER):
+            return replace(bundle.cell(role, "R04", Action.CREATE), action=Action.READ)
+    return cell
+
+
 def _authorize(*, principal, resource, action, purpose, as_of, features,
                assignments, assignment_duty, grant, resolve_audit_reference,
                fresh_step_up, authority_current, artifact_parties,
@@ -1014,7 +1028,7 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.FEATURE_DISABLED, recorder=record_event)
-    cell = bundle.cell(principal.active_role, resource.resource_type, action)
+    cell = _endpoint_cell(bundle, principal, resource, action, purpose)
     if cell is None:
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,
