@@ -95,6 +95,35 @@ class ProjectGateTests(unittest.TestCase):
                 self.assertIn("IMPORT_BOUNDARY", output)
                 self.assertIn(Path(bridge).name, output)
 
+    def test_interface_delegates_only_to_same_module_inside_a_function(self):
+        cases = (
+            ("__init__.py", "def project():\n    from .disclosure import project", 0),
+            ("ports.py", "def render():\n    from .disclosure import project", 0),
+            ("ports.py", "from .disclosure import project", 1),
+            ("contracts.py", "def project():\n    from .disclosure import project", 1),
+            ("__init__.py", "def render():\n    from ..m15.numbers import format_exact", 1),
+            ("ports.py", "def render():\n    from qisha.modules.m15.numbers import format_exact", 1),
+            ("ports.py", "def render():\n    from .disclosure import project as internal\n    return internal()", 0),
+            ("ports.py", "def render():\n    global public\n    from .disclosure import project as public", 1),
+            ("__init__.py", "def render():\n    from .disclosure import project\n    return project", 1),
+            ("ports.py", "def render():\n    from .disclosure import project\n    return [project]", 1),
+            ("ports.py", "def render():\n    from .disclosure import project\n    return locals()", 1),
+            ("ports.py", "def render():\n    from .disclosure import *", 1),
+            ("__init__.py", "def render():\n    from ....disclosure import project", 1),
+        )
+        for filename, source, expected in cases:
+            with self.subTest(filename=filename, source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scaffold(root)
+                write_fixture(root, "backend/qisha/modules/m11/disclosure.py")
+                write_fixture(root, "backend/qisha/modules/m15/numbers.py")
+                write_fixture(root, Path("backend/qisha/modules/m11") / filename, source)
+                code, output = run_checker("--project-root", str(root))
+                self.assertEqual(code, expected, output)
+                if expected:
+                    self.assertIn("IMPORT_BOUNDARY", output)
+                    self.assertIn(filename, output)
+
     def test_project_gate_reports_cycle_in_actual_import_edges(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -106,6 +135,19 @@ class ProjectGateTests(unittest.TestCase):
             code, output = run_checker("--project-root", str(root))
             self.assertEqual(code, 1, output)
             self.assertIn("CYCLE: m06 -> m08 -> m06", output)
+
+    def test_rejected_interface_imports_still_contribute_cycle_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scaffold(root)
+            write_fixture(root, "backend/qisha/modules/m08/ports.py",
+                          "def delegate():\n    from ..m06.contracts import Measurement")
+            write_fixture(root, "backend/qisha/modules/m06/work.py",
+                          "from qisha.modules.m08.ports import delegate")
+            code, output = run_checker("--project-root", str(root))
+            self.assertEqual(code, 1, output)
+            self.assertIn("CYCLE: m06 -> m08 -> m06", output)
+            self.assertIn("IMPORT_BOUNDARY", output)
 
     def test_composition_can_import_public_ports_but_modules_cannot_import_it(self):
         with tempfile.TemporaryDirectory() as directory:
