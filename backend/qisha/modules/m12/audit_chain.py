@@ -197,6 +197,7 @@ def run_local_audited(
     report_gap,
     success_anchor: Checkpoint,
     denial_anchor: Checkpoint,
+    physical_attempt_id: str | None = None,
 ) -> dict:
     """Wire the two SQLite sinks; require checkpoints supplied by the verifier.
 
@@ -207,6 +208,8 @@ def run_local_audited(
     boundary. The denial-store lock fences ordinary SQLite writers until the
     primary commit or rollback. It provides no cross-database commit or
     protection from writes outside SQLite.
+    A caller that correlates returned evidence may supply its own fresh
+    server-issued attempt identifier. Otherwise this adapter issues one.
     """
     denial_uri = _distinct_denial_path(connection, denial_path)
     with ExitStack() as denial_lock:
@@ -233,7 +236,7 @@ def run_local_audited(
             tenant_id=tenant_id,
             actor_id=actor_id,
             logical_key=logical_key,
-            physical_attempt_id=uuid4().hex,
+            physical_attempt_id=uuid4().hex if physical_attempt_id is None else physical_attempt_id,
             authorize=authorize,
             mutate=mutate,
             append_success=append_success,
