@@ -1,12 +1,6 @@
-"""Local L2 HTTP binding for W04-03 P-02 and P-07.
+"""Shared local L2 HTTP contract and in-memory store for W04-03 P-02/P-07."""
 
-One handler owns the in-memory dictionaries and its replay ledger. Fixtures
-may inspect or change them between requests. The audit callback must append
-once or fail before appending, and must not reenter the handler. The lock
-serializes local publication only. Router, durable audit, PostgreSQL and RLS
-are integration work, as are the production replay retention rules.
-"""
-
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -101,6 +95,8 @@ def _valid_text(value, limit, required):
         return "required"
     if len(value) > limit:
         return "too_long"
+    if "\0" in value:
+        return "invalid_format"
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -158,19 +154,73 @@ def _validate_body(body, *, cohort):
     return validated, None, ()
 
 
-class _ProgramCreateHandler:
-    def __init__(self, *, access, clock, programs, cohorts, declared_versions,
-                 record_audit, replay_ttl):
-        self.access = access
-        self.clock = clock
+class _StorageUnavailable(Exception):
+    """The request could not use or publish its storage transaction."""
+
+
+class _BindingRejected(Exception):
+    """The database session could not be bound to the verified identity."""
+
+
+class _MemoryProgramStore:
+    def __init__(self, programs, cohorts, declared_versions, record_audit):
         self.programs = programs
         self.cohorts = cohorts
         self.declared_versions = declared_versions
         self.record_audit = record_audit
-        self.replay_ttl = replay_ttl
         self.replays = {}
-        self.digest_key = token_bytes(32)
         self.lock = Lock()
+
+    @contextmanager
+    def open(self, actor):
+        with self.lock:
+            yield self
+
+    def get_row(self, tenant, cohort, resource_id):
+        rows = self.cohorts if cohort else self.programs
+        return rows.get((tenant, resource_id))
+
+    def get_replay(self, replay_key, now):
+        replay = self.replays.get(replay_key)
+        if replay is not None and now >= replay.expires_at:
+            # Keep a scoped tombstone if the fixture clock later moves backwards.
+            replay = _Replay(b"", "", replay.expires_at)
+            self.replays[replay_key] = replay
+        return replay
+
+    def versions_exist(self, tenant, program_id, versions):
+        return all((tenant, program_id, version) in self.declared_versions for version in versions)
+
+    def publish(self, tenant, cohort, row, event, replay_key, replay):
+        rows = self.cohorts if cohort else self.programs
+        natural_key = ("program_id", "cohort_code") if cohort else ("program_code", "program_version")
+        if any(all(existing.get(field) == row[field] for field in natural_key)
+               for (row_tenant, _), existing in rows.items() if row_tenant == tenant):
+            return False
+        if not _record_event(self.record_audit, event):
+            raise _StorageUnavailable
+        rows[tenant, row["id"]] = row
+        self.replays[replay_key] = replay
+        return True
+
+
+def _record_event(record_audit, event):
+    try:
+        return record_audit(event) is not False
+    except Exception:
+        return False
+
+
+class _ProgramCreateHandler:
+    def __init__(self, *, access, clock, open_store, record_audit, replay_ttl, digest_key):
+        if not isinstance(replay_ttl, timedelta) or replay_ttl <= timedelta(0):
+            raise ValueError("Local replay TTL must be positive")
+        self.access = access
+        self.clock = clock
+        self.open_store = open_store
+        self.record_audit = record_audit
+        self.replay_ttl = replay_ttl
+        self.digest_key = digest_key
 
     def __call__(self, method, path, headers, body=None):
         headers = self.access.normalize_headers(headers)
@@ -181,27 +231,29 @@ class _ProgramCreateHandler:
         if method != "POST" or (route != _PROGRAMS and cohort is None):
             return _problem("not_found", headers)
 
-        with self.lock, self.access.session(headers) as (actor, problem):
-            if problem:
-                return _problem(problem, headers)
-            return self._create(actor, cohort, query, headers, body, self.clock())
-
-    def _record(self, actor, now, operation, event_type, outcome, *,
-                resource_id=None, reason=None):
         try:
-            return self.record_audit(AuditEvent(
-                event_id=str(uuid4()), occurred_at=now, event_type=event_type,
-                tenant_id=actor.tenant_id, actor_id=actor.user_id, actor_role=actor.role.value,
-                resource_type="R03", resource_id=resource_id, action=operation,
-                outcome=outcome, reason_code=reason, policy_version=self.access.policy_version,
-                reference=None, before_reference=None, after_reference=None, coi_result=None,
-            )) is not False
-        except Exception:
-            return False
+            with self.access.session(headers) as (actor, problem):
+                if problem:
+                    return _problem(problem, headers)
+                return self._create(actor, cohort, query, headers, body, self.clock())
+        except _BindingRejected:
+            return _problem("forbidden", headers)
+        except _StorageUnavailable:
+            return _problem("unavailable", headers)
+
+    def _event(self, actor, now, operation, event_type, outcome, *, resource_id=None, reason=None):
+        return AuditEvent(
+            event_id=str(uuid4()), occurred_at=now, event_type=event_type,
+            tenant_id=actor.tenant_id, actor_id=actor.user_id, actor_role=actor.role.value,
+            resource_type="R03", resource_id=resource_id, action=operation,
+            outcome=outcome, reason_code=reason, policy_version=self.access.policy_version,
+            reference=None, before_reference=None, after_reference=None, coi_result=None,
+        )
 
     def _reject(self, code, headers, actor, now, operation, errors=()):
-        if not self._record(actor, now, operation, "programs.create_denied",
-                            AuditOutcome.DENIED, reason=code):
+        event = self._event(actor, now, operation, "programs.create_denied",
+                            AuditOutcome.DENIED, reason=code)
+        if not _record_event(self.record_audit, event):
             return _problem("unavailable", headers)
         return _problem(code, headers, errors)
 
@@ -213,11 +265,15 @@ class _ProgramCreateHandler:
         if media_type != "application/json":
             return self._reject("unsupported_media_type", headers, actor, now, operation)
 
+        with self.open_store(actor) as store:
+            return self._persist(store, actor, cohort, headers, body, now, operation)
+
+    def _persist(self, store, actor, cohort, headers, body, now, operation):
         program_id = _uuid(cohort[1]) if cohort else None
         # Restrict the parent lookup before PDP and give it only a local resource reference.
-        parent = self.programs.get((actor.tenant_id, program_id)) if program_id else None
+        parent = store.get_row(actor.tenant_id, False, program_id) if program_id else None
         parent_id = program_id if parent is not None else None
-        state = parent.get("status", "active") if parent is not None else "active"
+        state = (parent.get("status") or "active") if parent is not None else "active"
         scope, problem = self.access.authorize(actor, parent_id, state, operation, now)
         if problem:
             return _problem(problem, headers)
@@ -238,44 +294,34 @@ class _ProgramCreateHandler:
         key_digest = digest(self.digest_key, key.encode("ascii"), "sha256")
         tenant = scope.tenant_id
         replay_key = (tenant, actor.user_id, operation, program_id, key_digest)
-        rows = self.cohorts if cohort else self.programs
         fields = (_COHORT_FIELDS | {"id", "program_id", "version"} if cohort else
                   _PROGRAM_LIMITS.keys() | {"id", "version", "status"})
 
-        if replay_key in self.replays:
-            replay = self.replays[replay_key]
-            if replay is None or now >= replay.expires_at:
-                # Keep only a scoped key tombstone for the life of this fixture handler.
-                self.replays[replay_key] = None
+        replay = store.get_replay(replay_key, now)
+        if replay is not None:
+            if not replay.request_digest or now >= replay.expires_at:
                 return self._reject("state_conflict", headers, actor, now, operation)
             if not compare_digest(replay.request_digest, request_digest):
                 return self._reject("idempotency_key_reused", headers, actor, now, operation)
-            row = rows.get((tenant, replay.resource_id))
+            row = store.get_row(tenant, bool(cohort), replay.resource_id)
             if row is None or (cohort and row.get("program_id") != program_id):
                 return self._reject("not_found", headers, actor, now, operation)
             return _created(row, fields, self.access.policy_version, replayed=True)
 
-        if cohort and any((tenant, program_id, version) not in self.declared_versions
-                          for version in validated["declared_versions"]):
+        if cohort and not store.versions_exist(tenant, program_id, validated["declared_versions"]):
             return self._reject("validation_failed", headers, actor, now, operation, [
                 _field_error("declared_versions", "not_found"),
             ])
-        natural_key = ({"program_id": program_id, "cohort_code": validated["cohort_code"]} if cohort
-                       else {field: validated[field] for field in ("program_code", "program_version")})
-        if any(all(row.get(field) == value for field, value in natural_key.items())
-               for (row_tenant, _), row in rows.items() if row_tenant == tenant):
-            return self._reject("state_conflict", headers, actor, now, operation)
 
         resource_id = str(uuid4())
         extra = {"program_id": program_id} if cohort else {"status": "active"}
         row = {**validated, **extra, "id": resource_id, "version": 1}
         event_type = "cohort.created" if cohort else "program.created"
         replay = _Replay(request_digest, resource_id, now + self.replay_ttl)
-        if not self._record(actor, now, operation, event_type, AuditOutcome.SUCCEEDED,
-                            resource_id=resource_id):
-            return _problem("unavailable", headers)
-        rows[tenant, resource_id] = row
-        self.replays[replay_key] = replay
+        event = self._event(actor, now, operation, event_type, AuditOutcome.SUCCEEDED,
+                            resource_id=resource_id)
+        if not store.publish(tenant, bool(cohort), row, event, replay_key, replay):
+            return self._reject("state_conflict", headers, actor, now, operation)
         return _created(row, fields, self.access.policy_version)
 
 
@@ -287,9 +333,8 @@ def create_program_create_handler(*, access, clock, programs, cohorts, declared_
     The short replay window is a local test setting. Fixture writes must go
     through this handler while requests are running.
     """
-    if not isinstance(replay_ttl, timedelta) or replay_ttl <= timedelta(0):
-        raise ValueError("Local replay TTL must be positive")
+    store = _MemoryProgramStore(programs, cohorts, declared_versions, record_audit)
     return _ProgramCreateHandler(
-        access=access, clock=clock, programs=programs, cohorts=cohorts,
-        declared_versions=declared_versions, record_audit=record_audit, replay_ttl=replay_ttl,
+        access=access, clock=clock, open_store=store.open, record_audit=record_audit,
+        replay_ttl=replay_ttl, digest_key=token_bytes(32),
     )

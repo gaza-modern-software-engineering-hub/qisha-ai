@@ -23,9 +23,9 @@ DECLARE
     foreign_program constant uuid := 'f0503000-0000-4000-8000-000000000020';
     shared_job constant uuid := 'f0503000-0000-4000-8000-000000000030';
 BEGIN
-    -- Run serially against the disposable database reserved for this suite.
+    -- Run serially on the disposable database, including dependent exercise tables.
     TRUNCATE f05_03_private.binding, f05_03_private.session_grant,
-        core.job, core.cohort, core.program, core.tenant;
+        core.job, core.cohort, core.program, core.tenant CASCADE;
     INSERT INTO core.tenant (id, label, data_level) VALUES
         (tenant_a, 'Synthetic institution A', 'L2 SYNTHETIC'),
         (tenant_b, 'Synthetic institution B', 'L2 SYNTHETIC');
