@@ -1,13 +1,15 @@
 """Shared HTTP request binding for local handlers that use M01 sessions."""
 
 from collections.abc import Mapping
-from http.cookies import CookieError, SimpleCookie
 from re import fullmatch
 
 from qisha.modules.m01.contracts import RequestProof, SessionCheck
 
 
 _HEADER_NAME = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_SESSION_COOKIE = "__Host-qisha_session"
+_SESSION_TOKEN = r"[A-Za-z0-9_-]{1,512}"
+_COOKIE_OCTET = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]"
 
 
 def normalized_headers(headers):
@@ -26,13 +28,22 @@ def normalized_headers(headers):
 
 
 def session_id(cookie_header):
-    cookie = SimpleCookie()
-    try:
-        cookie.load(cookie_header)
-    except CookieError:
+    # SimpleCookie overwrites duplicate names. Authenticate only an
+    # unambiguous server-issued session token in a well-formed Cookie header.
+    if not isinstance(cookie_header, str) or not cookie_header:
         return ""
-    morsel = cookie.get("__Host-qisha_session")
-    return morsel.value if morsel else ""
+    identifier = ""
+    for pair in cookie_header.split(";"):
+        name, separator, value = pair.strip(" \t").partition("=")
+        if not separator or not fullmatch(_HEADER_NAME, name):
+            return ""
+        if name == _SESSION_COOKIE:
+            if identifier or not fullmatch(_SESSION_TOKEN, value):
+                return ""
+            identifier = value
+        elif not fullmatch(fr'{_COOKIE_OCTET}*|"{_COOKIE_OCTET}*"', value):
+            return ""
+    return identifier
 
 
 def unsafe_request_problem(sessions, identifier, headers):

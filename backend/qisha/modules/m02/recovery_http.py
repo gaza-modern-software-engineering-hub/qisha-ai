@@ -28,6 +28,11 @@ from .http_request import normalized_headers, session_id, unsafe_request_problem
 from .policy import Action, CANONICAL_BUNDLE, Scope
 
 
+# Keep the established imports used by the local grants and assignment handlers.
+_normalized_headers = normalized_headers
+_session_id = session_id
+
+
 _CREATE_CELL = CANONICAL_BUNDLE.cell(Role.ORG_ADMIN, "R02", Action.CREATE)
 _REVIEW_CELL = CANONICAL_BUNDLE.cell(Role.EXPERT_APPROVER, "R02", Action.APPROVE)
 _CREATE_ROUTE = r"/api/v1/users/([^/]+)/recovery-codes"
