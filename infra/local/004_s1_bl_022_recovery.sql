@@ -9,11 +9,17 @@ BEGIN
 END;
 $$;
 
-CREATE ROLE qisha_batch3_recovery NOLOGIN NOINHERIT NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE qisha_batch3_tenant NOLOGIN NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE qisha_batch3_discovery NOLOGIN NOSUPERUSER NOBYPASSRLS;
+CREATE ROLE qisha_batch3_proof_reader NOLOGIN NOSUPERUSER NOBYPASSRLS;
 CREATE SCHEMA core;
 CREATE SCHEMA auth;
 CREATE SCHEMA audit;
-REVOKE ALL ON SCHEMA core, auth, audit FROM PUBLIC;
+REVOKE ALL ON SCHEMA core, auth, audit, public FROM PUBLIC;
+REVOKE TEMP ON DATABASE qisha_s1_bl_022_batch3_test FROM PUBLIC;
+
+CREATE TABLE auth.disposable_identity (system_id text NOT NULL);
+INSERT INTO auth.disposable_identity SELECT system_identifier::text FROM pg_control_system();
 
 CREATE TABLE core.user_account (
     tenant_id uuid NOT NULL,
@@ -64,11 +70,15 @@ CREATE TABLE audit.event (
     resource_ref uuid,
     actor_ref uuid,
     actor_role text,
-    resource_type text,
+    resource_type text NOT NULL,
     action text NOT NULL,
     reason_code text,
-    policy_version text,
+    policy_version text NOT NULL,
+    reference text,
+    before_reference text,
     after_reference text,
+    coi_result text,
+    versions text[] NOT NULL,
     UNIQUE (tenant_id, id)
 );
 
@@ -155,20 +165,29 @@ CREATE TABLE auth.idempotency_receipt (
     FOREIGN KEY (tenant_id, receipt_ref) REFERENCES auth.recovery_request (tenant_id, id)
 );
 
--- This trusted L2 broker may resolve an opaque context before a tenant is known.
--- The adapter scopes all recovery/account reads and writes by the verified tenant.
--- No ordinary application role receives privileges on these tables.
-GRANT USAGE ON SCHEMA core, auth, audit TO qisha_batch3_recovery;
-GRANT SELECT ON core.user_account, core.session, auth.recovery_request,
-    auth.recovery_verifier, auth.recovery_proof, auth.idempotency_receipt TO qisha_batch3_recovery;
-GRANT UPDATE (password_hash, account_version, auth_epoch) ON core.user_account TO qisha_batch3_recovery;
-GRANT UPDATE (revoked_at) ON core.session TO qisha_batch3_recovery;
+-- The harness provisions restricted logins named qisha_b3_t_<tenant UUID without hyphens>.
+-- Only an administrator can provision membership. RLS binds to session_user, so
+-- SET ROLE and caller-controlled settings cannot switch the tenant.
+GRANT USAGE ON SCHEMA core, auth, audit TO qisha_batch3_tenant;
+GRANT USAGE ON SCHEMA auth, audit TO qisha_batch3_discovery;
+GRANT USAGE ON SCHEMA auth TO qisha_batch3_proof_reader;
+GRANT SELECT ON auth.disposable_identity TO qisha_batch3_tenant, qisha_batch3_discovery;
+GRANT SELECT (tenant_id, id, scope_ref, account_version, auth_epoch, institutional_delivery_approved,
+              first_activation_ref, first_activation_version, first_activation_at,
+              never_activated_ref, never_activated_version, never_activated_at)
+    ON core.user_account TO qisha_batch3_tenant;
+GRANT SELECT (tenant_id, id, user_id, revoked_at) ON core.session TO qisha_batch3_tenant;
+GRANT SELECT ON auth.recovery_request, auth.recovery_verifier, auth.recovery_proof,
+    auth.idempotency_receipt TO qisha_batch3_tenant;
+GRANT UPDATE (password_hash, account_version, auth_epoch) ON core.user_account TO qisha_batch3_tenant;
+GRANT UPDATE (revoked_at) ON core.session TO qisha_batch3_tenant;
 GRANT INSERT ON auth.recovery_request, auth.recovery_verifier, auth.idempotency_receipt,
-    audit.event TO qisha_batch3_recovery;
+    audit.event TO qisha_batch3_tenant;
 GRANT UPDATE (version_tag, state, decision_reason, decided_by, decided_at, authority_ref,
-              approver_epoch, revocation_reason, audit_ref) ON auth.recovery_request TO qisha_batch3_recovery;
-GRANT UPDATE (consumed_at, revoked_at) ON auth.recovery_verifier TO qisha_batch3_recovery;
-GRANT UPDATE (consumed_at, audit_ref) ON auth.recovery_proof TO qisha_batch3_recovery;
+              approver_epoch, revocation_reason, audit_ref) ON auth.recovery_request TO qisha_batch3_tenant;
+GRANT UPDATE (consumed_at, revoked_at) ON auth.recovery_verifier TO qisha_batch3_tenant;
+GRANT UPDATE (consumed_at, audit_ref) ON auth.recovery_proof TO qisha_batch3_tenant;
+GRANT INSERT ON audit.event TO qisha_batch3_discovery;
 
 DO $$
 DECLARE
@@ -180,8 +199,45 @@ BEGIN
     ]::regclass[] LOOP
         EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', protected_table);
         EXECUTE format('ALTER TABLE %s FORCE ROW LEVEL SECURITY', protected_table);
-        EXECUTE format('CREATE POLICY recovery_broker ON %s TO qisha_batch3_recovery
-                        USING (true) WITH CHECK (true)', protected_table);
+        EXECUTE format($policy$CREATE POLICY recovery_tenant ON %s TO qisha_batch3_tenant
+            USING (session_user::text = 'qisha_b3_t_' || replace(tenant_id::text, '-', ''))$policy$,
+            protected_table);
     END LOOP;
 END;
 $$;
+
+-- This login may independently record only tenant-blind denial or failure facts.
+-- It has no direct read access to proof or tenant payload tables.
+CREATE POLICY recovery_blind_audit ON audit.event FOR INSERT
+    TO qisha_batch3_discovery, qisha_batch3_tenant WITH CHECK (
+        tenant_id IS NULL AND resource_ref IS NULL AND actor_ref IS NULL AND actor_role IS NULL
+        AND reference IS NULL AND before_reference IS NULL AND after_reference IS NULL
+        AND coi_result IS NULL AND cardinality(versions) = 0
+        AND action = event_type AND resource_type = 'R02'
+        AND (event_type, outcome, reason_code) IN (
+            ('user.recovery_denied', 'denied', 'invalid_recovery_credentials'),
+            ('user.recovery_failed', 'failed', 'storage_unavailable')
+        )
+    );
+
+GRANT SELECT (id, tenant_id, request_ref, subject_ref, scope_ref, context_digest, keyed_verifier,
+              csrf_digest, origin_binding, purpose, authority_epoch, issued_at, expires_at,
+              consumed_at, revoked_at, proof_key_version)
+    ON auth.recovery_proof TO qisha_batch3_proof_reader;
+CREATE POLICY recovery_opaque_lookup ON auth.recovery_proof FOR SELECT
+    TO qisha_batch3_proof_reader USING (true);
+CREATE FUNCTION auth.discover_recovery_proof(context_key text, origin text, checked_at timestamptz)
+RETURNS TABLE (id uuid, tenant_id uuid, request_ref uuid, subject_ref uuid, scope_ref jsonb,
+               keyed_verifier text, csrf_digest text, purpose text, authority_epoch bigint,
+               issued_at timestamptz, expires_at timestamptz)
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT p.id, p.tenant_id, p.request_ref, p.subject_ref, p.scope_ref, p.keyed_verifier,
+           p.csrf_digest, p.purpose, p.authority_epoch, p.issued_at, p.expires_at
+      FROM auth.recovery_proof AS p
+     WHERE p.context_digest = context_key AND p.origin_binding = origin AND p.proof_key_version = 1
+       AND p.consumed_at IS NULL AND p.revoked_at IS NULL
+       AND p.issued_at <= checked_at AND p.expires_at > checked_at;
+$$;
+ALTER FUNCTION auth.discover_recovery_proof(text, text, timestamptz) OWNER TO qisha_batch3_proof_reader;
+REVOKE ALL ON FUNCTION auth.discover_recovery_proof(text, text, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth.discover_recovery_proof(text, text, timestamptz) TO qisha_batch3_discovery;

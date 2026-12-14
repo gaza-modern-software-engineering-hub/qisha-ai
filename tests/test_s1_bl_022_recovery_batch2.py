@@ -3,16 +3,19 @@
 L2 synthetic only. Requests go through the Batch 1 handler and use its A-05
 and A-19 setup. The future local redemption binding takes server-owned
 recovery_proofs (a context lookup by opaque cookie) and hash_password.
-These fixture ports do not implement redemption or simulate a transaction.
+The tests use the real process-local redemption handler with synthetic fixtures.
 See W04-03 section 7.3.1 and W04-02 sections 20.1 and 21.1 for persistence.
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from inspect import signature
 from secrets import token_urlsafe
+from threading import Barrier
+from unittest.mock import patch
 
 import test_s1_bl_022_recovery as batch1
 
@@ -59,8 +62,6 @@ class RecoveryLifecycleTests(unittest.TestCase):
         batch1_sessions = self.l2.sessions
         # Reuse the Batch 1 session policy and fixture wiring. The patched
         # callbacks read credential state only; the HTTP handler makes all writes.
-        from unittest.mock import patch
-
         self.enterContext(patch.object(batch1_sessions, "_authenticate", self._authenticate))
         self.enterContext(patch.object(
             batch1_sessions, "_current_identity", self._current_identity
@@ -360,3 +361,179 @@ class RecoveryLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.l2.sessions.current(old_session.identifier))
         self.assertIs(self._subject_login(self.new_password).status, session.SessionStatus.ACTIVE)
         self.assertEqual(len(self.l2._successful_events(REDEEMED_EVENT)), 1)
+
+    def test_a20_requester_cannot_issue_for_their_own_account(self):
+        requester = self.l2.sessions.current(self.l2.requester.identifier)
+        requester_key = (batch1.TENANT_A, requester.user_id)
+        self.accounts[requester_key] = {
+            **self.accounts[SUBJECT_KEY], "auth_epoch": self.l2.identities[requester_key].auth_epoch,
+        }
+        result = self.l2._send(
+            "POST", f"/api/v1/users/{requester_key[1]}/recovery-codes", self.l2.requester,
+            headers={"Idempotency-Key": batch1.synthetic_id("batch-2-self-request")},
+        )
+        self.assertEqual(result[0], 202)
+        receipt = result[2]["receipt_id"]
+        reviewer = self.l2._step_up(self.l2._sign_in(batch1.TENANT_A, batch1.REVIEWER_A))
+        self.l2._assert_receipt(self.l2._decide(
+            receipt, reviewer, etag=self.l2._review_etag(receipt, reviewer),
+        ), 200, receipt, "approved")
+        self.l2.requester = self.l2._step_up(self.l2.requester)
+        self.l2._assert_problem(self._issue(receipt), 403, "separation_of_duties")
+        self.assertFalse(self.l2._successful_events("user.recovery_issued"))
+
+    def test_a20_rechecks_expiring_delegation_after_lookup(self):
+        receipt, _, _ = self._approved_request()
+        expires = self.l2.now + timedelta(seconds=1)
+        authority = replace(
+            self.l2.authorities[batch1.TENANT_A, batch1.REVIEWER_A], valid_until=expires,
+        )
+
+        def resolve_authority(tenant, user):
+            self.l2.now = expires
+            return authority
+
+        with patch.object(self.l2.handler, "current_authority", resolve_authority):
+            self.l2._assert_problem(self._issue(receipt), 403, "forbidden")
+        self.assertFalse(self.l2._successful_events("user.recovery_issued"))
+        self.assertEqual(self._issue(receipt)[0], 201)
+
+    def test_a20_replay_requires_successful_audit_and_returns_no_code(self):
+        receipt, _, _ = self._approved_request()
+        code, _ = self._issued(receipt)
+        sink = self.l2.handler.record_audit
+
+        def fail_replay(event):
+            if event.event_type == "user.recovery_issue_replayed":
+                raise RuntimeError("synthetic audit write failure")
+            sink(event)
+
+        with patch.object(self.l2.handler, "record_audit", fail_replay):
+            denied = self._issue(receipt)
+            self.l2._assert_problem(denied, 503, "unavailable")
+            self._assert_no_secrets(denied, code)
+        replay = self._issue(receipt)
+        self.l2._assert_receipt(replay, 200, receipt, "issued")
+        self._assert_no_secrets(replay, code)
+        events = [event for event in self.l2.audit
+                  if event.event_type == "user.recovery_issue_replayed"]
+        self.assertEqual([event.outcome for event in events], [batch1.AuditOutcome.PERMITTED])
+        self.assertEqual(len(self.l2._successful_events("user.recovery_issued")), 1)
+
+    def test_a21_expired_approval_changes_etag_and_cannot_be_revoked(self):
+        receipt, reviewer, _ = self._approved_request()
+        before = self.l2._read(receipt, reviewer)[1]["etag"]
+        self.l2.now += batch1.REQUEST_TTL
+        reviewer = self.l2._step_up(self.l2._sign_in(batch1.TENANT_A, batch1.REVIEWER_A))
+        status, headers, body = self.l2._read(receipt, reviewer)
+        self.assertEqual((status, body["state"]), (200, "expired"))
+        self.assertNotEqual(headers["etag"], before)
+        self.l2._assert_problem(self._revoke(receipt, reviewer, before), 412, "precondition_failed")
+        self.l2._assert_problem(self._revoke(receipt, reviewer, headers["etag"]), 409, "state_conflict")
+        self.assertFalse(self.l2._successful_events("user.recovery_revoked"))
+
+    def test_a21_revoked_reviewer_cannot_revoke_with_a_current_etag(self):
+        receipt, reviewer, _ = self._approved_request()
+        current_tag = self.l2._read(receipt, reviewer)[1]["etag"]
+        key = (batch1.TENANT_A, batch1.REVIEWER_A)
+        self.l2.authorities[key] = replace(self.l2.authorities[key], revoked_at=self.l2.now)
+        denied = self._revoke(receipt, reviewer, current_tag)
+        self.l2._assert_problem(denied, 404, "not_found")
+        self._assert_no_secrets(denied, receipt)
+        self.assertFalse(self.l2._successful_events("user.recovery_revoked"))
+
+    def test_a22_rejects_malformed_and_mismatched_proof_bindings(self):
+        receipt, code, proof, context, csrf, _, _ = self._issued_with_proof()
+        original = self.proofs[context]
+        variants = {
+            "tenant_id": batch1.TENANT_B, "subject_id": batch1.REVIEWER_A,
+            "receipt_id": batch1.UNKNOWN_RECEIPT, "scope_ref": {},
+            "purpose": "activation_code", "authority_epoch": str(original["authority_epoch"]),
+            "issued_at": self.l2.now.replace(tzinfo=None), "expires_at": self.l2.now,
+            "revoked_at": self.l2.now, "consumed_at": self.l2.now,
+            "origin": "https://other.example.test",
+        }
+        for name, value in variants.items():
+            with self.subTest(fact=name):
+                self.proofs[context] = {**original, name: value}
+                self._assert_denial(self._redeem(receipt, code, proof, context, csrf, self.new_password))
+        self.proofs[context] = original
+        self._assert_denial(self._redeem(receipt, code, proof, context, "", self.new_password))
+        self._assert_denial(self._redeem(receipt, code, "\ud800", context, csrf, self.new_password))
+        self.assertNotIn("consumed_at", self.proofs[context])
+        self._assert_redeemed(self._redeem(receipt, code, proof, context, csrf, self.new_password))
+
+    def test_a22_malformed_headers_and_body_share_uniform_denial(self):
+        receipt, code, proof, context, csrf, _, _ = self._issued_with_proof()
+        path = f"{batch1.REQUEST_PATH}/{receipt}/redeem"
+        headers = {
+            "Content-Type": "application/json", "Cookie": f"__Host-Qisha-Recovery={context}",
+            "Origin": ORIGIN, "X-CSRF-Token": csrf,
+        }
+        body = {"code": code, "institutional_proof": proof, "new_password": self.new_password}
+        for bad_headers in (None, {**headers, "Cookie": 1}, {**headers, 0: "invalid"},
+                            {**headers, "origin": ORIGIN}, {**headers, "Origin": ORIGIN + "\r\n"},
+                            {**headers, "Cookie": "; ".join([headers["Cookie"]] * 2)}):
+            result = self.l2.handler("POST", path, bad_headers, body)
+            self.assertEqual(result, (403, {"Cache-Control": "no-store"}, None))
+        bad_body = self.l2.handler("POST", path, headers, {**body, "new_password": []})
+        self.assertEqual(bad_body, (403, {"Cache-Control": "no-store"}, None))
+        self.assertNotIn("consumed_at", self.proofs[context])
+        self._assert_redeemed(self._redeem(receipt, code, proof, context, csrf, self.new_password))
+
+    def test_a22_expiry_during_hashing_preserves_credentials_and_proof(self):
+        receipt, code, proof, context, csrf, _, _ = self._issued_with_proof()
+        expires_at = self.l2.now + timedelta(seconds=1)
+        self.proofs[context]["expires_at"] = expires_at
+        old_account = self.accounts[SUBJECT_KEY]
+        old_session = self._subject_login(self.old_password).session
+
+        def finish_after_expiry(password):
+            self.l2.now = expires_at
+            return fixture_digest(password)
+
+        with patch.object(self.l2.handler, "hash_password", finish_after_expiry):
+            self._assert_denial(self._redeem(receipt, code, proof, context, csrf, self.new_password))
+        self.assertIs(self.accounts[SUBJECT_KEY], old_account)
+        self.assertNotIn("consumed_at", self.proofs[context])
+        self.assertIsNotNone(self.l2.sessions.current(old_session.identifier))
+        self.assertFalse(self.l2._successful_events(REDEEMED_EVENT))
+
+    def test_a22_retired_requester_epoch_denies_redemption(self):
+        receipt, code, proof, context, csrf, _, _ = self._issued_with_proof()
+        requester = self.l2.sessions.current(self.l2.requester.identifier)
+        key = (requester.tenant_id, requester.user_id)
+        self.l2.identities[key] = replace(requester, auth_epoch=requester.auth_epoch + 1)
+        self._assert_denial(self._redeem(receipt, code, proof, context, csrf, self.new_password))
+        self.assertNotIn("consumed_at", self.proofs[context])
+        self.assertIs(self._subject_login(self.old_password).status, session.SessionStatus.ACTIVE)
+        self.assertFalse(self.l2._successful_events(REDEEMED_EVENT))
+
+    def test_a22_concurrent_redemption_changes_only_one_credential_once(self):
+        receipt, code, proof, context, csrf, _, _ = self._issued_with_proof()
+        old_session = self._subject_login(self.old_password).session
+        foreign_session = self.l2._sign_in(batch1.TENANT_B, batch1.REVIEWER_B)
+        old_epoch = self.accounts[SUBJECT_KEY]["auth_epoch"]
+        barrier = Barrier(2, timeout=5)
+
+        def redeem(password):
+            barrier.wait()
+            return self._redeem(receipt, code, proof, context, csrf, password)
+
+        passwords = (self.new_password, token_urlsafe(24))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(redeem, passwords))
+        self.assertEqual(sorted(response[0] for response in responses), [200, 403])
+        for password, response in zip(passwords, responses, strict=True):
+            if response[0] == 200:
+                self._assert_redeemed(response)
+                self.assertIs(self._subject_login(password).status, session.SessionStatus.ACTIVE)
+            else:
+                self._assert_denial(response)
+                self.assertIs(self._subject_login(password).status, session.SessionStatus.UNAUTHENTICATED)
+        self.assertEqual(self.accounts[SUBJECT_KEY]["auth_epoch"], old_epoch + 1)
+        self.assertIn("consumed_at", self.proofs[context])
+        self.assertIsNone(self.l2.sessions.current(old_session.identifier))
+        self.assertIsNotNone(self.l2.sessions.current(foreign_session.identifier))
+        self.assertEqual(len(self.l2._successful_events(REDEEMED_EVENT)), 1)
+        self._assert_audit_clean(code, proof, *passwords)

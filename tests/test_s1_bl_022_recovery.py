@@ -3,11 +3,9 @@
 All accounts, tenants, authority, evidence and session credentials are L2
 synthetic test data. The clock and request TTL are fixture values.
 
-The checkout has no recovery HTTP entry point. _send is the provisional
-test binding for that entry point. Its factory accepts in-memory fixture
-inputs and returns a callable taking method, path, headers and a decoded
-JSON body, and returning (status, headers, decoded JSON body). A missing
-binding is a Red failure. The tests never substitute a recovery handler.
+The local recovery handler accepts in-memory fixture inputs. Tests call it
+with method, path, headers and a decoded JSON body and inspect the status,
+headers and decoded response.
 """
 
 import importlib
@@ -55,6 +53,7 @@ class RecoveryContractTests(unittest.TestCase):
     def setUp(self):
         self.now = NOW
         self.audit = []
+        self.unavailable_audit_event = None
         self.handler = None
         self.identities = {
             (TENANT_A, REQUESTER): session.Identity(TENANT_A, REQUESTER, Role.ORG_ADMIN, 1),
@@ -116,6 +115,11 @@ class RecoveryContractTests(unittest.TestCase):
     def _proof(self, issued):
         return session.RequestProof(issued.csrf_token, ORIGIN, None, "same-origin")
 
+    def _record_recovery_event(self, event):
+        if event.event_type == self.unavailable_audit_event:
+            raise OSError("Synthetic audit sink unavailable")
+        self.audit.append(event)
+
     def _sign_in(self, tenant, user):
         pre_session = self.sessions.issue_pre_session()
         result = self.sessions.sign_in(
@@ -170,14 +174,13 @@ class RecoveryContractTests(unittest.TestCase):
                 current_authority=lambda tenant, user: self.authorities.get((tenant, user)),
                 decision_reason_codes=frozenset({DECISION_REASON}),
                 request_ttl=REQUEST_TTL,
-                record_audit=self.audit.append,
+                record_audit=self._record_recovery_event,
             )
 
-        request_headers = {
-            "Accept-Language": "en",
-            "Cookie": f"__Host-qisha_session={actor.identifier}",
-        }
-        if method == "POST":
+        request_headers = {"Accept-Language": "en"}
+        if actor is not None:
+            request_headers["Cookie"] = f"__Host-qisha_session={actor.identifier}"
+        if method == "POST" and actor is not None:
             request_headers.update({
                 "X-CSRF-Token": actor.csrf_token,
                 "Origin": ORIGIN,
@@ -265,6 +268,14 @@ class RecoveryContractTests(unittest.TestCase):
         self.assertEqual(replay[1].get("idempotent-replayed"), "true")
         self.assertNotIn("etag", replay[1])
         self.assertEqual(len(self._successful_events("user.recovery_requested")), 1)
+        replay_events = [event for event in self.audit
+                         if event.event_type == "user.recovery_request_replayed"]
+        self.assertEqual(len(replay_events), 1)
+        self.assertIs(replay_events[0].outcome, AuditOutcome.PERMITTED)
+        self.assertEqual(replay_events[0].resource_id, receipt)
+
+        self.unavailable_audit_event = "user.recovery_request_replayed"
+        self._assert_problem(self._create(), 503, "unavailable")
 
     def test_02_requester_reads_only_the_receipt_without_etag(self):
         receipt = self._pending()
@@ -297,6 +308,11 @@ class RecoveryContractTests(unittest.TestCase):
         reviewer = self._step_up(self._sign_in(TENANT_A, REVIEWER_A))
         current_etag = self._review_etag(receipt, reviewer)
 
+        self.unavailable_audit_event = "user.recovery_decided"
+        self._assert_problem(self._decide(receipt, reviewer, etag=current_etag), 503, "unavailable")
+        self._assert_still_pending(receipt)
+        self.unavailable_audit_event = None
+
         decision = self._decide(receipt, reviewer, etag=current_etag)
         self._assert_receipt(decision, 200, receipt, "approved")
         if "etag" in decision[1]:
@@ -308,6 +324,9 @@ class RecoveryContractTests(unittest.TestCase):
         events = self._successful_events("user.recovery_decided")
         self.assertEqual(len(events), 1)
         self.assertEqual((events[0].tenant_id, events[0].actor_id), (TENANT_A, REVIEWER_A))
+        self._assert_problem(self._decide(receipt, reviewer, etag=current_etag),
+                             412, "precondition_failed")
+        self.assertEqual(self._successful_events("user.recovery_decided"), events)
 
     def test_05_same_person_cannot_approve_after_switching_roles(self):
         receipt = self._pending()
@@ -339,6 +358,7 @@ class RecoveryContractTests(unittest.TestCase):
         reviewer = self._step_up(self._sign_in(TENANT_A, REVIEWER_A))
         current_etag = self._review_etag(receipt, reviewer)
         foreign = self._step_up(self._sign_in(TENANT_B, REVIEWER_B))
+        audit_start = len(self.audit)
 
         for method in ("GET", "POST"):
             with self.subTest(method=method):
@@ -358,6 +378,19 @@ class RecoveryContractTests(unittest.TestCase):
                 )
                 self.assertEqual(hidden_problem, unknown_problem)
                 self.assertEqual(hidden[1], unknown[1])
+        denials = self.audit[audit_start:]
+        self.assertEqual(len(denials), 4)
+        for event in denials:
+            self.assertIs(event.outcome, AuditOutcome.DENIED)
+            self.assertEqual((event.tenant_id, event.actor_id), (TENANT_B, REVIEWER_B))
+            self.assertEqual(event.reason_code, "not_found")
+            self.assertIsNone(event.resource_id)
+
+        self.authorities[TENANT_A, REVIEWER_A] = replace(
+            self.authorities[TENANT_A, REVIEWER_A], revoked_at=self.now
+        )
+        self._assert_problem(self._read(receipt, reviewer), 404, "not_found")
+        self._assert_problem(self._decide(receipt, reviewer, etag=current_etag), 404, "not_found")
         self._assert_still_pending(receipt)
 
     def test_07_decision_requires_current_if_match_and_fresh_step_up(self):
@@ -366,6 +399,19 @@ class RecoveryContractTests(unittest.TestCase):
         current_etag = self._review_etag(receipt, reviewer)
         stale_etag = f'"stale-{synthetic_id("stale-etag")}"'
         self.assertNotEqual(stale_etag, current_etag)
+
+        self._assert_problem(self._send("GET", f"{REQUEST_PATH}/{receipt}?extra=1", None),
+                             401, "unauthenticated")
+        self._assert_problem(self._send("POST", f"{REQUEST_PATH}/{receipt}/decision", reviewer,
+                                       headers={"X-CSRF-Token": ""}), 403, "csrf_rejected")
+        self._assert_problem(self._send(
+            "POST", f"{REQUEST_PATH}/{receipt}/decision", reviewer,
+            headers={"If-Match": current_etag},
+            body={"outcome": "approve", "reason": {
+                "code": DECISION_REASON, "contact": "synthetic@example.test",
+            }},
+        ), 422, "validation_failed")
+        self._assert_still_pending(receipt)
 
         for etag, status, code in (
             (None, 428, "precondition_required"),
@@ -382,3 +428,10 @@ class RecoveryContractTests(unittest.TestCase):
             self._decide(receipt, reviewer, etag=current_etag), 403, "reauth_required"
         )
         self._assert_still_pending(receipt)
+
+        self.now = NOW + REQUEST_TTL
+        self.requester = self._sign_in(TENANT_A, REQUESTER)
+        self._assert_receipt(self._read(receipt, self.requester), 200, receipt, "expired")
+        replacement = self._create(synthetic_id("replacement-key"))
+        self.assertEqual((replacement[0], replacement[2]["state"]), (202, "pending"))
+        self.assertNotEqual(replacement[2]["receipt_id"], receipt)

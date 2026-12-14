@@ -13,14 +13,15 @@ from uuid import uuid4
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
-from .authority import authority_is_current
+from .authority import AuthorityScope, IndependentAuthority, authority_is_current
 from .grant_ledger import GrantLedger
 from .policy import (
     Action, CANONICAL_BUNDLE, Decision, FeatureFlags, Grant, GrantScope,
     GrantStatus, GrantType, Principal, ReasonCode, Resource, GRANT_CAPABILITIES,
     authorize, review_grant,
 )
-from .recovery_http import _json, _problem, _reason, _session_id, _uuid
+from .ports import StaffAssignmentView
+from .recovery_http import _json, _normalized_headers, _problem, _reason, _session_id, _uuid
 
 
 _GRANTS = "/api/v1/grants"
@@ -86,6 +87,12 @@ def _grant_payload(row, state):
     }
 
 
+def _request_response(row, state, *, replayed=False):
+    status = 202 if state is GrantStatus.PENDING_APPROVER else 201
+    headers = {"Idempotent-Replayed": "true"} if replayed else {}
+    return _json(status, _grant_payload(row, state), **headers)
+
+
 def _policy_grant(row, status):
     program, cohort, group = loads(row["scope"])
     return Grant(
@@ -121,11 +128,28 @@ class _GrantHandler:
 
     def assignments(self, *, tenant_id, user_id, as_of):
         """Current server-side staff facts for the M02 policy port."""
-        return tuple(row for row in self._assignments
-                     if (row.tenant_id, row.user_id) == (tenant_id, user_id))
+        reader = getattr(self._assignments, "assignments", None)
+        rows = (reader(tenant_id=tenant_id, user_id=user_id, as_of=as_of)
+                if callable(reader) else self._assignments)
+        scoped = []
+        for row in rows:
+            if not isinstance(row, StaffAssignmentView):
+                raise ValueError("Invalid staff assignment evidence")
+            if (row.tenant_id, row.user_id) != (tenant_id, user_id):
+                continue
+            times = (row.valid_from, row.valid_until, row.revoked_at)
+            if row.valid_from is None or any(
+                value is not None and (not isinstance(value, datetime) or value.utcoffset() is None)
+                for value in times
+            ):
+                raise ValueError("Invalid staff assignment time")
+            scoped.append(row)
+        return tuple(scoped)
 
     def __call__(self, method, path, headers, body=None):
-        headers = {name.lower(): value for name, value in headers.items()}
+        headers = _normalized_headers(headers)
+        if headers is None or not isinstance(path, str):
+            return _problem("malformed_request", headers or {})
         route, _, query = path.partition("?")
         grant_route = fullmatch(_GRANT_ROUTE, route)
         results = fullmatch(_RESULTS_ROUTE, route)
@@ -191,13 +215,23 @@ class _GrantHandler:
             resolve = None
         else:
             resolve = partial(self._ledger.has_event, event_type="grant.approved", actor=approval_ref)
-        return authorize(
+        events = []
+        result = authorize(
             principal=actor, resource=resource, action=action, purpose=purpose, as_of=now,
             features=_FLAGS, assignments=self, assignment_duty="trainer" if resource.resource_type == "R12" else None,
             grant=grant, resolve_audit_reference=resolve, fresh_step_up=False,
             authority_current=None, artifact_parties=frozenset(), eligible_reviewers=frozenset(),
-            record_event=self._ledger.record, individual=(resource.resource_type == "R12"),
+            record_event=events.append, individual=(resource.resource_type == "R12"),
         )
+        try:
+            for event in events:
+                self._ledger.record(event)
+        except Exception:
+            # A missing denial audit must not distinguish a hidden object.
+            if result.decision is not Decision.NOT_FOUND:
+                return replace(result, decision=Decision.DENY, reason_code=ReasonCode.AUDIT_UNAVAILABLE,
+                               obligations=None)
+        return result
 
     @staticmethod
     def _policy_problem(result, headers):
@@ -215,44 +249,65 @@ class _GrantHandler:
     def _parties(row):
         return frozenset({row["requester_id"], row["grantee_id"]})
 
-    def _scope_exists(self, tenant, scope):
-        return (
-            any(row.tenant_id == tenant and _covers(scope, (row.program_id, row.cohort_id, row.group_id))
-                for row in self._assignments)
-            or any(owner == tenant and run.get("data_level") == "L2"
-                   and (run_scope := _scope(run.get("scope"))) is not None and _covers(scope, run_scope)
-                   for (owner, _), run in self._runs.items())
+    def _scope_exists(self, tenant, scope, now):
+        if any(owner == tenant and run.get("data_level") == "L2"
+               and (run_scope := _scope(run.get("scope"))) is not None and _covers(scope, run_scope)
+               for (owner, _), run in self._runs.items()):
+            return True
+        try:
+            return any(
+                _covers(scope, (row.program_id, row.cohort_id, row.group_id))
+                for owner, user_id in self._identities if owner == tenant
+                for row in self.assignments(tenant_id=tenant, user_id=user_id, as_of=now)
+            )
+        except Exception:
+            return False
+
+    def _identity_current(self, identity):
+        return self._sessions.has_current_identity(
+            identity.tenant_id, identity.user_id, identity.role, identity.auth_epoch
         )
+
+    def _visible_trainer(self, tenant, subject):
+        identity = self._identities.get((tenant, subject))
+        return (identity is not None and (identity.tenant_id, identity.user_id) == (tenant, subject)
+                and identity.role is Role.TRAINER and self._identity_current(identity))
 
     def _authorized_reviewer(self, actor, scope, now, *, parties=frozenset(), revoke=False):
         if (actor.role is not Role.EXPERT_APPROVER or actor.user_id in parties
                 or CANONICAL_BUNDLE.cell(actor.role, "R02", Action.APPROVE) is None):
             return False
-        # Staff assignments bind the exact scope. Missing cohort or group
-        # facts cannot widen a reviewer's delegation.
-        if not any(row.duty == "reviewer"
-                   and (row.program_id, row.cohort_id, row.group_id) == tuple(scope)
-                   and row.valid_from <= now
-                   and (row.valid_until is None or now < row.valid_until)
-                   and (row.revoked_at is None or now < row.revoked_at)
-                   for row in self.assignments(tenant_id=actor.tenant_id, user_id=actor.user_id, as_of=now)):
-            return False
         lookup = self._revocation_authority if revoke else self._authority
         try:
             authority = lookup(actor.tenant_id, actor.user_id)
+            if (not isinstance(authority, IndependentAuthority)
+                    or not isinstance(authority.scope, AuthorityScope)
+                    or type(authority.auth_epoch) is not int):
+                return False
+            rows = self.assignments(tenant_id=actor.tenant_id, user_id=actor.user_id, as_of=now)
+            if not self._identity_current(actor):
+                return False
+            now = self._clock()
+            # Missing assignment levels cannot widen a reviewer's delegation.
+            assigned = any(row.duty == "reviewer"
+                           and (row.program_id, row.cohort_id, row.group_id) == tuple(scope)
+                           and row.valid_from <= now
+                           and (row.valid_until is None or now < row.valid_until)
+                           and (row.revoked_at is None or now < row.revoked_at)
+                           for row in rows)
+            return assigned and authority_is_current(
+                authority=authority, tenant_id=actor.tenant_id, user_id=actor.user_id,
+                role=actor.role, scope_ref=next(value for value in reversed(scope) if value is not None),
+                auth_epoch=actor.auth_epoch, as_of=now, forbidden_persons=parties,
+            )
         except Exception:
             return False
-        return authority_is_current(
-            authority=authority, tenant_id=actor.tenant_id, user_id=actor.user_id,
-            role=actor.role, scope_ref=next(value for value in reversed(scope) if value is not None),
-            auth_epoch=actor.auth_epoch, as_of=now, forbidden_persons=parties,
-        )
 
     def _pending_state(self, tenant, scope, parties, now):
         eligible = any(
-            owner == tenant and identity.role is Role.EXPERT_APPROVER
+            owner == tenant and (identity.tenant_id, identity.user_id) == (tenant, user_id)
             and self._authorized_reviewer(identity, scope, now, parties=parties)
-            for (owner, _), identity in self._identities.items()
+            for (owner, user_id), identity in self._identities.items()
         )
         return GrantStatus.AWAITING_DECISION if eligible else GrantStatus.PENDING_APPROVER
 
@@ -266,9 +321,45 @@ class _GrantHandler:
             return self._pending_state(row["tenant_id"], loads(row["scope"]), self._parties(row), now)
         return state
 
-    def _write(self, event, mutate, headers, actor, now, *, guard):
+    def _escalation(self, actor, now, grant_id, request_ref):
+        return self._event(actor, now, "escalation.raised", AuditOutcome.SUCCEEDED, grant_id,
+                           "pending_approver", reference=request_ref,
+                           after=GrantStatus.PENDING_APPROVER.value)
+
+    def _record_projection(self, row, state, headers, actor, now, *, replay_guard=None):
+        # Keep the last observed review state with its audit. The handler lock
+        # serializes observations, and the ETag already includes the live state.
+        changed = state in _PENDING and row["state"] != state.value
+        if not changed and replay_guard is None:
+            return None
+
+        events = []
+        if changed and state is GrantStatus.PENDING_APPROVER:
+            events.append(self._escalation(actor, now, row["id"], row["request_ref"]))
+        elif changed:
+            events.append(self._event(actor, now, "grant.review_available", AuditOutcome.SUCCEEDED,
+                                      row["id"], reference=row["request_ref"], after=state.value))
+        if replay_guard is not None:
+            events.append(self._event(actor, now, "grant.replayed", AuditOutcome.SUCCEEDED,
+                                      row["id"], reference=row["request_ref"], after=state.value))
+
+        def sync_state(sql):
+            if changed:
+                sql.execute("UPDATE grant_requests SET state = ? WHERE tenant_id = ? AND id = ?",
+                            (state.value, row["tenant_id"], row["id"]))
+
+        def current_projection():
+            return (self._levels.get(actor.tenant_id) == "L2"
+                    and self._state(row, self._clock()) is state
+                    and self._identity_current(actor)
+                    and self._clock() < datetime.fromisoformat(row["ends_at"]))
+
+        return self._write(events[0], sync_state, headers, actor, now,
+                           guard=replay_guard or current_projection, related_events=events[1:])
+
+    def _write(self, event, mutate, headers, actor, now, *, guard, related_events=()):
         result = self._ledger.write(
-            event, authorize=guard, mutate=mutate,
+            event, authorize=guard, mutate=mutate, related_events=related_events,
             denied_event=lambda reason: self._event(
                 actor, now, "access.denied", AuditOutcome.DENIED, event.resource_id, reason
             ),
@@ -297,14 +388,24 @@ class _GrantHandler:
         if None in (subject, scope, reason, start, end, key) or not (start < end):
             return self._deny("validation_failed", headers, actor, now)
         identity = self._identities.get((actor.tenant_id, subject))
-        if identity is None or not self._scope_exists(actor.tenant_id, scope):
+        if identity is None or not self._scope_exists(actor.tenant_id, scope, now):
             return self._deny("not_found", headers, actor, now)
-        if identity.role is not Role.TRAINER or subject == actor.user_id:
+        if subject == actor.user_id or not self._visible_trainer(actor.tenant_id, subject):
             return self._deny("forbidden", headers, actor, now)
 
+        parties = frozenset({actor.user_id, subject})
+
+        def can_publish(state):
+            return (self._levels.get(actor.tenant_id) == "L2"
+                    and self._visible_trainer(actor.tenant_id, subject)
+                    and self._scope_exists(actor.tenant_id, scope, self._clock())
+                    and (state not in _PENDING or state is self._pending_state(
+                        actor.tenant_id, scope, parties, self._clock()))
+                    and self._identity_current(actor) and self._clock() < end)
+
         code, note = reason
-        request_digest = sha256(dumps((subject, scope, start.isoformat(), end.isoformat(), code, note))
-                                .encode("utf-8")).hexdigest()
+        facts = ("POST", _GRANTS, subject, _TEACH.name, scope, start.isoformat(), end.isoformat(), code, note)
+        request_digest = sha256(dumps(facts).encode("utf-8")).hexdigest()
         replay_key = sha256(key.encode("ascii")).hexdigest()
         replay = self._ledger.replay(actor.tenant_id, actor.user_id, replay_key)
         if replay is not None:
@@ -312,15 +413,20 @@ class _GrantHandler:
                 return self._deny("idempotency_key_reused", headers, actor, now)
             if now >= end:
                 return self._deny("state_conflict", headers, actor, now)
-            return _json(201, _grant_payload(replay, self._state(replay, now)),
-                         **{"Idempotent-Replayed": "true"})
+            state = self._state(replay, now)
+            error = self._record_projection(replay, state, headers, actor, now,
+                                            replay_guard=partial(can_publish, state))
+            return error or _request_response(replay, state, replayed=True)
         if now >= end:
             return self._deny("validation_failed", headers, actor, now)
 
         grant_id = str(uuid4())
-        state = self._pending_state(actor.tenant_id, scope, frozenset({actor.user_id, subject}), now)
+        state = self._pending_state(actor.tenant_id, scope, parties, now)
         event = self._event(actor, now, "grant.requested", AuditOutcome.SUCCEEDED, grant_id,
                             code, after=state.value)
+        escalation = ()
+        if state is GrantStatus.PENDING_APPROVER:
+            escalation = (self._escalation(actor, now, grant_id, event.event_id),)
 
         def insert(sql):
             sql.execute(
@@ -334,11 +440,11 @@ class _GrantHandler:
                  dumps(scope), start.isoformat(), end.isoformat(), state.value, event.event_id, note),
             )
 
-        error = self._write(event, insert, headers, actor, now,
-                            guard=lambda: decision.decision is Decision.PERMIT)
+        error = self._write(event, insert, headers, actor, now, guard=partial(can_publish, state),
+                            related_events=escalation)
         if error:
             return error
-        return _json(201, _grant_payload(self._ledger.get(actor.tenant_id, grant_id), state))
+        return _request_response(self._ledger.get(actor.tenant_id, grant_id), state)
 
     def _list(self, headers, actor, query, now):
         filters = parse_qs(query, keep_blank_values=True)
@@ -360,6 +466,9 @@ class _GrantHandler:
             if not self._can_see(actor, row, now):
                 continue
             state = self._state(row, now)
+            error = self._record_projection(row, state, headers, actor, now)
+            if error:
+                return error
             if filters.get("state", [state.name])[0].upper() == state.name and (
                 filters.get("grant_type", [_TEACH.name])[0] == _TEACH.name
             ):
@@ -382,16 +491,16 @@ class _GrantHandler:
             return self._deny("not_found", headers, actor, now)
         state = self._state(row, now)
         if action is None:
-            return _json(200, _grant_payload(row, state), ETag=_tag(row, state))
+            error = self._record_projection(row, state, headers, actor, now)
+            return error or _json(200, _grant_payload(row, state), ETag=_tag(row, state))
         if actor.role is not Role.EXPERT_APPROVER:
             return self._deny("forbidden", headers, actor, now, resource_id=grant_id)
         parties = self._parties(row)
         if actor.user_id in parties:
             return self._deny("separation_of_duties", headers, actor, now, resource_id=grant_id)
         scope = loads(row["scope"])
-        guard = partial(self._authorized_reviewer, actor, scope, now,
-                        parties=parties, revoke=action == "revoke")
-        if not guard():
+        revoke = action == "revoke"
+        if not self._authorized_reviewer(actor, scope, now, parties=parties, revoke=revoke):
             return self._deny("forbidden", headers, actor, now, resource_id=grant_id)
         if action == "approve" and not self._sessions.has_fresh_step_up(actor.session_id):
             return self._deny("reauth_required", headers, actor, now, resource_id=grant_id)
@@ -404,6 +513,13 @@ class _GrantHandler:
         ) == {"reason"} else None
         if reason is None:
             return self._deny("validation_failed", headers, actor, now, resource_id=grant_id)
+
+        def guard():
+            return (self._authorized_reviewer(actor, scope, self._clock(), parties=parties, revoke=revoke)
+                    and self._levels.get(actor.tenant_id) == "L2"
+                    and self._clock() < datetime.fromisoformat(row["ends_at"])
+                    and (revoke or (self._sessions.has_fresh_step_up(actor.session_id)
+                                    and self._visible_trainer(actor.tenant_id, row["grantee_id"]))))
 
         if action == "approve":
             return self._approve(row, state, guard, headers, actor, now, reason)
@@ -497,8 +613,11 @@ class _GrantHandler:
         if result.obligations.projection_profile != "P-TEACH-MIN" or grant is None:
             return self._deny("forbidden", headers, actor, now, resource_type="R12")
         rows = []
-        for row in run["results"]:
-            membership = _uuid(row.get("membership_id"))
+        results = run.get("results")
+        if not isinstance(results, (list, tuple)):
+            return self._deny("unavailable", headers, actor, now, resource_type="R12")
+        for row in results:
+            membership = _uuid(row.get("membership_id")) if isinstance(row, dict) else None
             if membership is None:
                 return self._deny("unavailable", headers, actor, now, resource_type="R12")
             projected = {"membership_id": membership, "projection": result.obligations.projection_profile}
@@ -522,6 +641,7 @@ def create_grants_handler(*, sessions, clock, identities, tenant_data_levels, st
 
     Supply M12's audited transaction runner from the local composition caller.
     The handler owns the connections and serializes decisions, writes and reads.
+    For changing staff assignments, pass the current StaffAssignmentReader port.
     """
     return _GrantHandler(
         sessions=sessions, clock=clock, identities=identities, tenant_data_levels=tenant_data_levels,

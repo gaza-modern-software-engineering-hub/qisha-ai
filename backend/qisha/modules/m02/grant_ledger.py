@@ -115,7 +115,12 @@ class GrantLedger:
             (reference, tenant, grant_id, event_type, actor),
         ).fetchone() is not None
 
-    def write(self, event, *, authorize, mutate, denied_event):
+    def write(self, event, *, authorize, mutate, denied_event, related_events=()):
+        def append_success(sql, _):
+            self._append(sql, event)
+            for related_event in related_events:
+                self._append(sql, related_event)
+
         return self._run_audited(
             connection=self._db,
             tenant_id=event.tenant_id,
@@ -124,7 +129,7 @@ class GrantLedger:
             physical_attempt_id=str(uuid4()),
             authorize=authorize,
             mutate=mutate,
-            append_success=lambda sql, _: self._append(sql, event),
+            append_success=append_success,
             append_denial=lambda attempt: self.record(denied_event(attempt["reason_code"])),
             report_gap=lambda gap: self.record(denied_event(gap["code"])),
         )

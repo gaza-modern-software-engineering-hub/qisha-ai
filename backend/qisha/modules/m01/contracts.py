@@ -7,6 +7,27 @@ session check result types.
 
 from dataclasses import dataclass, field
 from enum import Enum
+from re import compile as compile_pattern
+
+
+_COOKIE_OCTETS = r'[!\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*'
+_COOKIE_PAIR = compile_pattern(r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=" + rf'("{_COOKIE_OCTETS}"|{_COOKIE_OCTETS})')
+
+
+def recovery_context_cookie(header):
+    """Read the sole recovery cookie after validating the complete header."""
+    if not isinstance(header, str):
+        return None
+    context = None
+    for part in header.split(";"):
+        pair = _COOKIE_PAIR.fullmatch(part.strip(" \t"))
+        if pair is None:
+            return None
+        if pair[1] == "__Host-Qisha-Recovery":
+            if context is not None:
+                return None
+            context = pair[2].strip('"')
+    return context or None
 
 
 class Role(str, Enum):
