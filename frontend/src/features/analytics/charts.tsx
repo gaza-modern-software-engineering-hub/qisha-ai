@@ -3,8 +3,8 @@ import {
   SampleBadge,
   DataTable,
   Delta,
-  show,
-  signedText,
+  fmt1,
+  signed1,
   useAn,
   usePairs,
   styles,
@@ -22,9 +22,9 @@ export function usePrePostGroup() {
     const state = sampleState(a.pairs);
     const none = state === 'none';
     const rows: [string, string | number][] = [
-      [t('pre'), none ? '—' : show(a.preAvg)],
-      [t('post'), none ? '—' : show(a.postAvg)],
-      [t('th_chg'), none ? '—' : signedText(a.change)],
+      [t('pre'), none ? '—' : fmt1(a.preAvg)],
+      [t('post'), none ? '—' : fmt1(a.postAvg)],
+      [t('th_chg'), none ? '—' : signed1(a.change)],
       [t('th_pairs'), a.pairs],
     ];
     return {
@@ -48,7 +48,7 @@ export function usePrePostGroup() {
             { v: a.preAvg, tone: 'pre' },
             { v: a.postAvg, tone: 'post' },
           ],
-      aria: `${name} — ${t('pre')} ${none ? '—' : show(a.preAvg)}, ${t('post')} ${none ? '—' : show(a.postAvg)}, ${pl(a.pairs)}`,
+      aria: `${name} — ${t('pre')} ${none ? '—' : fmt1(a.preAvg)}, ${t('post')} ${none ? '—' : fmt1(a.postAvg)}, ${pl(a.pairs)}`,
       tip: { head: name, rows, foot: state === 'small' ? t('lowT', { min: MIN_PAIRS }) : t('nc') },
     };
   };
@@ -73,9 +73,9 @@ export function PrePostTable({
       rows={groups.map((g) => [
         g.name,
         <SampleBadge key="n" pairs={g.agg.pairs} />,
-        g.agg.pairs ? <Num key="a">{show(g.agg.preAvg)}</Num> : '—',
-        g.agg.pairs ? <Num key="b">{show(g.agg.postAvg)}</Num> : '—',
-        <Delta key="d" v={g.agg.pairs ? g.agg.change : null} />,
+        g.agg.pairs ? <Num key="a">{fmt1(g.agg.preAvg)}</Num> : '—',
+        g.agg.pairs ? <Num key="b">{fmt1(g.agg.postAvg)}</Num> : '—',
+        <Delta key="d" v={g.agg.pairs ? g.agg.change : null} detail />,
       ])}
     />
   );

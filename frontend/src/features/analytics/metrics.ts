@@ -315,3 +315,19 @@ export function heatBounds(values: readonly number[]): { min: number | null; max
   const pos = values.filter((v) => fmt(v) > 0);
   return pos.length ? { min: Math.min(...pos), max: Math.max(...pos) } : { min: null, max: null };
 }
+
+/**
+ * One-decimal display rounding for detailed tables and tooltips (halves away from zero). Calculations always keep full
+ * precision; this is applied only when a value is shown. Summary cards and high-level chart labels use `fmt` (whole).
+ */
+export const round1 = (v: number): number => {
+  const r = (Math.sign(v) * Math.round(Math.abs(v) * 10 + 1e-9)) / 10;
+  return r === 0 ? 0 : r;
+};
+export const fmt1 = (v: number | null | undefined): string =>
+  v === null || v === undefined ? '—' : round1(v).toFixed(1);
+export const signed1 = (v: number | null | undefined): string => {
+  if (v === null || v === undefined) return '—';
+  const r = round1(v);
+  return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r).toFixed(1)}`;
+};

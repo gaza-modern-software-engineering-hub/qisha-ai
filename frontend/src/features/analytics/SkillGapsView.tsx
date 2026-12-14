@@ -22,6 +22,7 @@ import {
   Source,
   cssVars,
   show,
+  fmt1,
   styles,
   tstyles,
   useAn,
@@ -96,7 +97,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                 name={name}
                 badge={
                   <span className={styles.nb}>
-                    <Num>{`n=${s.n}`}</Num>
+                    <Num>{t('sample_n', { n: s.n })}</Num>
                   </span>
                 }
                 width={Math.round(s.level)}
@@ -109,14 +110,14 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                     · {fmt(s.gap as number) > 0 ? t('sg_gapn', { v: show(s.gap) }) : t('sg_met')}
                   </>
                 }
-                aria={`${name}: ${t('th_cur')} ${show(s.level)}, ${fmt(s.gap as number) > 0 ? t('sg_gapn', { v: show(s.gap) }) : t('sg_met')}, n=${s.n}`}
+                aria={`${name}: ${t('th_cur')} ${fmt1(s.level)}, ${fmt(s.gap as number) > 0 ? t('sg_gapn', { v: fmt1(s.gap) }) : t('sg_met')}, ${t('sample_n', { n: s.n })}`}
                 tip={{
                   head: name,
                   rows: [
-                    [t('th_cur'), show(s.level)],
+                    [t('th_cur'), fmt1(s.level)],
                     [t('sg_ref'), reference],
-                    [t('th_gap'), fmt(s.gap as number) > 0 ? show(s.gap) : '0'],
-                    ['n', s.n],
+                    [t('th_gap'), fmt1(Math.max(0, s.gap as number))],
+                    [t('n_lbl'), s.n],
                   ],
                   foot: t('sg_note'),
                 }}
@@ -196,12 +197,12 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
         table={
           <DataTable
             caption={t('sg_rank')}
-            heads={[t('th_sk'), t('th_cur'), t('th_gap'), 'n']}
+            heads={[t('th_sk'), t('th_cur'), t('th_gap'), t('n_lbl')]}
             numeric={[1, 2, 3]}
             rows={ranked.map((x) => [
               nm.skill(x.k),
-              x.s.level === null ? '—' : <Num key="l">{show(x.s.level)}</Num>,
-              x.s.gap === null ? '—' : <Num key="g">{fmt(x.s.gap as number) > 0 ? show(x.s.gap) : '0'}</Num>,
+              x.s.level === null ? '—' : <Num key="l">{fmt1(x.s.level)}</Num>,
+              x.s.gap === null ? '—' : <Num key="g">{fmt1(Math.max(0, x.s.gap as number))}</Num>,
               <Num key="n">{x.s.n}</Num>,
             ])}
           />
@@ -224,7 +225,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
               return {
                 key: k,
                 label: name,
-                sub: `n ${s.nPre} / ${s.nPost}`,
+                sub: `${t('sample_n', { n: s.nPre })} / ${s.nPost}`,
                 series: none
                   ? [
                       { v: null, tone: 'pre' as const },
@@ -235,12 +236,12 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                       { v: s.post, tone: 'post' as const },
                     ],
                 missingText: t('sg_nod'),
-                aria: `${name}: ${t('pre')} ${show(s.pre)} (n ${s.nPre}), ${t('post')} ${show(s.post)} (n ${s.nPost})`,
+                aria: `${name}: ${t('pre')} ${fmt1(s.pre)} (${t('sample_n', { n: s.nPre })}), ${t('post')} ${fmt1(s.post)} (${t('sample_n', { n: s.nPost })})`,
                 tip: {
                   head: name,
                   rows: [
-                    [t('pre'), `${show(s.pre)} (n ${s.nPre})`],
-                    [t('post'), `${show(s.post)} (n ${s.nPost})`],
+                    [t('pre'), `${fmt1(s.pre)} (${t('sample_n', { n: s.nPre })})`],
+                    [t('post'), `${fmt1(s.post)} (${t('sample_n', { n: s.nPost })})`],
                     [t('sg_ref'), reference],
                   ],
                   foot: t('sg_note'),
@@ -258,14 +259,14 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
               nm.skill(k),
               s.nPre ? (
                 <span key="a">
-                  <Num>{show(s.pre)}</Num> <small>n {s.nPre}</small>
+                  <Num>{fmt1(s.pre)}</Num> <small>{t('sample_n', { n: s.nPre })}</small>
                 </span>
               ) : (
                 '—'
               ),
               s.nPost ? (
                 <span key="b">
-                  <Num>{show(s.post)}</Num> <small>n {s.nPost}</small>
+                  <Num>{fmt1(s.post)}</Num> <small>{t('sample_n', { n: s.nPost })}</small>
                 </span>
               ) : (
                 '—'
@@ -324,7 +325,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                                   aria-label={`${name}: ${x.kind === 'na' ? t('hm_na') : t('hm_nd')}`}
                                   onClick={() => setCell(on ? null : key)}
                                 >
-                                  {x.kind === 'na' ? 'n/a' : '—'}
+                                  {x.kind === 'na' ? t('na_s') : '—'}
                                 </button>
                               </td>
                             );
@@ -341,7 +342,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                                     : cssVars({ '--hc': heatColor(x.v, bounds.min, bounds.max) })
                                 }
                                 aria-pressed={on}
-                                aria-label={`${name}: ${display === 'gap' ? t('th_gap') : t('th_cur')} ${show(x.v)}, n ${x.stat.n}${low ? `, ${t('lg_low')}` : ''}`}
+                                aria-label={`${name}: ${display === 'gap' ? t('th_gap') : t('th_cur')} ${fmt1(x.v)}, ${t('sample_n', { n: x.stat.n })}${low ? `, ${t('lg_low')}` : ''}`}
                                 onClick={() => setCell(on ? null : key)}
                               >
                                 {met ? (
@@ -353,7 +354,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                                   <>
                                     <Num>{show(x.v)}</Num>
                                     <small>
-                                      <Num>{`n=${x.stat.n}`}</Num>
+                                      <Num>{t('sample_n', { n: x.stat.n })}</Num>
                                     </small>
                                   </>
                                 )}
@@ -408,7 +409,7 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                     '—'
                   ) : (
                     <span key={k}>
-                      <Num>{show(x.v)}</Num> <small>n {x.stat.n}</small>
+                      <Num>{fmt1(x.v)}</Num> <small>{t('sample_n', { n: x.stat.n })}</small>
                     </span>
                   );
                 }),
@@ -455,29 +456,31 @@ export function SkillGapsView({ data, es, filters }: AnalyticsViewProps) {
                       <div>
                         <dt>{t('dt_pre')}</dt>
                         <dd>
-                          <Num>{show(selected.stat.pre)}</Num> <small>n {selected.stat.nPre}</small>
+                          <Num>{fmt1(selected.stat.pre)}</Num>{' '}
+                          <small>{t('sample_n', { n: selected.stat.nPre })}</small>
                         </dd>
                       </div>
                       <div>
                         <dt>{t('dt_post')}</dt>
                         <dd>
-                          <Num>{show(selected.stat.post)}</Num> <small>n {selected.stat.nPost}</small>
+                          <Num>{fmt1(selected.stat.post)}</Num>{' '}
+                          <small>{t('sample_n', { n: selected.stat.nPost })}</small>
                         </dd>
                       </div>
                       <div>
                         <dt>{t('dt_lv')}</dt>
                         <dd>
-                          <Num>{show(selected.stat.level)}</Num> ({lvLabel})
+                          <Num>{fmt1(selected.stat.level)}</Num> ({lvLabel})
                         </dd>
                       </div>
                       <div>
                         <dt>{t('dt_gp')}</dt>
                         <dd>
-                          {fmt(selected.stat.gap as number) > 0 ? (
-                            <Num>{show(selected.stat.gap)}</Num>
+                          {(selected.stat.gap as number) > 0 ? (
+                            <Num>{fmt1(selected.stat.gap)}</Num>
                           ) : (
                             <>
-                              <Num>0</Num> · {t('sg_met')}
+                              <Num>{fmt1(0)}</Num> · {t('sg_met')}
                             </>
                           )}
                         </dd>

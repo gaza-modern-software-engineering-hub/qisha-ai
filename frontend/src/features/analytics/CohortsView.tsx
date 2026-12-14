@@ -1,9 +1,9 @@
 import { Fragment, useState } from 'react';
 import { useShell } from '../../components/shell/ShellContext';
 import type { CohortKey } from '../assessments/types';
-import { fmt, heatColor } from '../assessments/model';
+import { heatColor } from '../assessments/model';
 import { TIcon } from '../training/icons';
-import { MAX_COHORTS, MIN_PAIRS, byCohort, byProgram, heatBounds, type Aggregate } from './metrics';
+import { MAX_COHORTS, MIN_PAIRS, byCohort, byProgram, heatBounds, round1, type Aggregate } from './metrics';
 import {
   ChartCard,
   DataTable,
@@ -14,8 +14,8 @@ import {
   Source,
   cssVars,
   pcent,
-  show,
-  signedText,
+  fmt1,
+  signed1,
   styles,
   tipAttr,
   tstyles,
@@ -95,12 +95,12 @@ export function CohortsView({ data, es }: AnalyticsViewProps) {
     const c = g.id as CohortKey;
     const on = picked.includes(c);
     const v = a.pairs ? (a.change as number) : null;
-    const r = v === null ? null : fmt(v);
+    const r = v === null ? null : round1(v);
     const kind = r === null ? 'na' : r < 0 ? 'neg' : r === 0 ? 'zr' : '';
     const low = a.pairs > 0 && a.pairs < MIN_PAIRS;
     const style =
       kind === '' && v !== null ? cssVars({ '--hc': heatColor(v, bounds.min, bounds.max) }) : undefined;
-    const vs = parent && v !== null && parent.pairs ? fmt(v) - fmt(parent.change as number) : null;
+    const vs = parent && v !== null && parent.pairs ? v - (parent.change as number) : null;
     return (
       <tr key={g.id} className={on ? styles.sel : undefined}>
         <th scope="row">
@@ -135,8 +135,8 @@ export function CohortsView({ data, es }: AnalyticsViewProps) {
             <i style={cssVars({ '--v': `${a.pairedCoverage ?? 0}%` })} />
           </div>
         </td>
-        <td className={styles.nm}>{a.pairs ? <Num>{show(a.preAvg)}</Num> : '—'}</td>
-        <td className={styles.nm}>{a.pairs ? <Num>{show(a.postAvg)}</Num> : '—'}</td>
+        <td className={styles.nm}>{a.pairs ? <Num>{fmt1(a.preAvg)}</Num> : '—'}</td>
+        <td className={styles.nm}>{a.pairs ? <Num>{fmt1(a.postAvg)}</Num> : '—'}</td>
         <td className={styles.hmc}>
           <span
             className={`${kind ? styles[kind] : ''} ${low ? styles.lo : ''}`}
@@ -147,17 +147,17 @@ export function CohortsView({ data, es }: AnalyticsViewProps) {
               nm.cohort(c),
               [
                 [t('th_pairs'), a.pairs],
-                [t('th_chg'), signedText(v)],
+                [t('th_chg'), signed1(v)],
               ],
               low ? t('lowT', { min: MIN_PAIRS }) : t('nc'),
             )}
-            aria-label={`${nm.cohort(c)}: ${t('th_chg')} ${signedText(v)}, ${t('th_pairs')} ${a.pairs}`}
+            aria-label={`${nm.cohort(c)}: ${t('th_chg')} ${signed1(v)}, ${t('th_pairs')} ${a.pairs}`}
           >
             {r === null ? '—' : r < 0 ? <TIcon name="down" /> : r > 0 ? <TIcon name="up" /> : null}
-            {r === null ? null : <Num>{signedText(v)}</Num>}
+            {r === null ? null : <Num>{signed1(v)}</Num>}
           </span>
         </td>
-        {scope === 'within' ? <td>{vs === null ? '—' : <Delta v={vs} />}</td> : null}
+        {scope === 'within' ? <td>{vs === null ? '—' : <Delta v={vs} detail />}</td> : null}
         <td className={styles.nm}>
           <Num>{Math.round(a.progressAvg ?? 0)}%</Num>
         </td>
@@ -277,7 +277,7 @@ export function CohortsView({ data, es }: AnalyticsViewProps) {
             <tr key={`g-${p.id}`} className={styles.grp}>
               <th colSpan={heads.length} scope="rowgroup">
                 {nm.program(p.id)} · {t('np', { count: p.agg.pairs })} · {t('th_chg')}{' '}
-                {p.agg.pairs ? signedText(p.agg.change) : '—'}
+                {p.agg.pairs ? signed1(p.agg.change) : '—'}
               </th>
             </tr>,
             ...cs.map((g) => row(g, p.agg)),
@@ -389,9 +389,9 @@ export function CohortsView({ data, es }: AnalyticsViewProps) {
             rows={chosen.map((g) => [
               nm.cohort(g.id as CohortKey),
               <SampleBadge key="p" pairs={g.agg.pairs} />,
-              g.agg.pairs ? <Num key="a">{show(g.agg.preAvg)}</Num> : '—',
-              g.agg.pairs ? <Num key="b">{show(g.agg.postAvg)}</Num> : '—',
-              <Delta key="d" v={g.agg.pairs ? g.agg.change : null} />,
+              g.agg.pairs ? <Num key="a">{fmt1(g.agg.preAvg)}</Num> : '—',
+              g.agg.pairs ? <Num key="b">{fmt1(g.agg.postAvg)}</Num> : '—',
+              <Delta key="d" v={g.agg.pairs ? g.agg.change : null} detail />,
               <Num key="c">{g.agg.pairedCoverage ?? 0}%</Num>,
             ])}
           />

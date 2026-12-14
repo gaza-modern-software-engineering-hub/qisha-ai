@@ -24,6 +24,7 @@ import {
   Source,
   cssVars,
   show,
+  fmt1,
   styles,
   tipAttr,
   useAn,
@@ -49,7 +50,7 @@ function LineChart({
   label: string;
 }) {
   const t = useAn();
-  const monthLabel = useMonthLabel();
+  const { monthLabel, monthYear } = useMonthLabel();
   const iw = W - PAD.l - PAD.r;
   const ih = H - PAD.t - PAD.b;
   const x = (i: number) => PAD.l + (iw * ((rtl ? MONTHS.length - 1 - i : i) + 0.5)) / MONTHS.length;
@@ -101,18 +102,18 @@ function LineChart({
           {pts.map((p) => {
             const low = p.n < MIN_PAIRS;
             const name = t(key);
-            const head = `${monthLabel(p.k)} 2026`;
+            const head = monthYear(p.k);
             return (
               <g
                 key={p.k}
                 className={styles.pt}
                 role="img"
-                aria-label={`${monthLabel(p.k)} ${name} ${show(p.a)}, n ${p.n}`}
+                aria-label={`${monthYear(p.k)} ${name} ${fmt1(p.a)}, ${t('sample_n', { n: p.n })}`}
                 data-tt={tipAttr(
                   head,
                   [
-                    [name, show(p.a)],
-                    ['n', `${p.n}${low ? ` · ${t('lg_low')}` : ''}`],
+                    [name, fmt1(p.a)],
+                    [t('n_lbl'), `${p.n}${low ? ` · ${t('lg_low')}` : ''}`],
                   ],
                   low ? t('lowT', { min: MIN_PAIRS }) : t('syn_n'),
                 )}
@@ -142,7 +143,7 @@ function LineChart({
 export function TrendsView({ data, es }: AnalyticsViewProps) {
   const t = useAn();
   const nm = useAnNames(data);
-  const monthLabel = useMonthLabel();
+  const { monthLabel, monthYear } = useMonthLabel();
   const [metric, setMetric] = useState<Metric>('count');
   const [breakdown, setBreakdown] = useState<Breakdown>('program');
   const rtl = nm.lang === 'ar';
@@ -185,7 +186,7 @@ export function TrendsView({ data, es }: AnalyticsViewProps) {
           missingText: '—',
           aria: `${monthLabel(k)}: ${t('pre')} ${none ? '—' : p}, ${t('post')} ${none ? '—' : q}`,
           tip: {
-            head: `${monthLabel(k)} 2026`,
+            head: monthYear(k),
             rows: [
               [t('pre'), none ? '—' : p],
               [t('post'), none ? '—' : q],
@@ -242,9 +243,9 @@ export function TrendsView({ data, es }: AnalyticsViewProps) {
                   {monthLabel(k)} <small className={styles.nb}>{k}</small>
                 </span>,
                 <Num key="a">{m[k].pre.length}</Num>,
-                m[k].pre.length ? <Num key="b">{show(avg(m[k].pre))}</Num> : '—',
+                m[k].pre.length ? <Num key="b">{fmt1(avg(m[k].pre))}</Num> : '—',
                 <Num key="c">{m[k].post.length}</Num>,
-                m[k].post.length ? <Num key="d">{show(avg(m[k].post))}</Num> : '—',
+                m[k].post.length ? <Num key="d">{fmt1(avg(m[k].post))}</Num> : '—',
               ])}
             />
           }
@@ -345,15 +346,15 @@ export function TrendsView({ data, es }: AnalyticsViewProps) {
                 </span>,
                 <Num key="r">{ag.withPre + ag.withPost}</Num>,
                 <SampleBadge key="p" pairs={ag.pairs} />,
-                ag.pairs ? <Num key="a">{show(ag.preAvg)}</Num> : '—',
-                ag.pairs ? <Num key="b">{show(ag.postAvg)}</Num> : '—',
-                <Delta key="d" v={ag.pairs ? ag.change : null} />,
+                ag.pairs ? <Num key="a">{fmt1(ag.preAvg)}</Num> : '—',
+                ag.pairs ? <Num key="b">{fmt1(ag.postAvg)}</Num> : '—',
+                <Delta key="d" v={ag.pairs ? ag.change : null} detail />,
                 ag.pairs ? (
                   <div
                     key="m"
                     className={styles.mini}
                     role="img"
-                    aria-label={`${show(ag.preAvg)} → ${show(ag.postAvg)}`}
+                    aria-label={`${fmt1(ag.preAvg)} → ${fmt1(ag.postAvg)}`}
                   >
                     <i
                       className={styles.ln}

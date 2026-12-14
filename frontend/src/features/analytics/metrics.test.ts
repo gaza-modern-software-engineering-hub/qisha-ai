@@ -12,6 +12,9 @@ import {
   byProgram,
   changeDistribution,
   dateRange,
+  fmt1,
+  round1,
+  signed1,
   heatBounds,
   monthly,
   sampleState,
@@ -177,5 +180,43 @@ describe('sample states, ranges and distributions', () => {
     expect(cohorts.length).toBeGreaterThan(0);
     expect(heatBounds([0.2, -3, 14, 25])).toEqual({ min: 14, max: 25 });
     expect(heatBounds([0, -1])).toEqual({ min: null, max: null });
+  });
+});
+
+describe('hybrid display policy: whole numbers in summaries, one decimal in detail, full precision underneath', () => {
+  it('rounds halves away from zero to one decimal and never shows negative zero', () => {
+    expect(fmt1(20.5)).toBe('20.5');
+    expect(fmt1(18.2857)).toBe('18.3');
+    expect(fmt1(42)).toBe('42.0');
+    expect(round1(-0.04)).toBe(0);
+    expect(fmt1(-0.04)).toBe('0.0');
+    expect(signed1(-0.05)).toBe('−0.1');
+    expect(signed1(0.04)).toBe('0.0');
+    expect(signed1(16.5)).toBe('+16.5');
+    expect(fmt1(null)).toBe('—');
+  });
+  it('keeps full precision in the aggregate and rounds only for display', () => {
+    const a = aggregate(scope(data, NO_FILTERS));
+    expect(a.change).toBeCloseTo(18.2857142857, 8);
+    expect(a.change).not.toBe(Math.round(a.change as number));
+    expect(fmt(a.change as number)).toBe(18);
+    expect(fmt1(a.change)).toBe('18.3');
+  });
+  it('PRG-05 is 20.5 in detail and +21 in summaries (documented half-up display difference)', () => {
+    const g = byProgram(data, scope(data, NO_FILTERS)).find((x) => x.id === 'PRG-05')!;
+    expect(g.agg.change).toBe(20.5);
+    expect(fmt(g.agg.change as number)).toBe(21);
+    expect(fmt1(g.agg.change)).toBe('20.5');
+  });
+  it('"vs program" is the unrounded difference, and its one-decimal display reconciles with the one-decimal values', () => {
+    const es = scope(data, NO_FILTERS);
+    const cohort = byCohort(data, es).find((x) => x.id === 'C')!;
+    const program = byProgram(data, es).find((x) => x.id === data.cohorts.C.programId)!;
+    const diff = (cohort.agg.change as number) - (program.agg.change as number);
+    expect(diff).toBeCloseTo(1.1667, 3);
+    expect(signed1(diff)).toBe('+1.2');
+    // whole-number summaries would suggest +2 (17 − 15); the exact difference is +1.2, never recomputed from rounded values
+    expect(fmt(cohort.agg.change as number) - fmt(program.agg.change as number)).toBe(2);
+    expect(round1(cohort.agg.change as number) - round1(program.agg.change as number)).toBeCloseTo(1.2, 10);
   });
 });

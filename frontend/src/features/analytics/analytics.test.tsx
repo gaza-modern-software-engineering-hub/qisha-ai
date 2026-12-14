@@ -289,3 +289,42 @@ describe('additional behaviour', () => {
     expect(document.documentElement.dir).toBe('rtl');
   });
 });
+
+describe('hybrid number display in the UI', () => {
+  it('overview summary is whole, while the detail table shows one decimal', () => {
+    mount();
+    expect(within(kpi(/Average score change/)).getByText('+18')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: /Table/ })[0]);
+    expect(screen.getByRole('table')).toHaveTextContent(/\+20\.5/);
+    expect(screen.getByRole('table')).toHaveTextContent(/43\.7/);
+  });
+  it('cohort "vs program" column shows the unrounded difference (+1.2 for cohort C)', () => {
+    mount('cohorts');
+    fireEvent.click(screen.getByRole('button', { name: 'Within program' }));
+    const row = screen
+      .getAllByText('Cohort C')
+      .map((e) => e.closest('tr'))
+      .find(Boolean) as HTMLElement;
+    expect(row).toHaveTextContent('+16.5');
+    expect(row).toHaveTextContent('+1.2');
+  });
+  it('program cards stay whole while the program table is detailed', () => {
+    mount('programs');
+    expect(screen.getByRole('table')).toHaveTextContent(/\d+\.\d/);
+    const card = document.querySelector('article') as HTMLElement;
+    expect(card.textContent).toMatch(/\+\d+\s*pts/);
+    expect(card.textContent).not.toMatch(/\+\d+\.\d/);
+  });
+  it('skill gaps: "n/a" and sample-size labels are localized and digits stay Latin in Arabic', () => {
+    mount('skills', 'ready', 'ar');
+    expect(screen.getAllByText('غير منطبق').length).toBeGreaterThan(0);
+    expect(document.body.textContent).toMatch(/ن=\d+/);
+    expect(document.body.textContent).not.toContain('n/a');
+    expect(document.body.textContent).not.toMatch(/[\u0660-\u0669]/);
+  });
+  it('month labels in trends come from the locale (no hard-coded year string)', () => {
+    mount('trends', 'ready', 'ar');
+    fireEvent.click(screen.getByRole('button', { name: /متوسط/ }));
+    expect(document.body.textContent).not.toMatch(/ 2026\b.*2026 2026/);
+  });
+});

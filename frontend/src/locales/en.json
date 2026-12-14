@@ -1056,13 +1056,15 @@
     "rec_many": "{{count}} records",
     "rec_zero": "{{count}} records",
     "pv_title": "Analytics",
-    "sample_n": "n={{n}}",
     "paired_sum": "{{n}} · {{p}} paired",
     "reset_done": "Filters reset.",
     "ref_val": "Reference level {{v}}",
     "lg_low": "Small sample",
     "a_search": "Search programs, cohorts, skills…",
     "sort_by": "Sort by",
+    "na_s": "n/a",
+    "n_lbl": "Sample size",
+    "sample_n": "n={{n}}",
     "cell_sel": "Select cell",
     "kb_scroll": "Scrollable table"
   }

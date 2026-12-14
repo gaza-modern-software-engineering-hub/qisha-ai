@@ -1,15 +1,15 @@
 import { useId, useState, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { fmt } from '../assessments/model';
-import { ChangeChip } from '../assessments/ui';
+import { ChangeChip, styles as astyles } from '../assessments/ui';
 import type { AssessmentDataset, CohortKey, SkillKey } from '../assessments/types';
 import tstyles from '../training/Training.module.css';
 import { TIcon } from '../training/icons';
 import { Num, tipAttr, useLang } from '../training/ui';
-import { MIN_PAIRS, type SampleState } from './metrics';
+import { MIN_PAIRS, fmt1, round1, signed1, type SampleState } from './metrics';
 import styles from './Analytics.module.css';
 
-export { Num, tipAttr, tstyles, styles };
+export { Num, tipAttr, tstyles, styles, fmt1, signed1 };
 
 export const cssVars = (v: Record<string, string | number>) => v as CSSProperties;
 
@@ -41,14 +41,14 @@ export function usePairs() {
   return (n: number) => (n === 0 ? t('np0') : t('np', { count: n }));
 }
 
-/** Month label from the user's locale (Gregorian, short). */
+/** Month labels from the user's locale (Gregorian, Latin digits): short month, and month + year for tooltips. */
 export function useMonthLabel() {
   const lang = useLang();
-  return (ym: string) =>
-    new Intl.DateTimeFormat(lang === 'ar' ? 'ar-u-nu-latn' : 'en', {
-      month: 'short',
-      timeZone: 'UTC',
-    }).format(new Date(`${ym}-01T00:00:00Z`));
+  const loc = lang === 'ar' ? 'ar-u-nu-latn' : 'en';
+  const at = (ym: string) => new Date(`${ym}-01T00:00:00Z`);
+  const short = new Intl.DateTimeFormat(loc, { month: 'short', timeZone: 'UTC' });
+  const long = new Intl.DateTimeFormat(loc, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  return { monthLabel: (ym: string) => short.format(at(ym)), monthYear: (ym: string) => long.format(at(ym)) };
 }
 
 /** Rounded whole number or "—". The single display rule shared with Phases 06 and 07. */
@@ -64,8 +64,11 @@ export const signedText = (v: number | null): string => {
   return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r)}`;
 };
 
-/** Change chip; a missing change is a hatched "—", never 0. */
-export function Delta({ v }: { v: number | null }) {
+/**
+ * Change chip; a missing change is a hatched "—", never 0. `detail` (tables) shows one decimal; otherwise whole numbers.
+ * Both are views of the same unrounded value.
+ */
+export function Delta({ v, detail }: { v: number | null; detail?: boolean }) {
   const t = useAn();
   if (v === null)
     return (
@@ -74,7 +77,15 @@ export function Delta({ v }: { v: number | null }) {
         <span className={styles.sr}>{t('np0')}</span>
       </span>
     );
-  return <ChangeChip d={v} />;
+  if (!detail) return <ChangeChip d={v} />;
+  const r = round1(v);
+  const kind = r > 0 ? '' : r < 0 ? astyles.dn : astyles.z;
+  return (
+    <span className={`${astyles.chg} ${kind}`}>
+      <TIcon name={r > 0 ? 'up' : r < 0 ? 'down' : 'minus'} />
+      <Num>{signed1(v)}</Num> {t('pts', { count: Math.abs(r) })}
+    </span>
+  );
 }
 
 /** Pair-count badge. Below the (illustrative) threshold it is flagged, but the value is still shown. */
