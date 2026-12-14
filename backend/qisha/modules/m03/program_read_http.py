@@ -1,6 +1,7 @@
 """Local L2 HTTP binding for W04-03 P-01, P-03, P-06 and P-08."""
 
 from collections.abc import Mapping
+from datetime import date
 from hashlib import sha256
 from hmac import compare_digest, digest
 from json import dumps
@@ -19,20 +20,26 @@ _HEADER_NAME = compile_pattern(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LIMIT = compile_pattern(r"[0-9]{1,3}")
 _CURSOR = compile_pattern(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 _INVALID_ESCAPE = compile_pattern(r"%(?![0-9a-fA-F]{2})")
+_UUID = compile_pattern(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_DATE = compile_pattern(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_PROGRAM_STATUSES = ("active", "archived")
 _PROGRAM_FIELDS = (
     "id", "program_code", "program_version", "title_ar", "title_en",
     "purpose", "type", "status", "version",
 )
+_PROGRAM_REQUIRED = {"id", "program_code", "title_ar", "title_en"}
 _COHORT_FIELDS = (
     "id", "program_id", "cohort_code", "period_start", "period_end",
     "declared_versions", "version",
 )
+_COHORT_REQUIRED = {"id", "program_id", "cohort_code"}
 _PROBLEMS = {
     "malformed_request": (400, "Invalid request", "طلب غير صالح"),
     "unknown_parameter": (400, "Unknown parameter", "معامل غير معروف"),
     "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
     "not_found": (404, "Not found", "غير موجود"),
     "method_not_allowed": (405, "Method not allowed", "الطريقة غير مسموحة"),
+    "unavailable": (503, "Service unavailable", "الخدمة غير متاحة"),
 }
 
 
@@ -56,7 +63,7 @@ def _session_token(cookie):
     for part in cookie.split(";"):
         name, separator, value = part.strip().partition("=")
         if name.strip() == _SESSION_COOKIE:
-            candidates.append(value if separator else "")
+            candidates.append(value if separator and name == _SESSION_COOKIE else "")
     if len(candidates) != 1:
         return None
     value = candidates[0]
@@ -77,10 +84,20 @@ def _problem(code, headers, request_id):
 
 
 def _uuid(value):
-    try:
-        return str(UUID(value))
-    except ValueError:
-        return None
+    return value.lower() if isinstance(value, str) and _UUID.fullmatch(value) else None
+
+
+def _canonical_uuid(value):
+    return isinstance(value, str) and _uuid(value) == value
+
+
+def _scope_ids(values):
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        raise ValueError
+    values = frozenset(values)
+    if not all(_canonical_uuid(value) for value in values):
+        raise ValueError
+    return values
 
 
 def _parse_query(raw_query, allowed):
@@ -97,7 +114,7 @@ def _parse_query(raw_query, allowed):
     if not _LIMIT.fullmatch(limit) or not 1 <= int(limit) <= 200:
         raise ValueError
     status = params.get("status")
-    if status is not None and len(status) > 64:
+    if status is not None and status not in _PROGRAM_STATUSES:
         raise ValueError
     return int(limit), status, params.get("cursor")
 
@@ -109,12 +126,48 @@ def _json(body, *, etag=None):
     return 200, headers, body
 
 
-def _project(row, fields):
-    # Project the closed OpenAPI schema from server-owned synthetic rows.
-    result = {field: row[field] for field in fields if field in row}
-    if "declared_versions" in result:
-        result["declared_versions"] = list(result["declared_versions"])
-    return result
+def _valid_date(value):
+    if not isinstance(value, str) or not _DATE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _project(row, tenant_id, resource_id, fields, required):
+    # The tenant-keyed lookup establishes fixture provenance. If the row also
+    # carries an explicit tenant, it must agree with the lookup.
+    if not isinstance(row, Mapping) or row.get("tenant_id", tenant_id) != tenant_id:
+        return None
+    result = {}
+    for field in fields:
+        if field not in row:
+            continue
+        value = row[field]
+        if field == "declared_versions":
+            if not isinstance(value, (list, tuple)):
+                return None
+            value = list(value)
+            if any(_uuid(item) is None for item in value):
+                return None
+        elif field == "version":
+            if type(value) is not int:
+                return None
+        elif field == "program_id":
+            if not _canonical_uuid(value):
+                return None
+        elif field == "id":
+            if not _canonical_uuid(value) or value != resource_id:
+                return None
+        elif field in ("period_start", "period_end"):
+            if not _valid_date(value):
+                return None
+        elif not isinstance(value, str) or (field == "status" and value not in _PROGRAM_STATUSES):
+            return None
+        result[field] = value
+    return result if required.issubset(result) else None
 
 
 def _cursor_signature(key, binding, last_id):
@@ -129,7 +182,7 @@ def _read_cursor(key, binding, cursor):
     return str(UUID(hex=match[1]))
 
 
-def _page(rows, *, limit, after, key, binding, fields, meta):
+def _page(rows, *, limit, after, key, binding, meta):
     ordered = sorted((row for row in rows if row["id"] > after), key=lambda row: row["id"])
     window = ordered[:limit + 1]
     has_more = len(window) > limit
@@ -138,7 +191,7 @@ def _page(rows, *, limit, after, key, binding, fields, meta):
         last_id = UUID(window[limit - 1]["id"]).hex
         next_cursor = f"{last_id}.{_cursor_signature(key, binding, last_id)}"
     return _json({
-        "data": [_project(row, fields) for row in window[:limit]],
+        "data": window[:limit],
         "page": {"has_more": has_more, "next_cursor": next_cursor},
         "meta": meta,
     })
@@ -149,8 +202,10 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
 
     resolve_session receives only the opaque session cookie. It returns None
     for an invalid session or a server-owned context carrying tenant_id,
-    program_ids and cohort_ids. The scoped ID collections must reflect current
-    read authority. Both table mappings use (tenant_id, resource_id) keys.
+    program_ids and cohort_ids. Identifiers in the context and fixture tables
+    are canonical UUID strings. Scope collections are lists, tuples or sets
+    reflecting current read authority. Both table mappings use
+    (tenant_id, resource_id) keys.
     """
     cursor_key = token_bytes(32)
 
@@ -168,6 +223,22 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
         if method != "GET":
             return _problem("method_not_allowed", headers, request_id)
 
+        token = _session_token(headers.get("cookie", ""))
+        if token is None:
+            return _problem("unauthenticated", headers, request_id)
+        try:
+            session = resolve_session(token)
+            if session is None:
+                return _problem("unauthenticated", headers, request_id)
+            tenant_id = session.tenant_id
+            if not _canonical_uuid(tenant_id):
+                raise ValueError
+            program_ids = _scope_ids(session.program_ids)
+            cohort_ids = _scope_ids(session.cohort_ids)
+        except Exception:
+            # Resolver failures and malformed authority are server failures.
+            return _problem("unavailable", headers, request_id)
+
         list_programs = route == _PROGRAMS
         list_cohorts = bool(program_route and program_route[2])
         allowed = set()
@@ -182,12 +253,6 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
         except KeyError:
             return _problem("unknown_parameter", headers, request_id)
 
-        token = _session_token(headers.get("cookie", ""))
-        session = resolve_session(token) if token else None
-        if session is None:
-            return _problem("unauthenticated", headers, request_id)
-
-        tenant_id = session.tenant_id
         meta = {"privacy_level": "L2", "synthetic": True, "request_id": request_id}
         route_match = program_route or cohort_route
         resource_id = _uuid(route_match[1]) if route_match else None
@@ -198,32 +263,41 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
         except ValueError:
             return _problem("malformed_request", headers, request_id)
 
+        def read_program(item):
+            if item in program_ids:
+                return _project(programs.get((tenant_id, item)), tenant_id, item,
+                                _PROGRAM_FIELDS, _PROGRAM_REQUIRED)
+            return None
+
+        def read_cohort(item):
+            return _project(cohorts.get((tenant_id, item)), tenant_id, item,
+                            _COHORT_FIELDS, _COHORT_REQUIRED)
+
         if list_programs:
-            rows = (programs.get((tenant_id, item)) for item in session.program_ids)
+            rows = (read_program(item) for item in program_ids)
             visible = (row for row in rows if row is not None
                        and (status is None or row.get("status") == status))
             return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, fields=_PROGRAM_FIELDS, meta=meta)
+                         binding=binding, meta=meta)
 
         if program_route:
-            row = programs.get((tenant_id, resource_id)) if resource_id in session.program_ids else None
-            fields = _PROGRAM_FIELDS
+            projection = read_program(resource_id)
         else:
-            row = cohorts.get((tenant_id, resource_id)) if resource_id in session.cohort_ids else None
-            if row is not None and row["program_id"] not in session.program_ids:
-                row = None
-            fields = _COHORT_FIELDS
+            projection = read_cohort(resource_id) if resource_id in cohort_ids else None
+            if projection is not None and read_program(projection["program_id"]) is None:
+                projection = None
 
-        if row is None:
+        if projection is None:
             return _problem("not_found", headers, request_id)
 
         if list_cohorts:
-            rows = (cohorts.get((tenant_id, item)) for item in session.cohort_ids)
+            rows = (read_cohort(item) for item in cohort_ids)
             visible = (cohort for cohort in rows if cohort is not None and cohort["program_id"] == resource_id)
             return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, fields=_COHORT_FIELDS, meta=meta)
+                         binding=binding, meta=meta)
 
-        projection = _project(row, fields)
+        # W04-03 defines detail ETags for optimistic concurrency on writes.
+        # These GET routes return a fresh no-store representation.
         # Include the public version and representation, without request metadata.
         identity = dumps((tenant_id, projection), sort_keys=True, separators=(",", ":"))
         etag = sha256(identity.encode("utf-8")).hexdigest()
