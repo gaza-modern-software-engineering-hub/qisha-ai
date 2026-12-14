@@ -129,6 +129,23 @@ def verify_chain(
     *, verify_detail=None,
 ) -> Checkpoint:
     """Check one tenant stream in a single snapshot and return its current head."""
+    def rows():
+        yield from connection.execute(
+            "SELECT seq, physical_attempt_id, content, prev_hash, event_hash "
+            "FROM audit_event WHERE tenant_id = ? ORDER BY seq",
+            (tenant_id,),
+        )
+
+    with closing(rows()) as entries:
+        return verify_audit_rows(
+            entries, tenant_id, stream, anchor,
+            verify_detail=(None if verify_detail is None else
+                           lambda attempt_id, digest: verify_detail(connection, attempt_id, digest)),
+        )
+
+
+def verify_audit_rows(rows, tenant_id, stream, anchor=None, *, verify_detail=None):
+    """Check ordered rows from a single backend transaction."""
     if not _token(tenant_id) or stream not in _OUTCOMES:
         raise AuditIntegrityError("audit_chain_scope")
     head = Checkpoint(tenant_id, stream, 0, _GENESIS)
@@ -138,11 +155,6 @@ def verify_chain(
         if type(anchor.seq) is not int or anchor.seq < 0:
             raise AuditIntegrityError("audit_anchor_mismatch")
     anchor_found = anchor is None or anchor == head
-    rows = connection.execute(
-        "SELECT seq, physical_attempt_id, content, prev_hash, event_hash "
-        "FROM audit_event WHERE tenant_id = ? ORDER BY seq",
-        (tenant_id,),
-    )
     for seq, attempt_id, content, previous, digest in rows:
         if type(seq) is not int or seq != head.seq + 1 or previous != head.event_hash:
             raise AuditIntegrityError("audit_chain_link")
@@ -152,7 +164,7 @@ def verify_chain(
             raise AuditIntegrityError("audit_chain_digest")
         detail_digest = _verify_content(stream, attempt_id, content)
         if verify_detail is not None:
-            verify_detail(connection, attempt_id, detail_digest)
+            verify_detail(attempt_id, detail_digest)
         head = Checkpoint(tenant_id, stream, seq, digest)
         anchor_found = anchor_found or anchor == head
     if not anchor_found:
@@ -166,7 +178,20 @@ def _append(connection, stream, event, anchor, *, detail_sha256=None, verify_det
     tenant_id = event["tenant_id"]
     attempt_id = event["physical_attempt_id"]
     head = verify_chain(connection, tenant_id, stream, anchor, verify_detail=verify_detail)
-    seq = head.seq + 1
+    seq, canonical, digest = build_audit_link(head, event, detail_sha256)
+    inserted = connection.execute(
+        "INSERT INTO audit_event "
+        "(tenant_id, seq, physical_attempt_id, content, prev_hash, event_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (tenant_id, seq, attempt_id, canonical, head.event_hash, digest),
+    )
+    if inserted.rowcount != 1:
+        raise AuditIntegrityError("audit_event_not_appended")
+
+
+def build_audit_link(head, event, detail_sha256=None):
+    tenant_id, stream, seq = head.tenant_id, head.stream, head.seq + 1
+    attempt_id = event["physical_attempt_id"]
     content = {field: event[field] for field in _FIELDS}
     content["occurred_at"] = datetime.now(UTC).isoformat()
     if stream == "denial":
@@ -177,14 +202,8 @@ def _append(connection, stream, event, anchor, *, detail_sha256=None, verify_det
         content["detail_sha256"] = detail_sha256
     canonical = _canonical_content(content)
     digest = _digest(tenant_id, stream, seq, head.event_hash, attempt_id, canonical)
-    inserted = connection.execute(
-        "INSERT INTO audit_event "
-        "(tenant_id, seq, physical_attempt_id, content, prev_hash, event_hash) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (tenant_id, seq, attempt_id, canonical, head.event_hash, digest),
-    )
-    if inserted.rowcount != 1:
-        raise AuditIntegrityError("audit_event_not_appended")
+    _verify_content(stream, attempt_id, canonical)
+    return seq, canonical, digest
 
 
 def _distinct_denial_path(connection, denial_path):

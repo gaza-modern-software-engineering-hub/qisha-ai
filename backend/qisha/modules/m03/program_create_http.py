@@ -266,9 +266,11 @@ class _ProgramCreateHandler:
                 return response
             if rejected is not None:
                 if rejected.expired is not None:
-                    self.store.expire(*rejected.expired)
+                    self.store.expire(actor, *rejected.expired)
                 if result.get("code") != "audit_gap":
                     return _problem(rejected.code, headers, rejected.errors)
+            if result.get("problem") is not None:
+                return _problem(result["problem"], headers)
         except (OSError, ValueError, Error):
             gap(None)
         return _problem("unavailable", headers)

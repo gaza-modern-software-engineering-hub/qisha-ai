@@ -164,7 +164,7 @@ class ProgramCreateSQLite:
                 verify_detail=self.verify_detail,
             )
 
-    def expire(self, key, expires_at):
+    def expire(self, _actor, key, expires_at):
         """Reduce an expired receipt to its scoped key tombstone."""
         with self.connection() as sql:
             _Transaction(sql).expire(key, expires_at)

@@ -10,6 +10,6 @@ END;
 $$;
 
 ALTER TABLE core.program
-    ADD COLUMN title_ar text,
-    ADD COLUMN title_en text,
-    ADD COLUMN status text CHECK (status IN ('active', 'archived'));
+    ADD COLUMN IF NOT EXISTS title_ar text,
+    ADD COLUMN IF NOT EXISTS title_en text,
+    ADD COLUMN IF NOT EXISTS status text CHECK (status IN ('active', 'archived'));
