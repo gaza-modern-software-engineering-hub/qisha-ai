@@ -71,6 +71,36 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         }),
       },
       {
+        path: '/dev/analytics-preview',
+        lazy: async () => ({
+          Component: (await import('../features/analytics/preview/AnalyticsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/analytics-preview/programs',
+        lazy: async () => ({
+          Component: (await import('../features/analytics/preview/AnalyticsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/analytics-preview/cohorts',
+        lazy: async () => ({
+          Component: (await import('../features/analytics/preview/AnalyticsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/analytics-preview/skills',
+        lazy: async () => ({
+          Component: (await import('../features/analytics/preview/AnalyticsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/analytics-preview/trends',
+        lazy: async () => ({
+          Component: (await import('../features/analytics/preview/AnalyticsPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

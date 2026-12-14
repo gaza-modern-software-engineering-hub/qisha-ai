@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { TIcon } from '../training/icons';
@@ -142,6 +142,26 @@ export function Legend() {
   );
 }
 
+/**
+ * Keeps the active link of a horizontally scrollable tab strip in view (narrow screens, RTL too).
+ * Scrolls only the strip (never the page); the same maths works in LTR and RTL.
+ */
+export function useCenterActive(ref: RefObject<HTMLElement | null>, dep: unknown) {
+  useEffect(() => {
+    const center = () => {
+      const nav = ref.current;
+      const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!nav || !active) return;
+      const n = nav.getBoundingClientRect();
+      const r = active.getBoundingClientRect();
+      nav.scrollLeft += r.left + r.width / 2 - (n.left + n.width / 2);
+    };
+    center();
+    // Web fonts change the tab widths after the first paint: centre again once they are ready.
+    void document.fonts?.ready.then(center);
+  }, [ref, dep]);
+}
+
 export type SectionId = 'overview' | 'skills' | 'history' | 'compare';
 
 /** Section navigation: links (not tabs), the current one carries aria-current="page". */
@@ -156,21 +176,7 @@ export function SectionTabs({
 }) {
   const t = useA();
   const ref = useRef<HTMLElement>(null);
-  // Keep the active section reachable in the horizontally scrollable tab strip (narrow screens, RTL too).
-  useEffect(() => {
-    const center = () => {
-      const nav = ref.current;
-      const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
-      if (!nav || !active) return;
-      const n = nav.getBoundingClientRect();
-      const r = active.getBoundingClientRect();
-      // Scroll only the strip (never the page); the same maths works in LTR and RTL.
-      nav.scrollLeft += r.left + r.width / 2 - (n.left + n.width / 2);
-    };
-    center();
-    // Web fonts change the tab widths after the first paint: centre again once they are ready.
-    void document.fonts?.ready.then(center);
-  }, [current]);
+  useCenterActive(ref, current);
   const items: { id: SectionId; to: string; label: string; icon: string }[] = [
     { id: 'overview', to: paths.overview(), label: t('tb_ov'), icon: 'assessments' },
     { id: 'skills', to: paths.skills(), label: t('tb_sk'), icon: 'target' },

@@ -118,3 +118,21 @@ Five bilingual (AR/EN, RTL/LTR) views in `src/features/assessments/`, built on t
 - **Numbers:** 53 records = 39 completed + 11 awaiting post + 3 scheduled; 28 enrolments = 14 complete pairs + 11 awaiting post + 3 without pre. Averages are kept unrounded; one display rule (`fmt`: nearest whole point, halves away from zero) is used everywhere. "Change" is the mean of per-pair differences, so displayed 42 → 61 shows +18 (not 19; unrounded 42.29 → 60.57, +18.29). Missing scores are `null`, shown as "—", never 0. Cells/cohorts with a single pair are marked "n=1"; no production suppression threshold is assumed.
 - **Design deviations / assumptions:** pre/post skill bars are stacked as two rows (same colours) for legibility; Arabic count nouns use proper plural forms; the journey chart keeps time left-to-right in RTL (deliberate, `direction: ltr`); tooltip clamping/touch support was added to the shared Training tooltip.
 - **Known limitations:** per-skill synthetic values differ slightly from Phase 06 skill values (per-skill authoritative source to be confirmed with Amal); the adapter is synchronous and synthetic; heatmap cells and cards remain tab stops (carry tooltip text); no real API, auth or ML.
+
+## Phase 08 — Advanced Analytics (development preview)
+
+Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/features/analytics`). Five views — Overview, Program comparison, Cohort analysis, Skill gaps, Assessment trends — share one global filter bar (date range, program, cohort, skill, search) whose state lives in the URL (`?dp=&program=&cohort=&skill=&q=&from=&to=`); unknown values in a link are ignored.
+
+- **Preview routes (development only):** `/dev/analytics-preview`, `/programs`, `/cohorts`, `/skills`, `/trends`. Registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`; absent from production builds. The production sidebar entry "Analytics" stays unavailable. The preview panel offers ready / loading / empty / failure / insufficient / no-results states.
+- **Data seam (proposal, not a backend contract):** `AnalyticsDataSource.getDataset()` returns the Phase 07 `AssessmentDataset`; all metrics are pure functions in `metrics.ts` (tested against the handoff package's expected metrics).
+- **Reused:** Training/Assessments shared UI (`Hero`, `StateBox`, `Skeleton`, `tipAttr`/tooltip, `Num`, `ChangeChip`, `SectionTabs` centring via `useCenterActive`), Frost & Gold tokens, no chart library (HTML/CSS/SVG).
+- **Descriptive only:** no causal claims, significance tests, forecasts, ML or NLP. Missing values are a hatch or "—", never 0.
+
+### Phase 08 — deviations and limitations
+
+- **Number display** follows the Phase 07 rule everywhere (`fmt`: nearest whole number, halves away from zero; rounding only at display). The handoff package's one-decimal tables and tooltips are intentionally not used. Overall change shows +18 and PRG-05 +21 (20.5), as in Phase 07.
+- **Skill level** in Skill gaps is the mean of all scored records for the chosen basis (pre or post), as in the package, so pre and post may rest on different n (shown). Phase 07's skill delta uses pairs only; the two screens answer different questions and label their n.
+- **Small samples:** `MIN_PAIRS = 3` and the reference level 70 (slider 60–85) are illustrative design values from the package; they flag, never hide. They need confirmation with the backend/product owner before production.
+- **Trends** count scored records (25 pre + 14 post = 39); three scheduled pre-assessments have no date or score and are not counted.
+- **Export** is shown locked: no export contract exists.
+- **Not tested:** real devices, Safari/WebKit, or a screen reader. Checks were automated tests plus headless-Chrome audits at 320–1440 px in English and Arabic.
