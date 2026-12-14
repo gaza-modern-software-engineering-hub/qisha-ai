@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from os.path import samestat
 from pathlib import Path
+from re import fullmatch
 from sqlite3 import Connection, connect
 from uuid import uuid4
 
@@ -65,6 +66,14 @@ class AuditIntegrityError(ValueError):
     """The selected tenant stream failed its integrity check."""
 
 
+def local_audit_components(checkpoint):
+    if checkpoint is None:
+        def checkpoint(tenant, stream):
+            return Checkpoint(tenant, stream, 0, _GENESIS)
+
+    return initialize_chain, run_local_audited, checkpoint
+
+
 def initialize_chain(connection: Connection) -> None:
     """Initialize a new event store before serving attempts."""
     if connection.in_transaction:
@@ -84,13 +93,19 @@ def _canonical_content(event):
     return json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
+def _valid_hash(value):
+    return type(value) is str and fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def _verify_content(stream, attempt_id, content):
     fields = {*_FIELDS, "occurred_at"}
     if stream == "denial":
         fields.add("reason_code")
     try:
         event = json.loads(content)
-        if not isinstance(event, dict) or event.keys() != fields:
+        if not isinstance(event, dict) or event.keys() not in (fields, fields | {"detail_sha256"}):
+            raise ValueError
+        if "detail_sha256" in event and not _valid_hash(event["detail_sha256"]):
             raise ValueError
         if not all(_token(event[field]) for field in _FIELDS[:-1]):
             raise ValueError
@@ -106,10 +121,12 @@ def _verify_content(stream, attempt_id, content):
             raise ValueError
     except (ValueError, TypeError, RecursionError):
         raise AuditIntegrityError("audit_chain_content") from None
+    return event.get("detail_sha256")
 
 
 def verify_chain(
     connection: Connection, tenant_id: str, stream: str, anchor: Checkpoint | None = None,
+    *, verify_detail=None,
 ) -> Checkpoint:
     """Check one tenant stream in a single snapshot and return its current head."""
     if not _token(tenant_id) or stream not in _OUTCOMES:
@@ -133,7 +150,9 @@ def verify_chain(
             raise AuditIntegrityError("audit_chain_content")
         if digest != _digest(tenant_id, stream, seq, previous, attempt_id, content):
             raise AuditIntegrityError("audit_chain_digest")
-        _verify_content(stream, attempt_id, content)
+        detail_digest = _verify_content(stream, attempt_id, content)
+        if verify_detail is not None:
+            verify_detail(connection, attempt_id, detail_digest)
         head = Checkpoint(tenant_id, stream, seq, digest)
         anchor_found = anchor_found or anchor == head
     if not anchor_found:
@@ -141,17 +160,21 @@ def verify_chain(
     return head
 
 
-def _append(connection, stream, event, anchor):
+def _append(connection, stream, event, anchor, *, detail_sha256=None, verify_detail=None):
     if not connection.in_transaction:
         raise ValueError("An audit write requires an active transaction")
     tenant_id = event["tenant_id"]
     attempt_id = event["physical_attempt_id"]
-    head = verify_chain(connection, tenant_id, stream, anchor)
+    head = verify_chain(connection, tenant_id, stream, anchor, verify_detail=verify_detail)
     seq = head.seq + 1
     content = {field: event[field] for field in _FIELDS}
     content["occurred_at"] = datetime.now(UTC).isoformat()
     if stream == "denial":
         content["reason_code"] = event["reason_code"]
+    if detail_sha256 is not None:
+        if not _valid_hash(detail_sha256):
+            raise AuditIntegrityError("audit_detail_digest")
+        content["detail_sha256"] = detail_sha256
     canonical = _canonical_content(content)
     digest = _digest(tenant_id, stream, seq, head.event_hash, attempt_id, canonical)
     inserted = connection.execute(
@@ -197,6 +220,11 @@ def run_local_audited(
     report_gap,
     success_anchor: Checkpoint,
     denial_anchor: Checkpoint,
+    physical_attempt_id: str | None = None,
+    after_success_append=None,
+    after_denial_append=None,
+    detail_digest=None,
+    verify_detail=None,
 ) -> dict:
     """Wire the two SQLite sinks; require checkpoints supplied by the verifier.
 
@@ -207,6 +235,12 @@ def run_local_audited(
     boundary. The denial-store lock fences ordinary SQLite writers until the
     primary commit or rollback. It provides no cross-database commit or
     protection from writes outside SQLite.
+    A caller that correlates returned evidence may supply its own fresh
+    server-issued attempt identifier. Otherwise this adapter issues one.
+    Optional trusted hooks may write correlated details through the supplied
+    transaction and raise to roll back that stream's append.
+    The optional detail_digest supplies the digest of those details for the
+    chain envelope. The detail store must reconcile its bytes with the digest.
     """
     denial_uri = _distinct_denial_path(connection, denial_path)
     with ExitStack() as denial_lock:
@@ -216,8 +250,14 @@ def run_local_audited(
             denials = denial_lock.enter_context(closing(connect(f"{denial_uri}?mode=rw", uri=True)))
             # A read snapshot alone would allow another writer in WAL mode.
             denials.execute("BEGIN IMMEDIATE")
-            verify_chain(denials, tenant_id, "denial", denial_anchor)
-            _append(primary, "success", event, success_anchor)
+            verify_chain(denials, tenant_id, "denial", denial_anchor, verify_detail=verify_detail)
+            digest = detail_digest("success", event) if detail_digest is not None else None
+            _append(primary, "success", event, success_anchor, detail_sha256=digest,
+                    verify_detail=verify_detail)
+            if after_success_append is not None:
+                after_success_append(primary, event)
+            if verify_detail is not None:
+                verify_detail(primary, event["physical_attempt_id"], digest)
 
         def append_denial(event):
             denial_lock.close()
@@ -225,15 +265,22 @@ def run_local_audited(
                 raise AuditIntegrityError("audit_anchor_required")
             with closing(connect(f"{denial_uri}?mode=rw", uri=True)) as denials:
                 with denials:
+                    denials.execute("PRAGMA foreign_keys = ON")
                     denials.execute("BEGIN IMMEDIATE")
-                    _append(denials, "denial", event, denial_anchor)
+                    digest = detail_digest("denial", event) if detail_digest is not None else None
+                    _append(denials, "denial", event, denial_anchor, detail_sha256=digest,
+                            verify_detail=verify_detail)
+                    if after_denial_append is not None:
+                        after_denial_append(denials, event)
+                    if verify_detail is not None:
+                        verify_detail(denials, event["physical_attempt_id"], digest)
 
         return run_audited(
             connection=connection,
             tenant_id=tenant_id,
             actor_id=actor_id,
             logical_key=logical_key,
-            physical_attempt_id=uuid4().hex,
+            physical_attempt_id=uuid4().hex if physical_attempt_id is None else physical_attempt_id,
             authorize=authorize,
             mutate=mutate,
             append_success=append_success,
