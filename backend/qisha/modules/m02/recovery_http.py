@@ -12,21 +12,25 @@ institutional broker in W04-02 sections 20.1 and 21.1.
 
 from collections import deque
 from contextlib import nullcontext
-from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest, digest
-from http.cookies import CookieError, SimpleCookie
 from re import fullmatch
 from secrets import token_bytes, token_urlsafe
 from threading import Lock
 from uuid import UUID, uuid4
 
-from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
+from qisha.modules.m01.contracts import Role
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 from .authority import AuthorityScope, IndependentAuthority, authority_failure
+from .http_request import normalized_headers, session_id, unsafe_request_problem
 from .policy import Action, CANONICAL_BUNDLE, Scope
+
+
+# Keep the established imports used by the local grants and assignment handlers.
+_normalized_headers = normalized_headers
+_session_id = session_id
 
 
 _CREATE_CELL = CANONICAL_BUNDLE.cell(Role.ORG_ADMIN, "R02", Action.CREATE)
@@ -34,7 +38,6 @@ _REVIEW_CELL = CANONICAL_BUNDLE.cell(Role.EXPERT_APPROVER, "R02", Action.APPROVE
 _CREATE_ROUTE = r"/api/v1/users/([^/]+)/recovery-codes"
 _RECEIPT_ROUTE = r"/api/v1/recovery-requests/([^/]+)(?:/(decision|issue|revoke|redeem))?"
 _SCOPE_FIELDS = ("program_id", "cohort_id", "group_id")
-_HEADER_NAME = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 
 _PROBLEMS = {
     "unknown_parameter": (400, "Unknown parameter", "معامل غير معروف"),
@@ -158,31 +161,6 @@ def _etag():
     return f'"{uuid4()}"'
 
 
-def _session_id(value):
-    cookie = SimpleCookie()
-    try:
-        cookie.load(value)
-    except CookieError:
-        return ""
-    morsel = cookie.get("__Host-qisha_session")
-    return morsel.value if morsel else ""
-
-
-def _normalized_headers(headers):
-    if not isinstance(headers, Mapping):
-        return None
-    normalized = {}
-    for name, value in headers.items():
-        if not isinstance(name, str) or not fullmatch(_HEADER_NAME, name):
-            return None
-        name = name.lower()
-        if (name in normalized or not isinstance(value, str)
-                or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value)):
-            return None
-        normalized[name] = value
-    return normalized
-
-
 def _problem(code, headers, *, retry_after=None):
     status, english, arabic = _PROBLEMS[code]
     language = headers.get("accept-language", "ar").lower()
@@ -279,7 +257,7 @@ class _RecoveryHandler:
     def __call__(self, method, path, headers, body=None):
         if not isinstance(method, str) or not isinstance(path, str):
             return _problem("malformed_request", {})
-        headers = _normalized_headers(headers)
+        headers = normalized_headers(headers)
         route, _, query = path.partition("?")
         create = fullmatch(_CREATE_ROUTE, route) if method == "POST" else None
         receipt = fullmatch(_RECEIPT_ROUTE, route)
@@ -296,19 +274,14 @@ class _RecoveryHandler:
         )
         if not create and not receipt_route:
             return _problem("not_found", headers)
-        sid = _session_id(headers.get("cookie", ""))
+        sid = session_id(headers.get("cookie", ""))
         with self.lock, self.sessions.credential_change(), self._transaction():
             actor = self.sessions.current(sid)
             if actor is None:
                 return _problem("unauthenticated", headers)
             if method == "POST":
-                proof = RequestProof(
-                    headers.get("x-csrf-token"), headers.get("origin"),
-                    headers.get("referer"), headers.get("sec-fetch-site"),
-                )
-                check = self.sessions.check_unsafe(sid, proof)
-                if check is not SessionCheck.ALLOWED:
-                    code = "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
+                code = unsafe_request_problem(self.sessions, sid, headers)
+                if code:
                     return _problem(code, headers)
 
             self._lock_tenant(actor.tenant_id)
