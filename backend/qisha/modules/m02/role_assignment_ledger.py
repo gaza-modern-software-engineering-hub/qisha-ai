@@ -23,11 +23,13 @@ CREATE TABLE role_assignments (
     request_ref TEXT NOT NULL,
     approved_by TEXT,
     approval_ref TEXT,
+    approval_note TEXT,
     rejection_ref TEXT,
     rejection_note TEXT,
     revoked_by TEXT,
     revoked_at TEXT,
     revocation_ref TEXT,
+    revocation_note TEXT,
     PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, requester_id, replay_key),
     CHECK (approved_by IS NULL OR (approved_by <> requester_id AND approved_by <> subject_id)),
@@ -63,10 +65,10 @@ class RoleAssignmentLedger(AuditedLedger):
             (tenant, requester, key),
         ).fetchone()
 
-    def list(self, tenant, subject=None):
-        query = "SELECT * FROM role_assignments WHERE tenant_id = ?"
+    def list(self, tenant, subject=None, *, after=""):
+        query = "SELECT * FROM role_assignments WHERE tenant_id = ? AND id > ?"
         if subject is None:
-            return self._db.execute(query + " ORDER BY id", (tenant,)).fetchall()
+            return self._db.execute(query + " ORDER BY id", (tenant, after)).fetchall()
         return self._db.execute(
-            query + " AND subject_id = ? ORDER BY id", (tenant, subject)
+            query + " AND subject_id = ? ORDER BY id", (tenant, after, subject)
         ).fetchall()
