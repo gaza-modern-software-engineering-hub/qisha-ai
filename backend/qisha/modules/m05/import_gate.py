@@ -142,10 +142,11 @@ def _template_is_usable(template, batch):
     return True
 
 
-def _prohibited(key, field):
+def _prohibited(header, field):
+    key = _header_key(header)
     return (
         key in _PROHIBITED_KEYS
-        or is_predictive_field(key)
+        or is_predictive_field(header)
         or key.startswith(("cdrisc", "gses"))
         or field.get("classification") == "prohibited"
         or field.get("sensitivity") == "S4"
@@ -169,7 +170,7 @@ def _header_reasons(headers, fields):
     # A prohibited classification applies to normalized aliases as well.
     denied_keys = {
         _header_key(header) for header, field in fields.items()
-        if _prohibited(_header_key(header), field)
+        if _prohibited(header, field)
     }
     reasons = []
     for position, (header, key) in enumerate(zip(headers, keys), 1):
@@ -179,7 +180,7 @@ def _header_reasons(headers, fields):
             code = "IMP-REJ-CONFUSABLE-HEADER"
         elif counts[key] > 1:
             code = "IMP-REJ-DUPLICATE-HEADER"
-        elif key in denied_keys or _prohibited(key, {}):
+        elif key in denied_keys or _prohibited(header, {}):
             code = "IMP-REJ-PROHIBITED-FIELD"
         elif header not in fields:
             code = "IMP-REJ-UNDECLARED-FIELD"
@@ -388,7 +389,7 @@ def upload_file(
     template_version_id = template["id"]
     fields = template["fields"]
     review_required = any(
-        field.get("type") == "text_redacted" and not _prohibited(_header_key(header), field)
+        field.get("type") == "text_redacted" and not _prohibited(header, field)
         for header, field in fields.items()
     )
     binding = None

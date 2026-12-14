@@ -66,6 +66,21 @@ def exported_source(path):
     )
 
 
+def local_delegate(owner, binding, parents):
+    """An interface delegate may call a private symbol through a local binding."""
+    for node in ast.walk(owner):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and binding in node.names:
+            return False
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in {"globals", "locals", "vars"}:
+                return False
+            if node.id == binding:
+                call = parents.get(node)
+                if not isinstance(call, ast.Call) or call.func is not node:
+                    return False
+    return True
+
+
 def check_source(tree, path, project_names, graph):
     errors = []
     module = None
@@ -110,7 +125,21 @@ def check_source(tree, path, project_names, graph):
                 graph[module].add(target)
                 if target not in ALLOWED_IMPORTS[module]:
                     report("FORBIDDEN_IMPORT", node, f"{module} -> {target}")
-            if public or (not module and not composition) or "*" in qualified:
+            # Entry-point wrappers can delegate without adding a package binding.
+            owner = parents.get(node)
+            internal_delegate = (
+                len(path.parts) == 4 and path.name in {"__init__.py", "ports.py"}
+                and isinstance(node, ast.ImportFrom) and node.level == 1
+                and node.module and len(qualified) == 5 and target == module
+                and isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and isinstance(parents.get(owner), ast.Module)
+                and local_delegate(owner, binding, parents)
+            )
+            if (
+                (public and not internal_delegate)
+                or (not module and not composition)
+                or "*" in qualified
+            ):
                 report("IMPORT_BOUNDARY", node, display)
                 continue
 
