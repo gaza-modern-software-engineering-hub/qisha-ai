@@ -1,6 +1,7 @@
 """Local L2 HTTP binding for W04-03 P-01, P-03, P-06 and P-08."""
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import date
 from hashlib import sha256
 from hmac import compare_digest, digest
@@ -182,9 +183,7 @@ def _read_cursor(key, binding, cursor):
     return str(UUID(hex=match[1]))
 
 
-def _page(rows, *, limit, after, key, binding, meta):
-    ordered = sorted((row for row in rows if row["id"] > after), key=lambda row: row["id"])
-    window = ordered[:limit + 1]
+def _page(window, *, limit, key, binding, meta):
     has_more = len(window) > limit
     next_cursor = None
     if has_more:
@@ -197,6 +196,51 @@ def _page(rows, *, limit, after, key, binding, meta):
     })
 
 
+class ProgramReadUnavailable(Exception):
+    """Required authorization or storage evidence is unavailable."""
+
+
+class ProgramReadUnauthenticated(Exception):
+    """The session is no longer current."""
+
+
+def _memory_window(rows, *, after, size):
+    return sorted((row for row in rows if after is None or row["id"] > after),
+                  key=lambda row: row["id"])[:size]
+
+
+class _MemoryProgramReader:
+    def __init__(self, session, programs, cohorts):
+        self.tenant_id = session.tenant_id
+        if not _canonical_uuid(self.tenant_id):
+            raise ValueError
+        self.program_ids = _scope_ids(session.program_ids)
+        self.cohort_ids = _scope_ids(session.cohort_ids)
+        self.programs = programs
+        self.cohorts = cohorts
+
+    def program(self, resource_id):
+        if resource_id in self.program_ids:
+            return _project(self.programs.get((self.tenant_id, resource_id)), self.tenant_id,
+                            resource_id, _PROGRAM_FIELDS, _PROGRAM_REQUIRED)
+
+    def cohort(self, resource_id):
+        if resource_id in self.cohort_ids:
+            return _project(self.cohorts.get((self.tenant_id, resource_id)), self.tenant_id,
+                            resource_id, _COHORT_FIELDS, _COHORT_REQUIRED)
+
+    def program_window(self, *, status, after, size):
+        rows = (self.program(item) for item in self.program_ids)
+        return _memory_window((row for row in rows if row is not None
+                               and (status is None or row.get("status") == status)),
+                              after=after, size=size)
+
+    def cohort_window(self, program_id, *, after, size):
+        rows = (self.cohort(item) for item in self.cohort_ids)
+        return _memory_window((row for row in rows if row is not None and row["program_id"] == program_id),
+                              after=after, size=size)
+
+
 def create_program_read_handler(*, resolve_session, programs, cohorts):
     """Bind the local GET routes to a trusted resolver and L2 synthetic tables.
 
@@ -207,38 +251,25 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
     reflecting current read authority. Both table mappings use
     (tenant_id, resource_id) keys.
     """
-    cursor_key = token_bytes(32)
 
-    def handle(method, path, headers, body=None):
-        request_id = str(uuid4())
-        headers = _headers(headers)
-        if headers is None or not isinstance(path, str) or body is not None:
-            return _problem("malformed_request", headers or {}, request_id)
-
-        route, _, raw_query = path.partition("?")
-        program_route = _PROGRAM_ROUTE.fullmatch(route)
-        cohort_route = _COHORT_ROUTE.fullmatch(route)
-        if route != _PROGRAMS and program_route is None and cohort_route is None:
-            return _problem("not_found", headers, request_id)
-        if method != "GET":
-            return _problem("method_not_allowed", headers, request_id)
-
-        token = _session_token(headers.get("cookie", ""))
-        if token is None:
-            return _problem("unauthenticated", headers, request_id)
+    @contextmanager
+    def open_reader(token):
         try:
             session = resolve_session(token)
-            if session is None:
-                return _problem("unauthenticated", headers, request_id)
-            tenant_id = session.tenant_id
-            if not _canonical_uuid(tenant_id):
-                raise ValueError
-            program_ids = _scope_ids(session.program_ids)
-            cohort_ids = _scope_ids(session.cohort_ids)
+            reader = None if session is None else _MemoryProgramReader(session, programs, cohorts)
         except Exception:
-            # Resolver failures and malformed authority are server failures.
-            return _problem("unavailable", headers, request_id)
+            raise ProgramReadUnavailable from None
+        yield reader
 
+    return create_scoped_program_read_handler(open_reader=open_reader)
+
+
+def create_scoped_program_read_handler(*, open_reader):
+    """Use a request-scoped reader that returns validated public projections."""
+    cursor_key = token_bytes(32)
+
+    def read(reader, token, route, raw_query, program_route, cohort_route, headers, request_id):
+        tenant_id = reader.tenant_id
         list_programs = route == _PROGRAMS
         list_cohorts = bool(program_route and program_route[2])
         allowed = set()
@@ -259,42 +290,27 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
         # A continuation is valid only for the same session, route and filter.
         binding = (tenant_id, token, route, status)
         try:
-            after = _read_cursor(cursor_key, binding, cursor) if cursor is not None else ""
+            after = _read_cursor(cursor_key, binding, cursor) if cursor is not None else None
         except ValueError:
             return _problem("malformed_request", headers, request_id)
 
-        def read_program(item):
-            if item in program_ids:
-                return _project(programs.get((tenant_id, item)), tenant_id, item,
-                                _PROGRAM_FIELDS, _PROGRAM_REQUIRED)
-            return None
-
-        def read_cohort(item):
-            return _project(cohorts.get((tenant_id, item)), tenant_id, item,
-                            _COHORT_FIELDS, _COHORT_REQUIRED)
-
         if list_programs:
-            rows = (read_program(item) for item in program_ids)
-            visible = (row for row in rows if row is not None
-                       and (status is None or row.get("status") == status))
-            return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, meta=meta)
+            window = reader.program_window(status=status, after=after, size=limit + 1)
+            return _page(window, limit=limit, key=cursor_key, binding=binding, meta=meta)
 
         if program_route:
-            projection = read_program(resource_id)
+            projection = reader.program(resource_id)
         else:
-            projection = read_cohort(resource_id) if resource_id in cohort_ids else None
-            if projection is not None and read_program(projection["program_id"]) is None:
+            projection = reader.cohort(resource_id)
+            if projection is not None and reader.program(projection["program_id"]) is None:
                 projection = None
 
         if projection is None:
             return _problem("not_found", headers, request_id)
 
         if list_cohorts:
-            rows = (read_cohort(item) for item in cohort_ids)
-            visible = (cohort for cohort in rows if cohort is not None and cohort["program_id"] == resource_id)
-            return _page(visible, limit=limit, after=after, key=cursor_key,
-                         binding=binding, meta=meta)
+            window = reader.cohort_window(resource_id, after=after, size=limit + 1)
+            return _page(window, limit=limit, key=cursor_key, binding=binding, meta=meta)
 
         # W04-03 defines detail ETags for optimistic concurrency on writes.
         # These GET routes return a fresh no-store representation.
@@ -302,5 +318,32 @@ def create_program_read_handler(*, resolve_session, programs, cohorts):
         identity = dumps((tenant_id, projection), sort_keys=True, separators=(",", ":"))
         etag = sha256(identity.encode("utf-8")).hexdigest()
         return _json({**projection, "meta": meta}, etag=f'"{etag}"')
+
+    def handle(method, path, headers, body=None):
+        request_id = str(uuid4())
+        headers = _headers(headers)
+        if headers is None or not isinstance(path, str) or body is not None:
+            return _problem("malformed_request", headers or {}, request_id)
+
+        route, _, raw_query = path.partition("?")
+        program_route = _PROGRAM_ROUTE.fullmatch(route)
+        cohort_route = _COHORT_ROUTE.fullmatch(route)
+        if route != _PROGRAMS and program_route is None and cohort_route is None:
+            return _problem("not_found", headers, request_id)
+        if method != "GET":
+            return _problem("method_not_allowed", headers, request_id)
+
+        token = _session_token(headers.get("cookie", ""))
+        if token is None:
+            return _problem("unauthenticated", headers, request_id)
+        try:
+            with open_reader(token) as reader:
+                if reader is None:
+                    return _problem("unauthenticated", headers, request_id)
+                return read(reader, token, route, raw_query, program_route, cohort_route, headers, request_id)
+        except ProgramReadUnauthenticated:
+            return _problem("unauthenticated", headers, request_id)
+        except ProgramReadUnavailable:
+            return _problem("unavailable", headers, request_id)
 
     return handle
