@@ -4,7 +4,10 @@ param(
     [switch]$Green,
     [string]$DriverPath,
     [switch]$LinkReads,
-    [switch]$ReadMigrationLast
+    [switch]$ReadMigrationLast,
+    [switch]$Roster,
+    [switch]$Full,
+    [string]$LogDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,10 +20,15 @@ if ($LASTEXITCODE -ne 0 -or $version -notin @('3.14.4', '3.14.10')) {
     throw 'Use Python 3.14.4 compatibility mode or the Python 3.14.10 reference runtime.'
 }
 
-$logDir = Join-Path $checkout '.qisha-local/test-logs'
+if ($Roster -and (-not $Green -or $version -cne '3.14.10')) {
+    throw 'The roster run requires Green and Python 3.14.10.'
+}
+if ($Full -and -not $Roster) { throw 'Full applies to the roster run.' }
+if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$log = Join-Path $logDir ('s1-bl-001-batch-2-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+$tag = if ($Roster) { 'QISHA-s1-bl-002-batch-1-postgres-http' } else { 's1-bl-001-batch-2' }
+$log = Join-Path $LogDir ("${tag}-${mode}-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
 
@@ -50,7 +58,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_BL002_POSTGRES', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -146,6 +154,7 @@ try {
     if ($LinkReads -and $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
+    if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -
@@ -156,8 +165,16 @@ try {
     $env:QISHA_F05_03_PSQL = $psql
     $env:QISHA_F05_03_PORT = "$port"
     $env:QISHA_F05_03_SYSTEM_ID = $systemId
+    $env:QISHA_BL002_POSTGRES = if ($Roster) { '1' } else { '0' }
+    $pattern = if ($Full) { 'test*.py' }
+               elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
+               else { 'test_s1_bl_001_program_create*.py' }
+    if ($Roster) {
+        Invoke-CheckedNative 'git' @('status', '--short', '--branch') | Tee-Object -FilePath $log -Append
+        Invoke-CheckedNative 'git' @('rev-parse', 'HEAD', 'origin/main') | Tee-Object -FilePath $log -Append
+    }
     $ErrorActionPreference = 'Continue'
-    & $Python -B -m unittest discover -s tests -p 'test_s1_bl_001_program_create*.py' -v 2>&1 |
+    & $Python -B -m unittest discover -s tests -p $pattern -v 2>&1 |
         ForEach-Object {
             # Windows PowerShell wraps native stderr, including blank lines, in ErrorRecord.
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message }
@@ -166,6 +183,17 @@ try {
     $runExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
+    if ($Roster -and $Full) {
+        foreach ($check in @('check_module_boundaries.py', 'check_repository_foundation.py',
+                            'check_tracked_credentials.py')) {
+            Invoke-CheckedNative $Python @('-B', "infra/$check") | Tee-Object -FilePath $log -Append
+        }
+        foreach ($profile in @('dev', 'test')) {
+            Invoke-CheckedNative $Python @('-B', 'infra/check_local_l2_environment.py', '--profile', $profile) |
+                Tee-Object -FilePath $log -Append
+        }
+        Invoke-CheckedNative 'git' @('diff', '--check') | Tee-Object -FilePath $log -Append
+    }
 } catch {
     "BLOCKED: $($_.Exception.Message)" | Tee-Object -FilePath $log -Append
     throw

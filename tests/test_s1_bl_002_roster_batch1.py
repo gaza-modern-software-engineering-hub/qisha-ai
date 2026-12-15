@@ -6,6 +6,7 @@ run against the synthetic scope until S1-BL-001 and durable storage are wired.
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -45,6 +46,7 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
         identities = {
             "manager": session.Identity(TENANT, fixture_id("manager"), Role.TRAINING_MANAGER, 1),
             "trainer": session.Identity(TENANT, fixture_id("trainer"), Role.TRAINER, 1),
+            "org-admin": session.Identity(TENANT, fixture_id("org-admin"), Role.ORG_ADMIN, 1),
             "foreign": session.Identity(fixture_id("foreign-tenant"), fixture_id("foreign-manager"),
                                         Role.TRAINING_MANAGER, 1),
         }
@@ -209,6 +211,86 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
             [(pseudo, number <= 3) for number, pseudo in enumerate(TRAINEES.values(), start=1)],
         )
 
+    def test_trainer_cursor_is_opaque_and_bound_to_the_session(self):
+        path, _ = self.seed_draft()
+        url = f"{path}/memberships"
+        status, _, first = self.request("GET", f"{url}?limit=2", actor=self.trainer)
+        self.assertEqual(status, 200)
+        cursor = first["page"]["next_cursor"]
+        self.assertTrue(cursor)
+        for trainee_id in TRAINEES:
+            member_id = fixture_id(f"membership-{trainee_id}")
+            self.assertNotIn(member_id.replace("-", ""), cursor)
+            self.assertNotIn(member_id, cursor)
+        next_page = f"{url}?limit=2&cursor={cursor}"
+        status, _, second = self.request("GET", next_page, actor=self.trainer)
+        self.assertEqual(status, 200)
+        self.assertCountEqual(first["data"] + second["data"], [
+            {"trainee_pseudo_id": pseudo} for pseudo in TRAINEES.values()
+        ])
+        self.assert_problem(self.request("GET", next_page, actor=self.sign_in("trainer")),
+                            400, "malformed_request")
+
+    def test_out_of_scope_roster_does_not_expose_method_or_write_errors(self):
+        path, _ = self.seed_draft()
+        missing = f"/api/v1/roster-versions/{uuid4()}"
+        self.assert_problem(self.request("PATCH", path), 405, "method_not_allowed")
+        admin = self.sign_in("org-admin")
+        self.assert_problem(self.request("GET", ROSTER_VERSIONS, actor=admin), 404, "not_found")
+        for suffix in ("", "/memberships"):
+            actual = self.request("GET", path + suffix, actor=admin)
+            absent = self.request("GET", missing + suffix, actor=admin)
+            self.assert_problem(actual, 404, "not_found")
+            self.assertEqual(actual[1], absent[1])
+            self.assertEqual({k: v for k, v in actual[2].items() if k != "request_id"},
+                             {k: v for k, v in absent[2].items() if k != "request_id"})
+        self.assignment_rows.pop(self.manager_id)
+        for method, suffix in (("PATCH", ""), ("POST", "/freeze")):
+            with self.subTest(method=method):
+                actual = self.request(method, path + suffix)
+                absent = self.request(method, missing + suffix)
+                self.assert_problem(actual, 404, "not_found")
+                self.assertEqual(actual[1], absent[1])
+                self.assertEqual({k: v for k, v in actual[2].items() if k != "request_id"},
+                                 {k: v for k, v in absent[2].items() if k != "request_id"})
+
+    def test_concurrent_membership_writes_return_the_current_etag_once(self):
+        path, _ = self.create_draft()
+        etag, _ = self.read_roster(path)
+
+        def insert(trainee_id):
+            return self.request("PUT", f"{path}/memberships/{fixture_id(trainee_id)}",
+                                {"eligible": True, "trainee_in_program_id": trainee_id},
+                                if_match=etag)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(insert, list(TRAINEES)[:2]))
+        self.assertCountEqual([result[0] for result in results], [200, 412])
+        winner = next(result for result in results if result[0] == 200)
+        current, roster = self.read_roster(path)
+        self.assertEqual(winner[1]["etag"], current)
+        self.assertNotEqual(current, etag)
+        self.assertEqual(roster["eligible_count"], 1)
+
+    def test_replay_audits_the_result_and_fails_closed_if_audit_is_unavailable(self):
+        key = str(uuid4())
+        status, _, draft = self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key)
+        self.assertEqual(status, 201)
+        self.audit_available = False
+        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key),
+                            503, "unavailable")
+        self.audit_available = True
+        status, headers, replay = self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key)
+        self.assertEqual(status, 201)
+        self.assertEqual(headers["idempotent-replayed"], "true")
+        self.assertEqual(replay["id"], draft["id"])
+        events = [event for event in self.events if event.event_type == "roster.replayed"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].resource_id, draft["id"])
+        self.assertEqual(events[0].reference, replay["meta"]["request_id"])
+        self.assertIsNone(events[0].after_reference)
+        self.assertEqual(sum(event.event_type == "roster.draft_created" for event in self.events), 1)
+
     def test_unknown_group_cannot_create_a_roster_in_the_cohort(self):
         self.assert_problem(
             self.request("POST", f"/api/v1/groups/{FOREIGN_GROUP}/roster-versions", {}), 404
@@ -237,7 +319,7 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
         self.assertEqual(replay["eligible_count"], 1)
         self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}), 409)
         assignment = self.assignment_rows.pop(self.manager_id)
-        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key), 403)
+        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key), 404, "not_found")
         self.assignment_rows[self.manager_id] = assignment
         self.now += timedelta(minutes=5)
         self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key), 409)
@@ -295,7 +377,7 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
         self.assert_problem(self.request("POST", route, FREEZE), 428)
         self.assert_problem(self.request("POST", route, FREEZE, if_match=old_etag), 412)
         assignment = self.assignment_rows.pop(self.manager_id)
-        self.assert_problem(self.request("POST", route, FREEZE, if_match=current_etag), 403, "forbidden")
+        self.assert_problem(self.request("POST", route, FREEZE, if_match=current_etag), 404, "not_found")
         self.assignment_rows[self.manager_id] = assignment
         self.audit_available = False
         self.assert_problem(self.request("POST", route, FREEZE, if_match=current_etag), 503)

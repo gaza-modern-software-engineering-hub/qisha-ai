@@ -2,7 +2,10 @@
 
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 
-from .policy import POLICY_VERSION, Action, Decision, FeatureFlags, Principal, ReasonCode, Resource, authorize
+from .policy import (
+    POLICY_VERSION, Action, Decision, FeatureFlags, Principal, ReasonCode, Resource,
+    _within_scope, authorize,
+)
 
 
 _DUTIES = {
@@ -38,19 +41,31 @@ class LocalRosterAccess:
             return None, "unauthenticated"
         return Principal(actor.tenant_id, actor.user_id, actor.role, session_id, actor.auth_epoch), None
 
+    def current(self, actor):
+        identity = self._sessions.current(actor.session_id, allow_scoped=True)
+        return identity is not None and (identity.tenant_id, identity.user_id, identity.role,
+                                         identity.auth_epoch) == (
+            actor.tenant_id, actor.user_id, actor.active_role, actor.auth_epoch,
+        )
+
+    @staticmethod
+    def _resource(actor, scope, resource_id, state):
+        return Resource(
+            actor.tenant_id, "R05", resource_id, scope["program_id"], scope["cohort_id"],
+            None, state, "L2", group_id=scope["group_id"],
+        )
+
+    def _role_covers(self, actor, scope):
+        return self._sessions.role_covers(actor, (scope["program_id"], scope["cohort_id"], scope["group_id"]))
+
     def permit(self, actor, *, scope, resource_id, state, action, now):
         action = Action(action)
-        role_bound = self._sessions.role_covers(
-            actor, (scope["program_id"], scope["cohort_id"], scope["group_id"]),
-        )
+        role_bound = self._role_covers(actor, scope)
         # M&E creation is reserved for the committed T-02 import route.
         local_creation_allowed = action is not Action.CREATE or actor.active_role is Role.TRAINING_MANAGER
         result = authorize(
             principal=actor,
-            resource=Resource(
-                actor.tenant_id, "R05", resource_id, scope["program_id"], scope["cohort_id"],
-                None, state, "L2", group_id=scope["group_id"],
-            ),
+            resource=self._resource(actor, scope, resource_id, state),
             action=action, purpose="roster_management", as_of=now,
             features=FeatureFlags(False, False, False),
             assignments=self._assignments if role_bound and local_creation_allowed else None,
@@ -67,6 +82,22 @@ class LocalRosterAccess:
         if result.decision is Decision.REAUTH_REQUIRED:
             return "reauth_required"
         return "not_found" if result.decision is Decision.NOT_FOUND else "forbidden"
+
+    def publication_failure(self, actor, *, scope, resource_id, state, action, clock):
+        failure = self.permit(
+            actor, scope=scope, resource_id=resource_id, state=state, action=action, now=clock(),
+        )
+        if failure is not None:
+            return failure
+        # The policy recorder can block. Recheck time-bound evidence after it returns.
+        if not self._role_covers(actor, scope) or not _within_scope(
+            reader=self._assignments, principal=actor, resource=self._resource(actor, scope, resource_id, state),
+            duty=_DUTIES.get(actor.active_role), as_of=clock(),
+        ):
+            return "forbidden"
+        if action == Action.APPROVE and not self._sessions.has_fresh_step_up(actor.session_id):
+            return "reauth_required"
+        return None
 
     @staticmethod
     def pseudonyms_only(actor):
