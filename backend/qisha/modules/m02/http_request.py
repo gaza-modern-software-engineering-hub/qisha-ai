@@ -46,12 +46,13 @@ def session_id(cookie_header):
     return identifier
 
 
-def unsafe_request_problem(sessions, identifier, headers):
+def unsafe_request_problem(sessions, identifier, headers, *, allow_scoped=False):
     proof = RequestProof(
         headers.get("x-csrf-token"), headers.get("origin"),
         headers.get("referer"), headers.get("sec-fetch-site"),
     )
-    check = sessions.check_unsafe(identifier, proof)
+    check = (sessions.check_unsafe(identifier, proof, allow_scoped=True) if allow_scoped
+             else sessions.check_unsafe(identifier, proof))
     if check is SessionCheck.ALLOWED:
         return None
     if check is SessionCheck.CSRF_REJECTED:

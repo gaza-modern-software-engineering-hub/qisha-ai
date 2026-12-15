@@ -264,3 +264,46 @@ class AtomicAuditTests(unittest.TestCase):
                 self.assertEqual(self._read(self.primary_path, "SELECT * FROM success_event"), [])
                 self.assertEqual(self._read(self.denials_path, "SELECT * FROM denial_event"), [])
                 self.assertEqual(self.gaps, [])
+
+    def test_cancellation_from_uncertain_commit_gap_reporter_propagates_once(self):
+        class LostAcknowledgment(sqlite3.Connection):
+            def execute(self, sql, *args):
+                result = super().execute(sql, *args)
+                if sql == "COMMIT":
+                    raise sqlite3.OperationalError("Synthetic commit acknowledgment loss")
+                return result
+
+        self.primary = self.enterContext(closing(sqlite3.connect(
+            self.primary_path, isolation_level=None, factory=LostAcknowledgment,
+        )))
+        reports = []
+
+        def report_gap(result):
+            reports.append(result["code"])
+            if len(reports) == 1:
+                raise CancelledError
+
+        with self.assertRaises(CancelledError):
+            self._run("synthetic-uncertain-commit", report_gap=report_gap)
+        self.assertEqual(reports, ["audit_gap"])
+        self.assertEqual(self._read(self.primary_path, "SELECT * FROM effect"), [(_SOURCE_MARKER,)])
+        self.assertEqual(self._read(self.primary_path, "SELECT outcome FROM success_event"), [("succeeded",)])
+        self.assertEqual(self._read(self.denials_path, "SELECT * FROM denial_event"), [])
+
+    def test_cancellation_during_rollback_acknowledgment_propagates(self):
+        class InterruptedRollback(sqlite3.Connection):
+            def execute(self, sql, *args):
+                result = super().execute(sql, *args)
+                if sql == "ROLLBACK":
+                    raise CancelledError
+                return result
+
+        self.primary = self.enterContext(closing(sqlite3.connect(
+            self.primary_path, isolation_level=None, factory=InterruptedRollback,
+        )))
+        with self.assertRaises(CancelledError):
+            self._run("synthetic-interrupted-rollback", success=self._unavailable)
+        self.assertEqual(self._read(self.primary_path, "SELECT * FROM effect"), [])
+        self.assertEqual(self._read(self.primary_path, "SELECT * FROM success_event"), [])
+        self.assertEqual(self._read(self.denials_path, "SELECT * FROM denial_event"), [])
+        self.assertEqual(self.gaps, [])
