@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$PgBin,
     [switch]$Green,
     [string]$DriverPath,
-    [switch]$LinkReads
+    [switch]$LinkReads,
+    [switch]$ReadMigrationLast
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +13,9 @@ $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $Python = (Resolve-Path -LiteralPath $Python).Path
 $PgBin = (Resolve-Path -LiteralPath $PgBin).Path
 $version = & $Python -B -c 'import platform; print(platform.python_version())'
-if ($LASTEXITCODE -ne 0 -or $version -cne '3.14.10') { throw 'Use Python 3.14.10 for this run.' }
+if ($LASTEXITCODE -ne 0 -or $version -notin @('3.14.4', '3.14.10')) {
+    throw 'Use Python 3.14.4 compatibility mode or the Python 3.14.10 reference runtime.'
+}
 
 $logDir = Join-Path $checkout '.qisha-local/test-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -70,13 +73,19 @@ try {
     $env:PYTHONPATH = Join-Path $checkout 'backend'
     $env:PYTHONIOENCODING = 'utf-8'
     if ($Green) {
-        if ($DriverPath) {
-            $env:PYTHONPATH += [IO.Path]::PathSeparator + (Resolve-Path -LiteralPath $DriverPath).Path
+        if (-not $DriverPath) { throw 'Supply the approved psycopg 3.3.10 driver directory.' }
+        $DriverPath = (Resolve-Path -LiteralPath $DriverPath).Path
+        foreach ($pattern in @('libssl-*.dll', 'libcrypto-*.dll')) {
+            $dll = @(Get-ChildItem -LiteralPath (Join-Path $DriverPath 'psycopg_binary.libs') -Filter $pattern -File)
+            if ($dll.Count -ne 1 -or $dll[0].VersionInfo.ProductVersion -cne '3.6.5') {
+                throw 'The pinned binary wheel must bundle OpenSSL 3.6.5.'
+            }
         }
-        $env:PATH = $PgBin + [IO.Path]::PathSeparator + $env:PATH
-        $env:PSYCOPG_IMPL = 'python'
-        Invoke-CheckedNative $Python @('-B', '-c',
-            'import psycopg; print(psycopg.__version__, psycopg.pq.__impl__, psycopg.pq.version())') |
+        'Bundled OpenSSL 3.6.5' | Tee-Object -FilePath $log -Append
+        $env:PYTHONPATH += [IO.Path]::PathSeparator + $DriverPath
+        $env:PSYCOPG_IMPL = 'binary'
+        $driverCheck = 'import sys, psycopg, psycopg_binary; from pathlib import Path; from importlib.metadata import version; assert all(Path(m.__file__).resolve().is_relative_to(Path(sys.argv[1])) for m in (psycopg, psycopg_binary)); assert psycopg.__version__ == version("psycopg-binary") == "3.3.10"; print(psycopg.__version__, psycopg.pq.__impl__, psycopg.pq.version())'
+        Invoke-CheckedNative $Python @('-B', '-c', $driverCheck, $DriverPath) |
             Tee-Object -FilePath $log -Append
     }
 
@@ -128,8 +137,15 @@ try {
     Invoke-CheckedNative $psql ($connection + @('-c', 'SELECT version()')) | Tee-Object -FilePath $log -Append
     $schema = @('-1', '-f', 'infra/local/001_f05_03.sql', '-f', 'infra/local/002_f05_03_fixtures.sql',
                 '-f', 'infra/local/003_f05_03_commit_fence.sql')
-    if ($LinkReads) { $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql') }
-    if ($Green) { $schema += @('-f', 'infra/local/006_s1_bl_001_program_create.sql') }
+    if ($LinkReads -and -not $ReadMigrationLast) {
+        $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
+    }
+    if ($Green) {
+        $schema += @('-c', 'SELECT f05_03_test.reset_fixture()', '-f', 'infra/local/006_s1_bl_001_program_create.sql')
+    }
+    if ($LinkReads -and $ReadMigrationLast) {
+        $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
+    }
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -

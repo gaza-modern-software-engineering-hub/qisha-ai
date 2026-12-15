@@ -1,18 +1,21 @@
-"""Local synthetic L2 HTTP adapter for W04-03 P-10 through P-14."""
+"""Local synthetic L2 handler for W04-03 P-10 through P-14."""
 
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from hmac import compare_digest, digest
 from json import dumps
+from logging import getLogger
 from re import fullmatch
-from secrets import token_bytes
-from threading import Lock
-from urllib.parse import parse_qsl
 from uuid import uuid4
 
-from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
-from .program_create_http import _Replay, _problem, _record_event, _uuid, _valid_text
+from .cohort_staff_sqlite import (
+    GROUP_FIELDS, STAFF_FIELDS, CohortStaffRows, assignment_values, timestamp, utc_text,
+)
+from .program_create_http import _Rejected, _problem as _program_problem, _uuid, _valid_text
+from .program_read_http import _page, _parse_query, _read_cursor
 
 
 _COLLECTION = r"/api/v1/cohorts/([^/]+)/(groups|staff-assignments)"
@@ -23,61 +26,65 @@ _OPERATIONS = {
     ("GET", "staff-assignments"): "P-12",
     ("POST", "staff-assignments"): "P-13",
 }
-_GROUP_FIELDS = ("id", "cohort_id", "group_code")
-_STAFF_FIELDS = ("id", "user_id", "cohort_id", "duty", "valid_from", "valid_to",
-                 "revoked_at", "version")
-_DUTIES = frozenset({"trainer", "me", "reviewer", "assessor", "manager"})
 _JSON = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+_EXTRA_PROBLEMS = {
+    "separation_of_duties": (403, "An alternate reviewer is required", "يتطلب مراجعًا بديلًا"),
+    "method_not_allowed": (405, "Method not allowed", "الطريقة غير مسموحة"),
+    "precondition_failed": (412, "Precondition failed", "لم يتحقق الشرط المسبق"),
+    "precondition_required": (428, "Precondition required", "الشرط المسبق مطلوب"),
+}
+_LOGGER = getLogger(__name__)
 
 
-def _timestamp(value):
-    if isinstance(value, str) and fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-        r"(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value
-    ):
-        try:
-            return datetime.fromisoformat(value)
-        except ValueError:
-            pass
-    return None
+def _problem(code, headers, errors=(), *, attempt_id=None):
+    if code in _EXTRA_PROBLEMS:
+        status, english, arabic = _EXTRA_PROBLEMS[code]
+        _, response_headers, body = _program_problem("forbidden", headers, errors)
+        language = headers.get("accept-language", "ar").strip().lower()
+        body.update(type=f"urn:qisha:problem:{code}", status=status, code=code,
+                    title=english if language == "en" else arabic)
+    else:
+        status, response_headers, body = _program_problem(code, headers, errors)
+    if attempt_id is not None:
+        body["request_id"] = attempt_id
+    return status, response_headers, body
 
 
-def _utc_text(value):
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+def _schema(body, required, optional=(), *, pointer=""):
+    if type(body) is not dict:
+        raise _Rejected("validation_failed")
+    if body.keys() - set(required) - set(optional):
+        # An unknown key is caller-supplied and may itself carry sensitive content.
+        raise _Rejected("field_not_permitted", [{"pointer": pointer, "code": "field_not_permitted"}])
+    if missing := set(required) - body.keys():
+        raise _Rejected("validation_failed", [
+            {"pointer": f"{pointer}/{field}", "code": "required"} for field in sorted(missing)
+        ])
 
 
 def _group_input(body):
-    if isinstance(body, dict) and body.keys() == {"group_code"}:
-        code = body["group_code"]
-        if _valid_text(code, 40, True) is None:
-            return {"group_code": code}
-    return None
+    _schema(body, ("group_code",))
+    if error := _valid_text(body["group_code"], 40, True):
+        raise _Rejected("validation_failed", [{"pointer": "/group_code", "code": error}])
+    return {"group_code": body["group_code"]}
 
 
-def _assignment_input(body):
-    required = {"user_id", "duty", "valid_from"}
-    if not isinstance(body, dict) or not required <= body.keys() <= required | {"valid_to"}:
-        return None
-    user = _uuid(body["user_id"])
-    duty = body["duty"]
-    start = _timestamp(body["valid_from"])
-    end = _timestamp(body.get("valid_to"))
-    if (user is None or not isinstance(duty, str) or duty not in _DUTIES or start is None
-            or ("valid_to" in body and (end is None or end <= start))):
-        return None
-    return {"user_id": user, "duty": duty, "valid_from": _utc_text(start),
-            "valid_to": _utc_text(end) if end is not None else None}
+def _assignment_input(body, duties):
+    _schema(body, ("user_id", "duty", "valid_from"), ("valid_to",))
+    values = assignment_values(body, duties)
+    if values is None or ("valid_to" in body and body["valid_to"] is None):
+        raise _Rejected("validation_failed")
+    return values
 
 
 def _reason(body, reason_codes):
-    if not isinstance(body, dict) or body.keys() != {"reason"}:
-        return None
+    _schema(body, ("reason",))
     reason = body["reason"]
-    if (not isinstance(reason, dict) or not {"code"} <= reason.keys() <= {"code", "note"}
-            or not isinstance(reason["code"], str) or reason["code"] not in reason_codes):
-        return None
-    if "note" in reason and _valid_text(reason["note"], 1000, False):
-        return None
+    _schema(reason, ("code",), ("note",), pointer="/reason")
+    code = reason["code"]
+    if (type(code) is not str or code not in reason_codes
+            or ("note" in reason and _valid_text(reason["note"], 1000, False))):
+        raise _Rejected("validation_failed")
     return dict(reason)
 
 
@@ -85,264 +92,373 @@ def _etag(row):
     return f'"{row["id"]}:{row["version"]}"'
 
 
-def _project(row, fields):
-    return {name: row[name] for name in fields if name in row}
+def _project(row, kind):
+    fields = GROUP_FIELDS if kind == "group" else STAFF_FIELDS
+    return {name: row[name] for name in fields}
 
 
 def _overlaps(row, values):
     if (row["revoked_at"] is not None or row["user_id"] != values["user_id"]
             or row["duty"] != values["duty"]):
         return False
-    start, end = _timestamp(values["valid_from"]), _timestamp(values["valid_to"])
-    existing_start, existing_end = _timestamp(row["valid_from"]), _timestamp(row["valid_to"])
+    start, end = timestamp(values["valid_from"]), timestamp(values["valid_to"])
+    existing_start, existing_end = timestamp(row["valid_from"]), timestamp(row["valid_to"])
     return ((existing_end is None or start < existing_end)
             and (end is None or existing_start < end))
 
 
+@dataclass
+class _Attempt:
+    actor: object
+    operation: str
+    identifier: str | None
+    attempt_id: str
+    now: datetime
+    policy_version: str
+    decision: AuditEvent | None = None
+    rejection: _Rejected | None = None
+
+    def record(self, event):
+        self.decision = event
+
+    def refresh_time(self, clock):
+        self.now = clock()
+        utc_text(self.now)
+        return self.now
+
+    def event(self, event_type, outcome, *, resource_id=None, reason=None, before=None, after=None):
+        return AuditEvent(
+            event_id=self.attempt_id, occurred_at=self.now, event_type=event_type,
+            tenant_id=self.actor.tenant_id, actor_id=self.actor.user_id, actor_role=self.actor.role.value,
+            resource_type="R03" if self.operation in {"P-10", "P-11"} else "R04",
+            resource_id=resource_id, action=self.operation, outcome=outcome, reason_code=reason,
+            policy_version=self.policy_version, reference=None, before_reference=before,
+            after_reference=after, coi_result=None,
+        )
+
+    def denial(self, reason):
+        if self.decision is not None and self.rejection is not None:
+            return replace(self.decision, event_id=self.attempt_id, action=self.operation)
+        return self.event("cohort.access_denied", AuditOutcome.DENIED,
+                          reason=self.rejection.code if self.rejection is not None else reason)
+
+    def gap(self, _):
+        _LOGGER.warning("Cohort staff audit gap for attempt %s", self.attempt_id)
+
+
+@dataclass(frozen=True)
+class _Effect:
+    kind: str
+    resource: dict
+    event_type: str
+    receipt_key: tuple | None = None
+    receipt: tuple | None = None
+    previous: dict | None = None
+    replay: bool = False
+
+
 class _CohortStaffHandler:
-    def __init__(self, access, clock, cohorts, groups, assignments, resolve_staff, record_audit,
-                 replay_ttl, reason_codes):
+    def __init__(self, access, clock, store, replay_ttl, reason_codes):
         self.access = access
         self.clock = clock
-        self.cohorts = cohorts
-        self.groups = groups
-        self.staff = assignments
-        self.resolve_staff = resolve_staff
-        self.record_audit = record_audit
+        self.store = store
         self.replay_ttl = replay_ttl
         self.reason_codes = reason_codes
-        self.lock = Lock()
-        self.key = token_bytes(32)
-        self.replays = {}
 
     def __call__(self, method, path, headers, body=None):
         headers = self.access.normalize_headers(headers)
-        if headers is None or not isinstance(path, str):
+        if headers is None or type(path) is not str or type(method) is not str:
             return _problem("malformed_request", headers or {})
         route, _, query = path.partition("?")
         match = fullmatch(_COLLECTION, route)
         if match:
             operation = _OPERATIONS.get((method, match[2]))
+            allowed = "GET, POST"
         else:
             match = fullmatch(_REVOKE, route)
             operation = "P-14" if match and method == "POST" else None
-        if operation is None:
+            allowed = "POST"
+        if match is None:
             return _problem("not_found", headers)
+        if operation is None:
+            status, problem_headers, problem = _problem("method_not_allowed", headers)
+            return status, {**problem_headers, "Allow": allowed}, problem
+        if method == "GET" and body is not None:
+            return _problem("malformed_request", headers)
+        if type(body) is dict:
+            body = {key: (value.copy() if type(value) is dict else value)
+                    for key, value in body.items()}
 
-        with self.access.session(headers, unsafe=method == "POST") as (actor, problem):
-            if problem:
-                return _problem(problem, headers)
-            with self.lock:
-                return self._dispatch(actor, operation, _uuid(match[1]), headers, body, query)
+        try:
+            with self.access.session(headers, unsafe=method == "POST") as (actor, problem):
+                if actor is None:
+                    return _problem(problem, headers)
+                attempt = _Attempt(actor, operation, _uuid(match[1]), str(uuid4()), self.clock(),
+                                   self.access.policy_version)
+                if problem:
+                    return self._deny(attempt, headers, _Rejected(problem))
+                if method == "GET":
+                    return self._list(attempt, headers, query)
+                return self._mutate(attempt, headers, query, body)
+        except CancelledError:
+            raise
+        except Exception:
+            return _problem("unavailable", headers)
 
-    def assignments(self, *, tenant_id, user_id, as_of):
-        """Implement the M02 read port while the request owns the fixture lock."""
-        for (tenant, _), row in self.staff.items():
-            if tenant != tenant_id or row["user_id"] != user_id:
-                continue
-            cohort = self.cohorts.get((tenant, row["cohort_id"]))
-            if cohort is not None:
-                yield StaffAssignmentView(
-                    tenant, user_id, cohort["program_id"], row["cohort_id"], row["duty"],
-                    _timestamp(row["valid_from"]), _timestamp(row.get("valid_to")),
-                    _timestamp(row.get("revoked_at")),
-                )
-
-    def _dispatch(self, actor, operation, identifier, headers, body, query):
-        now = self.clock()
-        tenant = actor.tenant_id
-        assignment = self.staff.get((tenant, identifier)) if operation == "P-14" else None
-        cohort_id = assignment["cohort_id"] if assignment is not None else identifier
-        cohort = self.cohorts.get((tenant, cohort_id))
-        if cohort is None or (operation == "P-14" and assignment is None):
-            return self._reject(actor, operation, now, headers, "not_found")
-
-        owns_assignment = operation == "P-12" and any(
-            row["user_id"] == actor.user_id
-            for row in self._cohort_rows(self.staff, tenant, cohort_id)
-        )
-        own_only, problem = self.access.authorize(
-            actor, operation, cohort, self, now, owns_assignment=owns_assignment
+    def _authorize(self, attempt, rows):
+        attempt.decision = None
+        tenant = attempt.actor.tenant_id
+        assignment = None
+        cohort_id = attempt.identifier
+        if attempt.operation == "P-14":
+            assignment = rows.get(tenant, "assignment", attempt.identifier)
+            cohort_id = assignment["cohort_id"] if assignment is not None else None
+        cohort = rows.cohort(tenant, cohort_id)
+        if cohort is None:
+            raise _Rejected("not_found")
+        owns = attempt.operation == "P-12" and next(rows.collection(
+            tenant, "assignment", cohort_id, owner=attempt.actor.user_id, limit=1,
+        ), None) is not None
+        scope, problem = self.access.authorize(
+            attempt.actor, attempt.operation, cohort, rows, lambda: attempt.refresh_time(self.clock),
+            attempt.record,
+            owns_assignment=owns,
         )
         if problem:
-            return _problem(problem, headers)
-        if operation in {"P-10", "P-12"}:
-            return self._list(actor, operation, cohort_id, own_only, headers, query, now)
-        if query:
-            return self._reject(actor, operation, now, headers, "unknown_parameter")
-        if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
-            return self._reject(actor, operation, now, headers, "unsupported_media_type")
-        if operation == "P-14":
-            return self._revoke(actor, now, headers, body, assignment)
-        return self._create(actor, operation, cohort_id, now, headers, body)
+            raise _Rejected(problem)
+        return cohort, scope, assignment
 
-    def _meta(self):
-        return {"privacy_level": "L2", "synthetic": True, "request_id": str(uuid4()),
+    def _meta(self, attempt):
+        return {"privacy_level": "L2", "synthetic": True, "request_id": attempt.attempt_id,
                 "policy_version": self.access.policy_version}
+
+    def _deny(self, attempt, headers, failure):
+        attempt.rejection = failure
+        result = self.store.program_store.run(
+            attempt.actor, attempt.operation, attempt.attempt_id,
+            authorize=lambda tx: False, mutate=None, success_event=None, verify_publication=None,
+            denial_event=attempt.denial, gap=attempt.gap,
+        )
+        if result.get("code") == "audit_gap":
+            return _problem("unavailable", headers, attempt_id=attempt.attempt_id)
+        return _problem(failure.code, headers, failure.errors, attempt_id=attempt.attempt_id)
+
+    def _list(self, attempt, headers, query):
+        try:
+            with self.store.read() as rows:
+                cohort, scope, _ = self._authorize(attempt, rows)
+                try:
+                    limit, _, cursor = _parse_query(query, {"cursor", "limit"})
+                    binding = (attempt.actor.tenant_id, attempt.actor.user_id, attempt.actor.session_id,
+                               attempt.actor.auth_epoch, attempt.actor.role.value, attempt.operation,
+                               cohort["program_id"], cohort["id"], scope)
+                    after = _read_cursor(self.store.digest_key, binding, cursor) if cursor is not None else ""
+                except KeyError:
+                    raise _Rejected("unknown_parameter") from None
+                except ValueError:
+                    raise _Rejected("malformed_request") from None
+
+                kind = "group" if attempt.operation == "P-10" else "assignment"
+                owner = attempt.actor.user_id if scope == "own" else None
+                selected = [_project(row, kind) for row in rows.collection(
+                    attempt.actor.tenant_id, kind, cohort["id"], owner=owner, after=after, limit=limit + 1,
+                )]
+                if self._authorize(attempt, rows)[:2] != (cohort, scope):
+                    raise _Rejected("not_found")
+                return _page(selected, limit=limit, key=self.store.digest_key,
+                             binding=binding, meta=self._meta(attempt))
+        except _Rejected as failure:
+            return self._deny(attempt, headers, failure)
+        except CancelledError:
+            raise
+        except Exception:
+            return self._deny(attempt, headers, _Rejected("unavailable"))
 
     def _digest(self, value):
         encoded = dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
-        return digest(self.key, encoded, "sha256")
+        return digest(self.store.digest_key, encoded, "sha256")
 
-    def _cohort_rows(self, store, tenant, cohort_id):
-        return (row for (owner_tenant, _), row in store.items()
-                if owner_tenant == tenant and row["cohort_id"] == cohort_id)
+    def _conflict(self, rows, tenant, kind, row, *, excluding=None):
+        for existing in rows.collection(tenant, kind, row["cohort_id"]):
+            if existing["id"] == excluding:
+                continue
+            if (existing["group_code"] == row["group_code"] if kind == "group"
+                    else _overlaps(existing, row)):
+                return True
+        return False
 
-    def _list(self, actor, operation, cohort_id, own_only, headers, query, now):
-        binding = (actor.tenant_id, actor.session_id, actor.auth_epoch, operation, cohort_id)
-        try:
-            pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
-            params = dict(pairs)
-            if len(params) != len(pairs) or params.keys() - {"cursor", "limit"}:
-                raise ValueError
-            limit = int(params.get("limit", "50"))
-            if not 1 <= limit <= 200:
-                raise ValueError
-            after = ""
-            if "cursor" in params:
-                after, _, signature = params["cursor"].partition(".")
-                expected = self._digest([binding, after]).hex()
-                if _uuid(after) != after or not signature.isascii() or not compare_digest(
-                        expected, signature):
-                    raise ValueError
-        except ValueError:
-            return self._reject(actor, operation, now, headers, "malformed_request")
+    def _eligible(self, attempt, cohort, row):
+        if not self.access.staff_eligible(attempt.actor.tenant_id, row["user_id"], row["duty"], cohort):
+            raise _Rejected("not_found")
 
-        groups = operation == "P-10"
-        store, fields = (self.groups, _GROUP_FIELDS) if groups else (self.staff, _STAFF_FIELDS)
-        rows = self._cohort_rows(store, actor.tenant_id, cohort_id)
-        selected = sorted(
-            (row for row in rows if row["id"] > after
-             and (not own_only or row["user_id"] == actor.user_id)),
-            key=lambda row: row["id"],
-        )[:limit + 1]
-        cursor = None
-        if len(selected) > limit:
-            last_id = selected[limit - 1]["id"]
-            cursor = f"{last_id}.{self._digest([binding, last_id]).hex()}"
-        return 200, dict(_JSON), {
-            "data": [_project(row, fields) for row in selected[:limit]],
-            "page": {"next_cursor": cursor, "has_more": cursor is not None},
-            "meta": self._meta(),
-        }
-
-    def _event(self, actor, operation, now, event_type, outcome, *, resource_id=None, reason=None):
-        return AuditEvent(
-            event_id=str(uuid4()), occurred_at=now, event_type=event_type,
-            tenant_id=actor.tenant_id, actor_id=actor.user_id, actor_role=actor.role.value,
-            resource_type="R03" if operation in {"P-10", "P-11"} else "R04",
-            resource_id=resource_id, action=operation, outcome=outcome, reason_code=reason,
-            policy_version=self.access.policy_version, reference=None, before_reference=None,
-            after_reference=None, coi_result=None,
-        )
-
-    def _reject(self, actor, operation, now, headers, code):
-        event = self._event(actor, operation, now, "cohort.access_denied", AuditOutcome.DENIED,
-                            reason=code)
-        if not _record_event(self.record_audit, event):
-            code = "unavailable"
-        return _problem(code, headers)
-
-    def _create(self, actor, operation, cohort_id, now, headers, body):
-        groups = operation == "P-11"
-        values = _group_input(body) if groups else _assignment_input(body)
-        if values is None:
-            return self._reject(actor, operation, now, headers, "validation_failed")
-        if not groups:
-            if values["duty"] == "reviewer" and values["user_id"] == actor.user_id:
-                return self._reject(actor, operation, now, headers, "separation_of_duties")
-            try:
-                identity = self.resolve_staff(actor.tenant_id, values["user_id"])
-                eligible = self.access.is_staff(identity, actor.tenant_id, values["user_id"])
-            except Exception:
-                return self._reject(actor, operation, now, headers, "unavailable")
-            if not eligible:
-                return self._reject(actor, operation, now, headers, "not_found")
-
+    def _creation(self, tx, rows, attempt, cohort, headers, body):
+        tenant, cohort_id = attempt.actor.tenant_id, cohort["id"]
+        kind = "group" if attempt.operation == "P-11" else "assignment"
+        values = _group_input(body) if kind == "group" else _assignment_input(body, self.store.duties)
+        if kind == "assignment":
+            if values["duty"] == "reviewer" and values["user_id"] == attempt.actor.user_id:
+                raise _Rejected("separation_of_duties")
         key = _uuid(headers.get("idempotency-key"))
         if key is None:
-            return self._reject(actor, operation, now, headers, "malformed_request")
-        replay_key = (actor.tenant_id, actor.user_id, operation, cohort_id, self._digest(key))
-        payload_digest = self._digest(values)
-        store = self.groups if groups else self.staff
-        replay = self.replays.get(replay_key)
-        if replay is not None:
-            if not replay.request_digest or now >= replay.expires_at:
-                self.replays[replay_key] = _Replay(b"", "", replay.expires_at)
-                return self._reject(actor, operation, now, headers, "state_conflict")
-            if not compare_digest(replay.request_digest, payload_digest):
-                return self._reject(actor, operation, now, headers, "idempotency_key_reused")
-            row = store.get((actor.tenant_id, replay.resource_id))
-            if row is None or row["cohort_id"] != cohort_id:
-                return self._reject(actor, operation, now, headers, "not_found")
-            return self._created(row, groups, replayed=True)
+            raise _Rejected("malformed_request")
+        target = f"/api/v1/cohorts/{cohort_id}/" + ("groups" if kind == "group" else "staff-assignments")
+        payload_digest = self._digest(["POST", target, values])
+        receipt_key = (tenant, attempt.actor.user_id, attempt.operation, cohort_id, self._digest(key))
+        receipt = tx.get_replay(receipt_key)
+        if receipt is not None:
+            prior_digest, identifier, expiry = receipt
+            if prior_digest is None:
+                raise _Rejected("state_conflict")
+            if (type(prior_digest) is not bytes or len(prior_digest) != 32 or identifier is None
+                    or _uuid(identifier) != identifier or expiry.utcoffset() is None):
+                raise _Rejected("unavailable")
+            if attempt.now >= expiry:
+                raise _Rejected("state_conflict", expired=(receipt_key, expiry))
+            if not compare_digest(prior_digest, payload_digest):
+                raise _Rejected("idempotency_key_reused")
+            row = rows.get(tenant, kind, identifier)
+            if (row is None or row["cohort_id"] != cohort_id
+                    or any(row[field] != value for field, value in values.items())):
+                raise _Rejected("not_found")
+            event = "group.create_replayed" if kind == "group" else "assignment.grant_replayed"
+            return _Effect(kind, row, event, receipt_key, receipt, replay=True)
 
-        rows = self._cohort_rows(store, actor.tenant_id, cohort_id)
-        conflict = (any(row["group_code"] == values["group_code"] for row in rows) if groups
-                    else any(_overlaps(row, values) for row in rows))
-        if conflict:
-            return self._reject(actor, operation, now, headers, "state_conflict")
-
+        if kind == "assignment":
+            self._eligible(attempt, cohort, values)
         row = {**values, "id": str(uuid4()), "cohort_id": cohort_id}
-        if not groups:
+        if kind == "assignment":
             row.update(revoked_at=None, version=1)
-        receipt = _Replay(payload_digest, row["id"], now + self.replay_ttl)
-        event = self._event(actor, operation, now,
-                            "group.created" if groups else "assignment.granted",
-                            AuditOutcome.SUCCEEDED, resource_id=row["id"])
-        if not _record_event(self.record_audit, event):
-            return _problem("unavailable", headers)
-        store[actor.tenant_id, row["id"]] = row
-        self.replays[replay_key] = receipt
-        return self._created(row, groups)
+        if self._conflict(rows, tenant, kind, row):
+            raise _Rejected("state_conflict")
+        receipt = payload_digest, row["id"], attempt.now + self.replay_ttl
+        event = "group.created" if kind == "group" else "assignment.granted"
+        return _Effect(kind, row, event, receipt_key, receipt)
 
-    def _created(self, row, groups, *, replayed=False):
-        headers = dict(_JSON)
-        body = _project(row, _GROUP_FIELDS if groups else _STAFF_FIELDS)
-        if groups:
-            body["meta"] = self._meta()
-        else:
-            headers["ETag"] = _etag(row)
-        if replayed:
-            headers["Idempotent-Replayed"] = "true"
-        return 201, headers, body
-
-    def _revoke(self, actor, now, headers, body, assignment):
+    def _revocation(self, assignment, attempt, headers, body):
         reason = _reason(body, self.reason_codes)
-        if reason is None:
-            return self._reject(actor, "P-14", now, headers, "validation_failed")
         if not headers.get("if-match"):
-            return self._reject(actor, "P-14", now, headers, "precondition_required")
+            raise _Rejected("precondition_required")
         if headers["if-match"].strip() != _etag(assignment):
-            return self._reject(actor, "P-14", now, headers, "precondition_failed")
+            raise _Rejected("precondition_failed")
         if assignment["revoked_at"] is not None:
-            return self._reject(actor, "P-14", now, headers, "state_conflict")
+            raise _Rejected("state_conflict")
+        row = {**assignment, "revoked_at": utc_text(attempt.now),
+               "version": assignment["version"] + 1, "revocation_reason": reason}
+        return _Effect("assignment", row, "assignment.revoked", previous=assignment)
 
-        updated = {**assignment, "revoked_at": _utc_text(now),
-                   "version": assignment["version"] + 1, "revocation_reason": reason}
-        event = self._event(actor, "P-14", now, "assignment.revoked", AuditOutcome.SUCCEEDED,
-                            resource_id=updated["id"], reason=reason["code"])
-        if not _record_event(self.record_audit, event):
-            return _problem("unavailable", headers)
-        self.staff[actor.tenant_id, updated["id"]] = updated
-        return 200, {**_JSON, "ETag": _etag(updated)}, _project(updated, _STAFF_FIELDS)
+    def _mutate(self, attempt, headers, query, body):
+        effect = response = cohort = None
+        tenant = attempt.actor.tenant_id
+
+        def authorize(tx):
+            nonlocal effect, cohort
+            try:
+                rows = CohortStaffRows(tx.sql, self.store.duties)
+                cohort, _, assignment = self._authorize(attempt, rows)
+                if query:
+                    raise _Rejected("unknown_parameter")
+                if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                    raise _Rejected("unsupported_media_type")
+                if attempt.operation == "P-14":
+                    effect = self._revocation(assignment, attempt, headers, body)
+                else:
+                    effect = self._creation(tx, rows, attempt, cohort, headers, body)
+            except _Rejected as failure:
+                attempt.rejection = failure
+                return False
+            return True
+
+        def mutate(tx):
+            rows = CohortStaffRows(tx.sql, self.store.duties)
+            if effect.previous is not None:
+                rows.replace_assignment(tenant, effect.previous, effect.resource)
+            elif not effect.replay:
+                rows.insert(tenant, effect.kind, effect.resource)
+                rows.insert_receipt(effect.receipt_key, *effect.receipt)
+
+        def success_event():
+            resource = effect.resource
+            reason = before = after = None
+            if effect.previous is not None:
+                reason = resource["revocation_reason"]["code"]
+                before = f'{resource["id"]}:{effect.previous["version"]}'
+            if effect.kind == "assignment":
+                after = f'{resource["id"]}:{resource["version"]}'
+            return attempt.event(effect.event_type, AuditOutcome.SUCCEEDED,
+                                 resource_id=resource["id"], reason=reason, before=before, after=after)
+
+        # M12 computes the detail digest before inserting the event and asks for
+        # the same detail to append it. Keep the event timestamp immutable.
+        event = None
+
+        def stable_event():
+            nonlocal event
+            if event is None:
+                event = success_event()
+            return event
+
+        def verify(tx):
+            nonlocal response
+            pending = (effect.resource["id"] if effect.kind == "assignment"
+                       and effect.previous is None and not effect.replay else None)
+            rows = CohortStaffRows(tx.sql, self.store.duties, prior_assignment=effect.previous,
+                                   pending_assignment=pending)
+            try:
+                row = effect.resource
+                if rows.get(tenant, effect.kind, row["id"]) != row:
+                    raise _Rejected("unavailable")
+                current_cohort, _, _ = self._authorize(attempt, rows)
+                if current_cohort != cohort:
+                    raise _Rejected("not_found")
+                if effect.kind == "assignment" and effect.previous is None and not effect.replay:
+                    self._eligible(attempt, cohort, row)
+                    # An external account/role provider may have changed the
+                    # acting session while resolving the target's eligibility.
+                    if self._authorize(attempt, rows)[0] != cohort:
+                        raise _Rejected("not_found")
+                if effect.receipt_key is not None and tx.get_replay(effect.receipt_key) != effect.receipt:
+                    raise _Rejected("state_conflict")
+                if effect.replay and attempt.now >= effect.receipt[2]:
+                    raise _Rejected("state_conflict", expired=(effect.receipt_key, effect.receipt[2]))
+                if not effect.replay and effect.previous is None and self._conflict(
+                    rows, tenant, effect.kind, row, excluding=row["id"],
+                ):
+                    raise _Rejected("state_conflict")
+                response_headers = dict(_JSON)
+                payload = _project(row, effect.kind)
+                if effect.kind == "assignment":
+                    response_headers["ETag"] = _etag(row)
+                else:
+                    payload["meta"] = self._meta(attempt)
+                if effect.replay:
+                    response_headers["Idempotent-Replayed"] = "true"
+                response = (200 if effect.previous is not None else 201), response_headers, payload
+            except _Rejected as failure:
+                attempt.rejection = failure
+                raise
+
+        result = self.store.program_store.run(
+            attempt.actor, attempt.operation, attempt.attempt_id,
+            authorize=authorize, mutate=mutate, success_event=stable_event,
+            verify_publication=verify, denial_event=attempt.denial, gap=attempt.gap,
+        )
+        if result["outcome"] == AuditOutcome.SUCCEEDED.value and response is not None:
+            return response
+        failure = attempt.rejection
+        if result.get("code") != "audit_gap" and failure is not None:
+            if failure.expired is not None:
+                self.store.program_store.expire(attempt.actor, *failure.expired)
+            return _problem(failure.code, headers, failure.errors, attempt_id=attempt.attempt_id)
+        return _problem("unavailable", headers, attempt_id=attempt.attempt_id)
 
 
-def create_cohort_staff_handler(*, access, clock, cohorts, groups, staff_assignments,
-                                resolve_staff, record_audit, replay_ttl,
-                                reason_codes=("admin_revoke",)):
-    """Bind caller-owned L2 fixture dictionaries keyed by (tenant, resource ID).
-
-    Use one handler per fixture store. Active fixture writes go through this
-    adapter. The reason catalogue and replay lifetime are local fixture settings.
-    """
+def create_cohort_staff_handler(*, access, clock, store, replay_ttl, reason_codes=("admin_revoke",)):
+    """Bind P-10 through P-14 to one authoritative synthetic SQLite store."""
     if not isinstance(replay_ttl, timedelta) or replay_ttl <= timedelta(0):
         raise ValueError("Local replay TTL must be positive")
     reason_codes = frozenset(reason_codes)
-    if not reason_codes or any(not isinstance(code, str) or not fullmatch(
-            r"[A-Za-z0-9_.-]{1,80}", code) for code in reason_codes):
+    if not reason_codes or any(type(code) is not str or not fullmatch(
+        r"[A-Za-z0-9_.-]{1,80}", code,
+    ) for code in reason_codes):
         raise ValueError("Expected printable synthetic reason codes")
-    return _CohortStaffHandler(
-        access, clock, cohorts, groups, staff_assignments, resolve_staff, record_audit,
-        replay_ttl, reason_codes,
-    )
+    return _CohortStaffHandler(access, clock, store, replay_ttl, reason_codes)

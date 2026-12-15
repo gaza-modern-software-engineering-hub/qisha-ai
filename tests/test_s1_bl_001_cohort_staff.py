@@ -13,14 +13,19 @@ tests do not establish either integration or verify the W03 results endpoint.
 import unittest
 from datetime import timedelta
 from importlib import import_module
+from json import dumps, loads
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from test_f05_04_session import NOW, ORIGIN, POLICY, SYNTHETIC_PASSWORD
 from test_s1_bl_001_program_create import LOCAL_PROGRAM, TENANT_A, TENANT_B, fixture_id
 
+from qisha.composition import create_local_program_store
 from qisha.modules.m01 import session
 from qisha.modules.m01.contracts import Role
 from qisha.modules.m02.cohort_staff_access import LocalCohortStaffAccess
+from qisha.modules.m03.cohort_staff_sqlite import CohortStaffStore
 from qisha.modules.m12.contracts import AuditOutcome
 
 
@@ -49,10 +54,11 @@ def staff(cohort):
     return f"/api/v1/cohorts/{cohort}/staff-assignments"
 
 
-class CohortGroupAndStaffContracts(unittest.TestCase):
+class CohortStaffFixture:
     def setUp(self):
-        self.events = []
-        identities = {
+        self.session_events = []
+        self.now = NOW
+        self.identities = {
             handle: session.Identity(tenant, user, role, 1)
             for handle, tenant, user, role in (
                 ("manager", TENANT_A, MANAGER, Role.TRAINING_MANAGER),
@@ -60,61 +66,73 @@ class CohortGroupAndStaffContracts(unittest.TestCase):
                 ("foreign-trainer", TENANT_B, FOREIGN_TRAINER, Role.TRAINER),
             )
         }
-        accounts = {(actor.tenant_id, actor.user_id): actor for actor in identities.values()}
-        factor = "L2-batch-3-factor"
-        self.sessions = session.SessionService(
-            policy=session.SessionPolicy(**{**POLICY, "mfa_option": session.MfaOption.TOTP}),
-            clock=lambda: NOW,
-            current_identity=lambda tenant, user: accounts.get((tenant, user)),
-            authenticate=lambda handle, password: (
-                identities.get(handle) if password == SYNTHETIC_PASSWORD else None
-            ),
-            reauthenticate_identity=lambda identity, password: False,
-            verify_factor=lambda identity, option, proof: proof == factor,
-            record_event=self.events.append,
-        )
-        self.manager = self.sign_in("manager", factor=factor)
+        self.accounts = {(actor.tenant_id, actor.user_id): actor for actor in self.identities.values()}
+        self.sessions = self.session_service()
+        self.manager = self.sign_in("manager", factor="L2-batch-3-factor")
         self.trainer = self.sign_in("trainer")
-        cohorts = {
-            (TENANT_A, cohort): {"id": cohort, "program_id": program}
-            for cohort, program in (
-                (COHORT, LOCAL_PROGRAM), (SIBLING, LOCAL_PROGRAM), (OUTSIDE, OTHER_PROGRAM)
-            )
-        }
-        assignments = {}
-        for cohort in (COHORT, SIBLING):
-            assignment_id = fixture_id(f"batch-3-manager-{cohort}")
-            assignments[TENANT_A, assignment_id] = {
-                **ASSIGNMENT,
-                "id": assignment_id,
-                "user_id": MANAGER,
-                "cohort_id": cohort,
-                "duty": "manager",
-                "revoked_at": None,
-                "version": 1,
-            }
-
-        # Inject the M02 access adapter as in the existing P-02/P-07 fixture.
         try:
-            adapter = import_module(MODULE)
+            self.adapter = import_module(MODULE)
         except ModuleNotFoundError as error:
             if error.name != MODULE:
                 raise
             self.fail("Red: the M03 P-10..P-14 group and staff HTTP adapter is missing.")
-        self.handle = adapter.create_cohort_staff_handler(
-            access=LocalCohortStaffAccess(self.sessions, self.events.append),
-            clock=lambda: NOW,
-            cohorts=cohorts,
-            resolve_staff=lambda tenant, user: accounts.get((tenant, user)),
-            groups={},
-            staff_assignments=assignments,
-            record_audit=self.events.append,
+        fixture = TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.program_store = create_local_program_store(fixture.name)
+        self.access = LocalCohortStaffAccess(self.sessions)
+        self.store = CohortStaffStore(self.program_store, duties=self.access.duties)
+        with self.program_store.connection() as sql:
+            for program in (LOCAL_PROGRAM, OTHER_PROGRAM):
+                row = {"id": program, "program_code": program, "program_version": "1",
+                       "title_en": "Synthetic", "title_ar": "اصطناعي", "status": "active"}
+                sql.execute("INSERT INTO resource VALUES (0, ?, ?, ?)", (TENANT_A, program, dumps(row)))
+            for cohort, program in ((COHORT, LOCAL_PROGRAM), (SIBLING, LOCAL_PROGRAM), (OUTSIDE, OTHER_PROGRAM)):
+                row = {"id": cohort, "program_id": program, "cohort_code": cohort,
+                       "period_start": "2030-01-01", "period_end": "2030-04-01"}
+                sql.execute("INSERT INTO resource VALUES (1, ?, ?, ?)", (TENANT_A, cohort, dumps(row)))
+            for cohort in (COHORT, SIBLING):
+                identifier = fixture_id(f"batch-3-manager-{cohort}")
+                row = {**ASSIGNMENT, "id": identifier, "user_id": MANAGER, "cohort_id": cohort,
+                       "duty": "manager", "revoked_at": None, "version": 1}
+                sql.execute("INSERT INTO cohort_staff_resource VALUES (?, 'assignment', ?, ?, ?, ?)",
+                            (TENANT_A, identifier, cohort, MANAGER, dumps(row)))
+        self.handle = self.new_handler()
+
+    def session_service(self, **bindings):
+        return session.SessionService(**{
+            "policy": session.SessionPolicy(**{**POLICY, "mfa_option": session.MfaOption.TOTP}),
+            "clock": lambda: self.now,
+            "current_identity": lambda tenant, user: self.accounts.get((tenant, user)),
+            "authenticate": lambda handle, password: (
+                self.identities.get(handle) if password == SYNTHETIC_PASSWORD else None
+            ),
+            "reauthenticate_identity": lambda identity, password: False,
+            "verify_factor": lambda identity, option, proof: proof == "L2-batch-3-factor",
+            "record_event": self.session_events.append,
+            **bindings,
+        })
+
+    def new_handler(self, *, access=None, store=None):
+        return self.adapter.create_cohort_staff_handler(
+            access=access or self.access, clock=lambda: self.now, store=store or self.store,
             replay_ttl=timedelta(minutes=5),
         )
 
-    def sign_in(self, handle, *, factor=None):
-        pre = self.sessions.issue_pre_session()
-        result = self.sessions.sign_in(
+    @property
+    def events(self):
+        events = list(self.session_events)
+        for path in (self.program_store.primary, self.program_store.denials):
+            with self.program_store.connection(path) as sql:
+                for (content,) in sql.execute("SELECT content FROM program_audit_detail ORDER BY rowid"):
+                    detail = loads(content)
+                    detail["outcome"] = AuditOutcome(detail["outcome"])
+                    events.append(SimpleNamespace(**detail))
+        return events
+
+    def sign_in(self, handle, *, factor=None, service=None):
+        sessions = service or self.sessions
+        pre = sessions.issue_pre_session()
+        result = sessions.sign_in(
             pre_session_id=pre.identifier,
             handle=handle,
             password=SYNTHETIC_PASSWORD,
@@ -123,14 +141,15 @@ class CohortGroupAndStaffContracts(unittest.TestCase):
         if factor is not None:
             self.assertIs(result.status, session.SessionStatus.MFA_PENDING)
             pending = result.session
-            result = self.sessions.complete_mfa(
+            result = sessions.complete_mfa(
                 pending.identifier, factor,
                 session.RequestProof(pending.csrf_token, ORIGIN, None, "same-origin"),
             )
         self.assertIs(result.status, session.SessionStatus.ACTIVE)
         return result.session
 
-    def request(self, method, path, actor, body=None, *, if_match=None):
+    def request(self, method, path, actor, body=None, *, if_match=None, key=None,
+                handler=None, extra_headers=None):
         headers = {
             "Accept-Language": "en",
             "Cookie": f"__Host-qisha_session={actor.identifier}",
@@ -142,12 +161,13 @@ class CohortGroupAndStaffContracts(unittest.TestCase):
                 "Sec-Fetch-Site": "same-origin",
                 "X-CSRF-Token": actor.csrf_token,
             })
-            if path.endswith("/revoke"):
+            if path.partition("?")[0].endswith("/revoke"):
                 if if_match is not None:
                     headers["If-Match"] = if_match
             else:
-                headers["Idempotency-Key"] = str(uuid4())
-        status, response_headers, payload = self.handle(method, path, headers, body)
+                headers["Idempotency-Key"] = str(uuid4()) if key is None else key
+        headers.update(extra_headers or {})
+        status, response_headers, payload = (handler or self.handle)(method, path, headers, body)
         return status, {key.lower(): value for key, value in response_headers.items()}, payload
 
     def assert_problem(self, response, expected_status, code=None):
@@ -196,6 +216,8 @@ class CohortGroupAndStaffContracts(unittest.TestCase):
     def event_count(self, event_type):
         return sum(event.event_type == event_type for event in self.events)
 
+
+class CohortGroupAndStaffContracts(CohortStaffFixture, unittest.TestCase):
     def test_p11_create_and_p10_list_group_in_parent_cohort(self):
         created = self.create_group(COHORT)
         sibling = self.create_group(SIBLING)
