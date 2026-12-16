@@ -4,10 +4,13 @@ param(
     [switch]$Green,
     [string]$DriverPath,
     [switch]$LinkReads,
-    [switch]$ReadMigrationLast
+    [switch]$ReadMigrationLast,
+    [ValidateSet('off', 'original', 'post-006')][string]$IsolationProfile = 'off',
+    [switch]$Full
 )
 
 $ErrorActionPreference = 'Stop'
+$IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $Python = (Resolve-Path -LiteralPath $Python).Path
@@ -17,12 +20,23 @@ if ($LASTEXITCODE -ne 0 -or $version -notin @('3.14.4', '3.14.10')) {
     throw 'Use Python 3.14.4 compatibility mode or the Python 3.14.10 reference runtime.'
 }
 
+if ($IsolationProfile -eq 'original' -and ($Green -or $LinkReads -or $ReadMigrationLast)) {
+    throw 'The original isolation profile applies only migrations 001 through 003.'
+}
+if ($IsolationProfile -eq 'post-006' -and (-not $Green -or -not $LinkReads)) {
+    throw 'The post-006 isolation profile requires Green and LinkReads.'
+}
+if ($Full -and $IsolationProfile -ne 'post-006') {
+    throw 'Full discovery requires the post-006 isolation profile.'
+}
+
 $logDir = Join-Path $checkout '.qisha-local/test-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
 $log = Join-Path $logDir ('s1-bl-001-batch-2-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
+"Isolation profile: $IsolationProfile, full discovery: $Full" | Tee-Object -FilePath $log -Append
 
 $scratchRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
 $directory = [IO.DirectoryInfo]::new($scratchRoot)
@@ -51,7 +65,8 @@ function Invoke-CheckedNative {
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
     'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
-    'QISHA_F05_03_SYSTEM_ID', 'PSYCOPG_IMPL', 'PATH')
+    'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
+    'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
@@ -146,10 +161,28 @@ try {
     if ($LinkReads -and $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
+    "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -
     if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable application login.' }
+
+    if ($IsolationProfile -ne 'off') {
+        $workerPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+        "ALTER ROLE qisha_worker PASSWORD '$workerPassword';" | & $psql @connection -f -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable worker login.' }
+        Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
+            "127.0.0.1:${port}:${database}:qisha_worker:$workerPassword"
+        )
+    }
+    $env:QISHA_BATCH3_POSTGRES = '0'
+    $env:QISHA_BL002_POSTGRES = '0'
+    $env:QISHA_F05_03_TEST = if ($IsolationProfile -ne 'off') { '1' } else { '0' }
+    $env:QISHA_F05_03_PROFILE = if ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
+    $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
+    $pattern = if ($Full) { 'test*.py' }
+               elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
+               else { 'test_s1_bl_001_program_create*.py' }
 
     $env:QISHA_BL001_POSTGRES = '1'
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
@@ -157,15 +190,37 @@ try {
     $env:QISHA_F05_03_PORT = "$port"
     $env:QISHA_F05_03_SYSTEM_ID = $systemId
     $ErrorActionPreference = 'Continue'
-    & $Python -B -m unittest discover -s tests -p 'test_s1_bl_001_program_create*.py' -v 2>&1 |
+    & $Python -B -m unittest discover -s tests -p $pattern -v 2>&1 |
         ForEach-Object {
             # Windows PowerShell wraps native stderr, including blank lines, in ErrorRecord.
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message }
             else { $_.ToString() }
-        } | Tee-Object -FilePath $log -Append
+        } | Tee-Object -FilePath $log -Append -OutVariable testOutput
     $runExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
+    if ($runExit -eq 0 -and $IsolationProfile -ne 'off') {
+        $expectedCounts = @{ test_f05_03_postgres = 11 }
+        if ($Full) {
+            $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
+            $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
+        }
+        foreach ($module in $expectedCounts.Keys) {
+            $pattern = '^test_\w+ \(' + [regex]::Escape($module) + '\.[\w.]+\) \.\.\. '
+            $records = @($testOutput | Select-String -Pattern $pattern)
+            # A test that logs during execution can emit its final "ok" on the next line.
+            $completed = @($testOutput -join "`n" | Select-String -AllMatches -Pattern (
+                '(?m)' + $pattern + '(?:ok$|[^\r\n]*?(?:\r?\n(?!test_)[^\r\n]*)*?\r?\nok$)'
+            ))
+            $count = if ($completed.Count) { $completed[0].Matches.Count } else { 0 }
+            if ($records.Count -ne $expectedCounts[$module] -or $count -ne $expectedCounts[$module]) {
+                "REQUIRED SUITE FAILED: $module expected=$($expectedCounts[$module]) observed=$($records.Count) passed=$count" |
+                    Tee-Object -FilePath $log -Append
+                $runExit = 1
+            }
+        }
+        "profile verification exit=$runExit" | Tee-Object -FilePath $log -Append
+    }
 } catch {
     "BLOCKED: $($_.Exception.Message)" | Tee-Object -FilePath $log -Append
     throw

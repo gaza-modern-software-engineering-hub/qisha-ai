@@ -91,6 +91,7 @@ database tests skipped unless the opt-in is set.
 
 ```powershell
 $env:QISHA_F05_03_TEST = '1'
+$env:QISHA_F05_03_PROFILE = 'original'
 $env:QISHA_F05_03_PSQL = $psql
 $env:QISHA_F05_03_PORT = $port
 $env:QISHA_F05_03_SYSTEM_ID = $systemId
@@ -201,3 +202,20 @@ The temporary server stopped with `pg_ctl -m fast -w stop`, exit 0. Its data
 directory and generated credential files were removed. PostgreSQL 17.10 results
 are compatibility evidence for this local slice. The 18.7 / 3.14.10 reference
 run remains blocked.
+
+## Migration-aware regression profiles
+
+Use the guarded `run-s1-bl-001-batch2-red.ps1` runner with the approved Python
+and PostgreSQL paths. Select `-IsolationProfile original` for 001 through 003 or
+`-Green -LinkReads -IsolationProfile post-006` with the approved binary
+driver for 001 through 003, 005 and 006. Add `-ReadMigrationLast` to exercise the
+reverse order for 005 and 006. With `-Full`, the post-006 profile includes
+backend discovery, the F05-03 suite, and affected BL-001 and BL-024 suites.
+
+The isolation suite verifies migration markers and effective application
+cohort privileges when enabled. The original profile keeps the positive
+cohort UPDATE assertions. The post-006 profile expects application UPDATE
+denial and exercises the foreign key separately using the disposable
+fixture administrator. `roster-007` is reserved for a separate disposable
+runner containing the roster migration. Historical recovery requires its
+dedicated cluster and runner.
