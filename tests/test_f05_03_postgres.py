@@ -45,6 +45,58 @@ class PostgresIsolationTests(unittest.TestCase):
         """)
         if ready.returncode or ready.stdout.splitlines() != [f"{DATABASE}|127.0.0.1|{CLUSTER}|{system_id}"]:
             raise RuntimeError("BLOCKED: cannot verify the dedicated loopback test cluster identity")
+        # BL-001 and roster fixtures also call this shared cluster check directly.
+        if os.getenv("QISHA_F05_03_TEST") == "1":
+            cls.profile = os.getenv("QISHA_F05_03_PROFILE")
+            cls.verify_profile()
+
+    @classmethod
+    def verify_profile(cls):
+        profiles = {
+            "original": "f|f|f|0|t",
+            "post-006": "t|f|t|3|t",
+            "roster-007": "t|t|t|3|t",
+        }
+        if cls.profile not in profiles:
+            raise RuntimeError("BLOCKED: set QISHA_F05_03_PROFILE to original, post-006 or roster-007")
+        markers = cls.query(ADMIN, """
+            SELECT to_regclass('core.program_create_replay') IS NOT NULL,
+                   to_regclass('core.roster_version') IS NOT NULL,
+                   to_regprocedure('app.lock_program_create_grant()') IS NOT NULL,
+                   (SELECT count(*) FROM pg_attribute
+                    WHERE attrelid = to_regclass('core.program') AND NOT attisdropped
+                      AND attname IN ('title_ar', 'title_en', 'status')),
+                   EXISTS (SELECT FROM pg_trigger WHERE tgrelid = to_regclass('core.job')
+                           AND tgname = 'worker_completion_requires_live_lease'
+                           AND tgenabled IN ('O', 'A') AND tgdeferrable AND tginitdeferred);
+        """)
+        if markers.returncode or markers.stdout.splitlines() != [profiles[cls.profile]]:
+            raise RuntimeError("BLOCKED: F05-03 migration markers do not match the selected profile")
+        # Inspect effective privileges as the real login, including column grants.
+        privileges = cls.query(APP, """
+            SELECT current_user = session_user AND current_user = 'qisha_app',
+                   relrowsecurity AND relforcerowsecurity
+                       AND relowner = 'qisha_f05_03_owner'::regrole,
+                   NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR rolinherit),
+                   NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = actor.oid),
+                   NOT has_table_privilege(relation.oid, 'UPDATE,INSERT,DELETE,TRUNCATE'),
+                   has_table_privilege(relation.oid, 'SELECT'),
+                   coalesce(string_agg(attname::text, ',' ORDER BY attname::text COLLATE "C")
+                       FILTER (WHERE has_column_privilege(relation.oid, attnum, 'UPDATE')), '-'),
+                   coalesce(string_agg(attname::text, ',' ORDER BY attname::text COLLATE "C")
+                       FILTER (WHERE has_column_privilege(relation.oid, attnum, 'INSERT')), '-')
+            FROM pg_class AS relation
+            JOIN pg_attribute ON attrelid = relation.oid AND attnum > 0 AND NOT attisdropped
+            JOIN pg_roles AS actor ON rolname = current_user
+            WHERE relation.oid = 'core.cohort'::regclass
+            GROUP BY relation.oid, actor.oid, rolname, rolsuper, rolbypassrls, rolcreaterole, rolinherit,
+                     rolcreatedb, rolreplication;
+        """)
+        columns = ("cohort_code,program_id,tenant_id|-" if cls.profile == "original"
+                   else "-|cohort_code,declared_versions,id,period,program_id,tenant_id")
+        if privileges.returncode or privileges.stdout.splitlines() != ["t|t|t|t|t|t|" + columns]:
+            raise RuntimeError("BLOCKED: effective qisha_app cohort ACL does not match the F05-03 profile")
+
 
     @classmethod
     def query(cls, role, sql):
@@ -64,11 +116,13 @@ class PostgresIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{role}: {result.stderr}")
         return result.stdout.splitlines()
 
-    def rejected(self, role, sql, sqlstate):
+    def rejected(self, role, sql, sqlstate, *, constraint=None):
         result = self.query(role, sql)
         self.assertEqual(result.returncode, 3, f"{role}: expected SQLSTATE {sqlstate}")
         actual = re.findall(r"\b(?:ERROR|FATAL):\s+([0-9A-Z]{5}):", result.stderr)
         self.assertEqual(actual, [sqlstate], result.stderr)
+        if constraint is not None:
+            self.assertRegex(result.stderr, rf"(?m)^CONSTRAINT NAME:\s+{re.escape(constraint)}$")
         return result.stdout.splitlines()
 
     def require_schema(self):
@@ -107,6 +161,9 @@ class PostgresIsolationTests(unittest.TestCase):
                 """), ["t|t|t|t|t|t"])
 
     def test_reads_and_updates_only_own_row_with_overlapping_ids(self):
+        if self.profile != "original":
+            self.check_post006_isolation()
+            return
         self.seed()
         for tenant, code in ((TENANT_A, "L2-A"), (TENANT_B, "L2-B")):
             with self.subTest(tenant=tenant):
@@ -124,6 +181,9 @@ class PostgresIsolationTests(unittest.TestCase):
         """), [f"{TENANT_A}|L2-A-updated", f"{TENANT_B}|L2-B-updated"])
 
     def test_rejects_writes_with_foreign_tenant_or_program(self):
+        if self.profile != "original":
+            self.check_post006_parentage()
+            return
         self.seed()
         self.rejected(APP, f"""
             BEGIN;
@@ -143,6 +203,9 @@ class PostgresIsolationTests(unittest.TestCase):
         """), [f"{TENANT_A}|L2-A", f"{TENANT_B}|L2-B"])
 
     def test_reusing_one_connection_requires_a_new_binding_after_commit_and_rollback(self):
+        if self.profile != "original":
+            self.check_post006_rebinding()
+            return
         self.seed()
         self.assertEqual(self.rows(APP, f"""
             BEGIN;
@@ -162,6 +225,87 @@ class PostgresIsolationTests(unittest.TestCase):
             SELECT 'after rollback', count(*) FROM core.cohort;
             COMMIT;
         """), ["L2-A", "after commit|0", "unbound writes|0", "L2-B", "after rollback|0"])
+
+    def assert_original_cohort_labels(self):
+        self.assertEqual(self.rows(ADMIN, f"""
+            SELECT tenant_id, cohort_code FROM core.cohort
+            WHERE id = '{COHORT}' ORDER BY tenant_id;
+        """), [f"{TENANT_A}|L2-A", f"{TENANT_B}|L2-B"])
+
+    def check_post006_isolation(self):
+        self.seed()
+        for tenant, code in ((TENANT_A, "L2-A"), (TENANT_B, "L2-B")):
+            with self.subTest(tenant=tenant):
+                self.assertEqual(self.rows(APP, f"""
+                    BEGIN;
+                    {self.bind(tenant)}
+                    SELECT tenant_id, cohort_code FROM core.cohort WHERE id = '{COHORT}';
+                    COMMIT;
+                """), [f"{tenant}|{code}"])
+                self.rejected(APP, f"""
+                    BEGIN;
+                    {self.bind(tenant)}
+                    UPDATE core.cohort SET cohort_code = '{code}-updated' WHERE id = '{COHORT}';
+                    COMMIT;
+                """, "42501")
+        self.assert_original_cohort_labels()
+
+    def check_post006_parentage(self):
+        self.seed()
+        for column, value in (("tenant_id", TENANT_B), ("program_id", FOREIGN_PROGRAM)):
+            with self.subTest(column=column):
+                self.rejected(APP, f"""
+                    BEGIN;
+                    {self.bind(TENANT_A)}
+                    UPDATE core.cohort SET {column} = '{value}' WHERE id = '{COHORT}';
+                    COMMIT;
+                """, "42501")
+        # Admin fixture DML reaches the real FK without the application INSERT
+        # trigger's evidence checks. No role permissions or constraints are altered.
+        self.assertEqual(self.rows(ADMIN, f"""
+            BEGIN;
+            SELECT tenant_id FROM core.program WHERE id = '{FOREIGN_PROGRAM}';
+            INSERT INTO core.cohort (tenant_id, id, program_id, cohort_code, period)
+            VALUES ('{TENANT_B}', '{FOREIGN_PROGRAM}', '{FOREIGN_PROGRAM}', 'L2-FK-control',
+                    '[2030-01-01,2030-02-01)') RETURNING tenant_id;
+            ROLLBACK;
+        """), [TENANT_B, TENANT_B])
+        self.rejected(ADMIN, f"""
+            BEGIN;
+            INSERT INTO core.cohort (tenant_id, id, program_id, cohort_code, period)
+            VALUES ('{TENANT_A}', '{FOREIGN_PROGRAM}', '{FOREIGN_PROGRAM}', 'L2-FK-control',
+                    '[2030-01-01,2030-02-01)');
+            ROLLBACK;
+        """, "23503", constraint="cohort_tenant_id_program_id_fkey")
+        self.assert_original_cohort_labels()
+
+    def check_post006_rebinding(self):
+        self.seed()
+        # Continue after exactly one expected error on the same psql connection.
+        # Roll back its failed transaction before rebinding.
+        result = self.query(APP, rf"""
+            BEGIN;
+            {self.bind(TENANT_A)}
+            SELECT cohort_code FROM core.cohort WHERE id = '{COHORT}';
+            COMMIT;
+            BEGIN;
+            SELECT 'after commit', count(*) FROM core.cohort;
+            \set ON_ERROR_STOP off
+            UPDATE core.cohort SET cohort_code = 'L2-unbound-write' WHERE id = '{COHORT}';
+            \set ON_ERROR_STOP on
+            ROLLBACK;
+            BEGIN;
+            {self.bind(TENANT_B)}
+            SELECT cohort_code FROM core.cohort WHERE id = '{COHORT}';
+            ROLLBACK;
+            BEGIN;
+            SELECT 'after rollback', count(*) FROM core.cohort;
+            COMMIT;
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(re.findall(r"\b(?:ERROR|FATAL):\s+([0-9A-Z]{5}):", result.stderr), ["42501"])
+        self.assertEqual(result.stdout.splitlines(), ["L2-A", "after commit|0", "L2-B", "after rollback|0"])
+        self.assert_original_cohort_labels()
 
     def test_worker_commits_effect_and_completion_under_a_live_lease(self):
         self.check_worker_completion(expire=False)
