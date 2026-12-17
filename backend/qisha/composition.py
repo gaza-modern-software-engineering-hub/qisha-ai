@@ -1,6 +1,13 @@
-"""Composition for local QISHA fixtures."""
+"""Composition for local QISHA fixtures and the integrated L2 authority profile."""
 
-from qisha.modules.m03.ports import create_sqlite_program_store
+from dataclasses import dataclass
+from typing import Callable
+
+from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
+from qisha.modules.m02.ports import (
+    create_postgres_account_state_handler, create_postgres_governance_handler, create_postgres_teach_results_handler,
+)
+from qisha.modules.m03.ports import create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -10,3 +17,37 @@ def create_local_program_store(directory, *, checkpoint=None):
     return create_sqlite_program_store(
         directory, initialize_audit=initialize, run_audited=run, checkpoint=resolve_checkpoint,
     )
+
+
+@dataclass(frozen=True)
+class PostgresAuthorityProfile:
+    sessions: object
+    governance: Callable
+    account_state: Callable
+    staff: Callable
+    teach_results: Callable
+
+
+def create_postgres_authority_profile(*, application_dsn, resolve_db_proof, open_application, open_credential,
+                                      session_policy, authenticate, reauthenticate_identity, verify_factor,
+                                      record_staff_denial, read_run, clock, cursor_key, reason_codes,
+                                      account_request_lifetime):
+    """Bind participating normal operations exclusively to the durable stores.
+
+    The two transaction factories use the same disposable cluster, trusted
+    tenant proof issuer, and separate runtime and credential logins.
+    """
+    open_application = check_postgres_authority_binding(open_application, application_dsn, "qisha_app")
+    open_credential = check_postgres_authority_binding(open_credential, application_dsn, "qisha_int001_m01")
+    sessions = create_postgres_session_service(policy=session_policy, open_application=open_application,
+        open_credential=open_credential, authenticate=authenticate, reauthenticate_identity=reauthenticate_identity,
+        verify_factor=verify_factor)
+    governance = create_postgres_governance_handler(open_application=open_application, session_policy=session_policy,
+        cursor_key=cursor_key, reason_codes=reason_codes, sessions=sessions)
+    account_state = create_postgres_account_state_handler(open_application=open_application, session_policy=session_policy,
+        reason_codes=reason_codes, request_lifetime=account_request_lifetime)
+    staff = create_postgres_staff_routes(application_dsn=application_dsn, resolve_db_proof=resolve_db_proof,
+        session_policy=session_policy, record_denial=record_staff_denial, clock=clock, cursor_key=cursor_key)
+    teach = create_postgres_teach_results_handler(open_application=open_application, read_run=read_run,
+        staff_reader=create_postgres_staff_reader)
+    return PostgresAuthorityProfile(sessions, governance, account_state, staff, teach)
