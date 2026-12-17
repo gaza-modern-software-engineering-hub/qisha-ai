@@ -115,6 +115,42 @@ CREATE POLICY session_authority_event_insert ON audit.session_authority_event FO
 CREATE UNIQUE INDEX session_authority_account_decision ON audit.session_authority_event (tenant_id, authorization_ref)
     WHERE authorization_ref IS NOT NULL;
 
+-- The credential boundary records a sanitized failed attempt even when no
+-- account or active session can be established. No caller-provided detail.
+CREATE TABLE audit.authentication_failure_event (
+    tenant_id uuid NOT NULL REFERENCES core.tenant(id),
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    subject_id uuid,
+    event_type text NOT NULL,
+    reason_code text NOT NULL,
+    outcome text NOT NULL DEFAULT 'failed' CHECK (outcome = 'failed'),
+    PRIMARY KEY (tenant_id,id),
+    FOREIGN KEY (tenant_id,subject_id) REFERENCES core.user_account(tenant_id,id),
+    CHECK ((event_type = 'auth.login.failed' AND subject_id IS NULL AND reason_code IN
+                ('invalid_credentials','csrf_rejected','pre_session_invalid','mfa_policy_denied'))
+        OR (event_type = 'auth.mfa.failed' AND reason_code IN ('csrf_rejected','role_invalid','mfa_rejected'))
+        OR (event_type = 'auth.reauth.failed' AND reason_code IN
+                ('csrf_rejected','role_invalid','mfa_rejected','reauth_rejected')))
+);
+ALTER TABLE audit.authentication_failure_event ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit.authentication_failure_event FORCE ROW LEVEL SECURITY;
+CREATE POLICY authentication_failure_append ON audit.authentication_failure_event
+    FOR INSERT TO qisha_f05_03_owner WITH CHECK (true);
+
+CREATE FUNCTION app.int001_m01_record_auth_failure(event_type text, reason_code text, subject uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE tenant uuid := app.current_tenant();
+BEGIN
+    IF tenant IS NULL THEN RETURN false; END IF;
+    INSERT INTO audit.authentication_failure_event (tenant_id,event_type,reason_code,subject_id)
+        VALUES (tenant,event_type,reason_code,subject);
+    RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION app.int001_m01_record_auth_failure(text,text,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.int001_m01_record_auth_failure(text,text,uuid) TO qisha_int001_m01;
+
 CREATE FUNCTION int001_private.lock_m01_tenant() RETURNS uuid
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE tenant uuid := app.current_tenant();

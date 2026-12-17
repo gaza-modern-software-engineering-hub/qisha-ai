@@ -131,12 +131,19 @@ class AuthorityFoundationTests(unittest.TestCase):
                 VALUES (%s, %s, %s, 'Trainer', %s, %s, %s,
                     tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
             """, (self.tenant, uuid4(), self.user, self.program, self.cohort, self.group, self.requester, self.reviewer, uuid4()))
+        marker = "synthetic-invalid-auth-material"
+        bad_pre = factory().issue_pre_session()
+        bad_login = factory().sign_in(pre_session_id=bad_pre.identifier, handle="l2-user",
+                                      password=marker, proof=proof(bad_pre))
+        self.assertEqual(bad_login.reason_code.value, "invalid_credentials")
         pre = factory().issue_pre_session()
         login = factory().sign_in(pre_session_id=pre.identifier, handle="l2-user", password=SYNTHETIC_LOGIN_PROOF, proof=proof(pre))
         self.assertIs(login.status, SessionStatus.MFA_PENDING)
         self.assertIsNone(factory().current(login.session.identifier, allow_scoped=True))
         self.assertIs(factory().sign_in(pre_session_id=pre.identifier, handle="l2-user", password=SYNTHETIC_LOGIN_PROOF,
                                       proof=proof(pre)).status, SessionStatus.UNAUTHENTICATED)
+        self.assertEqual(factory().complete_mfa(login.session.identifier, marker,
+                                               proof(login.session)).reason_code.value, "mfa_rejected")
         active = factory().complete_mfa(login.session.identifier, "l2-factor", proof(login.session))
         self.assertIs(active.status, SessionStatus.ACTIVE)
         current = factory().current(active.session.identifier, allow_scoped=True)
@@ -147,6 +154,20 @@ class AuthorityFoundationTests(unittest.TestCase):
         self.assertIsNone(factory().current(active.session.identifier, allow_scoped=True))
         self.assertIs(factory().switch_role(trainer.session.identifier, Role.TRAINING_MANAGER, proof(trainer.session)).status,
                       SessionStatus.REAUTH_REQUIRED)
+        self.assertEqual(factory().reauthenticate(trainer.session.identifier, marker,
+                                                 proof(trainer.session)).reason_code.value, "reauth_rejected")
+        with self.subTest(finding="REV28-04"), self.connect() as sql:
+            failures = sql.execute(
+                "SELECT event_type, reason_code, subject_id, to_jsonb(e)::text FROM audit.authentication_failure_event AS e "
+                "WHERE tenant_id=%s ORDER BY occurred_at", (self.tenant,)).fetchall()
+            self.assertEqual([(kind, reason) for kind, reason, _, _ in failures], [
+                ("auth.login.failed", "invalid_credentials"), ("auth.login.failed", "pre_session_invalid"),
+                ("auth.mfa.failed", "mfa_rejected"), ("auth.reauth.failed", "reauth_rejected"),
+            ])
+            self.assertEqual([subject for _, _, subject, _ in failures], [None, None, self.user, self.user])
+            for _, _, _, payload in failures:
+                for private in (marker, SYNTHETIC_LOGIN_PROOF, login.session.identifier, login.session.csrf_token):
+                    self.assertNotIn(private, payload)
         stepped = factory().reauthenticate(trainer.session.identifier, SYNTHETIC_LOGIN_PROOF, proof(trainer.session), factor_proof="l2-factor")
         self.assertIs(stepped.status, SessionStatus.ACTIVE)
         manager = factory().switch_role(stepped.session.identifier, Role.TRAINING_MANAGER, proof(stepped.session))
@@ -266,9 +287,10 @@ class AuthorityFoundationTests(unittest.TestCase):
                 VALUES (%s,%s,%s,%s,%s,'reviewer',tstzrange(%s,NULL))
             """, (self.tenant, uuid4(), expert, self.program, self.cohort, starts))
             sql.execute("""
-                INSERT INTO gov.independent_delegation VALUES (%s,%s,%s,%s,%s,1,
-                    tstzrange(%s,clock_timestamp() + interval '10 minutes'),NULL,%s,true,true,true)
-            """, (self.tenant, delegation, expert, self.reviewer, self.cohort, starts, uuid4()))
+                INSERT INTO gov.independent_delegation (tenant_id,id,expert_id,delegated_by,scope_ref,
+                    auth_epoch,validity,approval_ref,may_approve,may_revoke,may_decide_account,program_id,cohort_id)
+                VALUES (%s,%s,%s,%s,%s,1,tstzrange(%s,clock_timestamp() + interval '10 minutes'),%s,true,true,true,%s,%s)
+            """, (self.tenant, delegation, expert, self.reviewer, self.cohort, starts, uuid4(), self.program, self.cohort))
             sql.execute("UPDATE core.user_account SET program_id = %s, cohort_id = %s WHERE (tenant_id,id) = (%s,%s)",
                         (self.program, self.cohort, self.tenant, self.user))
 
@@ -416,13 +438,57 @@ class AuthorityFoundationTests(unittest.TestCase):
         with self.connect() as sql:
             self.assertEqual(sql.execute("SELECT count(*) FROM audit.teach_result_view WHERE (tenant_id,run_id)=(%s,%s)",
                                          (self.tenant, run_id)).fetchone()[0], 1)
+        with self.subTest(finding="REV28-02"):
+            reviewer_headers = headers(expert_session.identifier, expert_session.csrf_token)
+            self.assertEqual(handler("GET", grant_path, reviewer_headers)[0], 200)
+            with self.connect() as sql:
+                sql.execute("UPDATE gov.independent_delegation SET revoked_at=clock_timestamp() WHERE (tenant_id,id)=(%s,%s)",
+                            (self.tenant, delegation))
+            try:
+                self.assertEqual(handler("GET", "/api/v1/grants", reviewer_headers)[2]["data"], [])
+                self.assertEqual(handler("GET", grant_path, reviewer_headers)[0], 404)
+            finally:
+                with self.connect() as sql:
+                    sql.execute("UPDATE gov.independent_delegation SET revoked_at=NULL WHERE (tenant_id,id)=(%s,%s)",
+                                (self.tenant, delegation))
+            # Same requester, now explicitly switched to ExpertApprover.
+            with self.connect() as sql:
+                requester = sql.execute("SELECT user_id FROM core.session WHERE token_sha256=%s",
+                                        (sha256(admin.encode()).digest(),)).fetchone()[0]
+                sql.execute("""
+                    INSERT INTO gov.role_assignment (tenant_id,id,user_id,role,program_id,cohort_id,
+                        validity,requested_by,approved_by,audit_ref)
+                    VALUES (%s,%s,%s,'ExpertApprover',%s,%s,tstzrange(%s,NULL),%s,%s,%s)
+                """, (self.tenant, uuid4(), requester, self.program, self.cohort, starts, self.user, self.reviewer, uuid4()))
+            admin_service, admin_session = sign_in(Identity(str(self.tenant), str(requester), Role.ORG_ADMIN, 1))
+            from qisha.modules.m01.contracts import RequestProof
+            switched = admin_service.switch_role(admin_session.identifier, Role.EXPERT_APPROVER,
+                RequestProof(admin_session.csrf_token, ORIGIN, None, "same-origin"))
+            self.assertEqual(switched.status.value, "active")
+            switched_headers = headers(switched.session.identifier, switched.session.csrf_token)
+            self.assertEqual(handler("GET", "/api/v1/grants", switched_headers)[2]["data"], [])
+            self.assertEqual(handler("GET", grant_path, switched_headers)[0], 404)
+            self.assertEqual(handler("GET", grant_path, admin_headers)[0], 200)
+            self.assertEqual(handler("GET", grant_path, trainer_headers)[0], 200)
+
+        with self.subTest(finding="REV28-01"):
+            with self.connect() as sql:
+                # A cohort UUID may also be a valid group UUID.
+                sql.execute("INSERT INTO core.cohort_group (tenant_id,program_id,cohort_id,id) "
+                            "VALUES (%s,%s,%s,%s)",
+                            (self.tenant, self.program, self.cohort, self.cohort))
+            _, _, collision = handler("POST", "/api/v1/grants", headers(admin, admin_csrf),
+                {**grant_input, "scope": {**scope, "group_id": str(self.cohort)}})
+            self.assertEqual(collision["state"], "PENDING_APPROVER")
         # The approved exact delegation requires a current cohort reviewer duty.
         group_delegation = uuid4()
         with self.connect() as sql:
             sql.execute("""
-                INSERT INTO gov.independent_delegation VALUES (%s,%s,%s,%s,%s,1,
-                    tstzrange(%s,clock_timestamp() + interval '10 minutes'),NULL,%s,true,true,false)
-            """, (self.tenant, group_delegation, expert, self.reviewer, self.group, starts, uuid4()))
+                INSERT INTO gov.independent_delegation (tenant_id,id,expert_id,delegated_by,scope_ref,
+                    auth_epoch,validity,approval_ref,may_approve,may_revoke,program_id,cohort_id,group_id)
+                VALUES (%s,%s,%s,%s,%s,1,tstzrange(%s,clock_timestamp() + interval '10 minutes'),%s,true,true,%s,%s,%s)
+            """, (self.tenant, group_delegation, expert, self.reviewer, self.group, starts, uuid4(),
+                  self.program, self.cohort, self.group))
         status, _, group_grant = handler("POST", "/api/v1/grants", headers(admin, admin_csrf),
             {**grant_input, "scope": {**scope, "group_id": str(self.group)}})
         self.assertEqual(status, 201, group_grant)
@@ -432,7 +498,7 @@ class AuthorityFoundationTests(unittest.TestCase):
         # Every negative probe rolls back its synthetic authority change.
         changes = (
             ("UPDATE gov.authority_request SET requester_id=%s WHERE id=%s", (expert, group_grant["id"])),
-            ("UPDATE gov.independent_delegation SET scope_ref=%s WHERE id=%s", (self.other_group, group_delegation)),
+            ("UPDATE gov.independent_delegation SET group_id=%s WHERE id=%s", (self.other_group, group_delegation)),
             ("UPDATE gov.independent_delegation SET revoked_at=clock_timestamp() WHERE id=%s", (group_delegation,)),
             ("UPDATE gov.independent_delegation SET validity=tstzrange(lower(validity),clock_timestamp()-interval '1 second') WHERE id=%s", (group_delegation,)),
             ("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),revocation_reason='admin_revoke' WHERE tenant_id=%s AND user_id=%s", (self.tenant, expert)),
@@ -474,26 +540,67 @@ class AuthorityFoundationTests(unittest.TestCase):
         institution = InstitutionalDelegationService(trainer_service.open_credential, capability)
         facts = dict(expert=str(expert),program=str(self.program),cohort=str(self.cohort),
                      valid_from=starts,valid_until=starts+timedelta(minutes=5))
-        self.assertIsNone(InstitutionalDelegationService(trainer_service.open_credential,"invalid-capability"*3).issue(**facts))
-        self.assertIsNone(institution.issue(**{**facts,"expert":str(self.reviewer)}))
-        self.assertIsNone(institution.issue(**{**facts,"cohort":str(uuid4())}))
-        self.assertIsNone(institution.issue(**{**facts,"valid_until":starts}))
+        self.assertIsNone(InstitutionalDelegationService(trainer_service.open_credential,"invalid-capability"*3).issue(issuance_key=uuid4(), **facts))
+        self.assertIsNone(institution.issue(issuance_key=uuid4(), **{**facts,"expert":str(self.reviewer)}))
+        self.assertIsNone(institution.issue(issuance_key=uuid4(), **{**facts,"cohort":str(uuid4())}))
+        self.assertIsNone(institution.issue(issuance_key=uuid4(), **{**facts,"valid_until":starts}))
         with self.connect() as sql:
             sql.execute("""
                 UPDATE int001_private.institutional_capability
                     SET validity=tstzrange(lower(validity),clock_timestamp()-interval '1 second')
                 WHERE token_sha256=%s
             """,(sha256(capability.encode()).digest(),))
-        self.assertIsNone(institution.issue(**facts))
+        self.assertIsNone(institution.issue(issuance_key=uuid4(), **facts))
         with self.connect() as sql:
             sql.execute("""
                 UPDATE int001_private.institutional_capability
                     SET validity=tstzrange(lower(validity),clock_timestamp()+interval '20 minutes')
                 WHERE token_sha256=%s
             """,(sha256(capability.encode()).digest(),))
-        issued = institution.issue(**facts)
+        with self.subTest(finding="REV28-03"):
+            from psycopg import OperationalError
+
+            @contextmanager
+            def lost_ack():
+                with trainer_service.open_credential() as sql:
+                    yield sql
+                raise OperationalError("Synthetic lost acknowledgement after commit")
+
+            issue_key = uuid4()
+            uncertain = InstitutionalDelegationService(lost_ack, capability)
+            with self.assertRaises(OperationalError):
+                uncertain.issue(issuance_key=issue_key, **facts)
+            reconciled = institution.issue(issuance_key=issue_key, **facts)
+            self.assertIsNotNone(reconciled)
+            self.assertIsNone(institution.issue(issuance_key=issue_key, **{**facts, "may_revoke": False}))
+            self.assertTrue(institution.withdraw(reconciled))
+            self.assertIsNone(institution.issue(issuance_key=issue_key, **facts))
+
+            concurrent_key = uuid4()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                attempts = [pool.submit(institution.issue, issuance_key=concurrent_key, **facts) for _ in range(2)]
+                first, second = (attempt.result(timeout=6) for attempt in attempts)
+            self.assertIsNotNone(first)
+            self.assertEqual(first, second)
+            self.assertTrue(institution.withdraw(first))
+            self.assertIsNone(institution.issue(issuance_key=concurrent_key, **facts))
+            with self.connect() as sql:
+                ids = (reconciled, first)
+                self.assertEqual(sql.execute("""
+                    SELECT count(*) FROM int001_private.institutional_issuance_receipt
+                    WHERE tenant_id=%s AND delegation_id IN (%s,%s)
+                """, (self.tenant, *ids)).fetchone()[0], 2)
+                self.assertEqual(sql.execute("""
+                    SELECT action,count(*) FROM audit.institutional_delegation_event
+                    WHERE tenant_id=%s AND delegation_id IN (%s,%s) GROUP BY action ORDER BY action
+                """, (self.tenant, *ids)).fetchall(), [("issued", 2), ("withdrawn", 2)])
+                self.assertEqual(sql.execute("""
+                    SELECT count(*) FROM gov.independent_delegation
+                    WHERE tenant_id=%s AND institutional_evidence IS NOT NULL AND revoked_at IS NULL
+                """, (self.tenant,)).fetchone()[0], 0)
+        issued = institution.issue(issuance_key=uuid4(), **facts)
         self.assertIsNotNone(issued)
-        exact = institution.issue(**facts,group=str(self.group))
+        exact = institution.issue(issuance_key=uuid4(), **facts,group=str(self.group))
         self.assertIsNotNone(exact)
         self.assertTrue(institution.withdraw(exact))
         self.assertFalse(institution.withdraw(exact))
@@ -518,7 +625,7 @@ class AuthorityFoundationTests(unittest.TestCase):
                 self.assertTrue(withdrawing.result(timeout=6))
         decide(descendant_path,"approve",f'"{descendant["id"]}:1:awaiting_decision"',expected=404)
         # Writer-first withdrawal holds the same fence before publication.
-        issued=institution.issue(**facts)
+        issued=institution.issue(issuance_key=uuid4(), **facts)
         ready, release=Queue(maxsize=1),Event()
 
         @contextmanager
@@ -546,7 +653,7 @@ class AuthorityFoundationTests(unittest.TestCase):
         with self.connect() as sql:
             rows=sql.execute("SELECT evidence_sha256,action FROM audit.institutional_delegation_event WHERE tenant_id=%s",
                              (self.tenant,)).fetchall()
-            self.assertEqual(len(rows),6)
+            self.assertEqual(len(rows),10)
             self.assertTrue(all(bytes(row[0])==sha256(evidence).digest() for row in rows))
 
         _, revoked_role = decide(role_path, "revoke", role_headers["ETag"])
@@ -628,7 +735,8 @@ class AuthorityFoundationTests(unittest.TestCase):
                   "gov.independent_delegation", "gov.authority_request", "gov.account_state_request",
                   "audit.int001_authority_denial", "audit.session_authority_event",
                   "audit.account_authority_event", "audit.governance_authority_event", "audit.teach_result_view")
-        tables += ("int001_private.institutional_capability", "audit.institutional_delegation_event")
+        tables += ("int001_private.institutional_capability", "audit.institutional_delegation_event",
+                   "int001_private.institutional_issuance_receipt", "audit.authentication_failure_event")
         with self.connect() as sql:
             for table in tables:
                 self.assertEqual(sql.execute("""

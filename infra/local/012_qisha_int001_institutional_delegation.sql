@@ -40,7 +40,27 @@ CREATE TRIGGER authority_fence BEFORE INSERT OR UPDATE OR DELETE ON int001_priva
 ALTER TABLE gov.independent_delegation
     ADD FOREIGN KEY (tenant_id,program_id,cohort_id) REFERENCES core.cohort(tenant_id,program_id,id),
     ADD FOREIGN KEY (tenant_id,program_id,cohort_id,group_id) REFERENCES core.cohort_group(tenant_id,program_id,cohort_id,id),
-    ADD CHECK (NOT covers_descendants OR (cohort_id IS NOT NULL AND group_id IS NULL AND institutional_evidence IS NOT NULL));
+    ADD CHECK (NOT covers_descendants OR (cohort_id IS NOT NULL AND group_id IS NULL AND institutional_evidence IS NOT NULL)),
+    ADD CHECK (institutional_evidence IS NULL OR (program_id IS NOT NULL AND cohort_id IS NOT NULL
+        AND scope_ref IS NOT DISTINCT FROM coalesce(group_id,cohort_id)));
+
+CREATE TABLE int001_private.institutional_issuance_receipt (
+    tenant_id uuid NOT NULL,
+    issuer_id uuid NOT NULL,
+    issuance_key uuid NOT NULL,
+    payload_sha256 bytea NOT NULL CHECK (octet_length(payload_sha256)=32),
+    delegation_id uuid NOT NULL,
+    PRIMARY KEY (tenant_id,issuer_id,issuance_key),
+    UNIQUE (tenant_id,delegation_id),
+    FOREIGN KEY (tenant_id,issuer_id) REFERENCES core.user_account(tenant_id,id),
+    FOREIGN KEY (tenant_id,delegation_id) REFERENCES gov.independent_delegation(tenant_id,id)
+);
+ALTER TABLE int001_private.institutional_issuance_receipt ENABLE ROW LEVEL SECURITY;
+ALTER TABLE int001_private.institutional_issuance_receipt FORCE ROW LEVEL SECURITY;
+CREATE POLICY institutional_receipt_read ON int001_private.institutional_issuance_receipt
+    FOR SELECT TO qisha_f05_03_owner USING (true);
+CREATE POLICY institutional_receipt_append ON int001_private.institutional_issuance_receipt
+    FOR INSERT TO qisha_f05_03_owner WITH CHECK (true);
 
 CREATE TABLE audit.institutional_delegation_event (
     tenant_id uuid NOT NULL,
@@ -59,7 +79,7 @@ ALTER TABLE audit.institutional_delegation_event ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit.institutional_delegation_event FORCE ROW LEVEL SECURITY;
 CREATE POLICY institutional_event_append ON audit.institutional_delegation_event FOR INSERT TO qisha_f05_03_owner WITH CHECK(true);
 
-CREATE FUNCTION app.int001_institutional_delegation(capability text, target uuid, expert uuid, program uuid,
+CREATE FUNCTION app.int001_institutional_delegation(capability text, operation_ref uuid, expert uuid, program uuid,
     cohort uuid, exact_group uuid, begins timestamptz, ends timestamptz, approve boolean, revoke boolean,
     withdraw boolean, reason text) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -69,15 +89,19 @@ DECLARE checked_at timestamptz := clock_timestamp();
 DECLARE epoch bigint;
 DECLARE delegation gov.independent_delegation;
 DECLARE event_id uuid := gen_random_uuid();
+DECLARE target uuid;
+DECLARE payload_digest bytea;
+DECLARE prior int001_private.institutional_issuance_receipt;
 BEGIN
     IF tenant IS NULL OR capability IS NULL OR char_length(capability) NOT BETWEEN 32 AND 256
-       OR target IS NULL OR withdraw IS NULL OR reason IS NULL OR reason !~ '^[a-z][a-z0-9_]{0,79}$' THEN RETURN NULL; END IF;
+       OR operation_ref IS NULL OR withdraw IS NULL OR reason IS NULL OR reason !~ '^[a-z][a-z0-9_]{0,79}$' THEN RETURN NULL; END IF;
     SELECT * INTO authority FROM int001_private.institutional_capability AS c
         WHERE (c.tenant_id,c.token_sha256)=(tenant,sha256(convert_to(capability,'UTF8')))
           AND c.revoked_at IS NULL AND c.validity @> checked_at;
     IF NOT FOUND OR NOT EXISTS (SELECT 1 FROM core.user_account AS u
         WHERE (u.tenant_id,u.id)=(tenant,authority.issuer_id) AND u.active) THEN RETURN NULL; END IF;
     IF withdraw THEN
+        target := operation_ref;
         SELECT * INTO delegation FROM gov.independent_delegation AS d WHERE (d.tenant_id,d.id)=(tenant,target);
         IF NOT FOUND OR delegation.institutional_evidence IS NULL OR delegation.revoked_at IS NOT NULL
             OR (delegation.program_id,delegation.cohort_id) IS DISTINCT FROM (authority.program_id,authority.cohort_id)
@@ -102,10 +126,27 @@ BEGIN
             OR NOT EXISTS(SELECT 1 FROM core.staff_assignment AS a
               WHERE (a.tenant_id,a.user_id,a.program_id,a.cohort_id,a.duty)=(tenant,expert,program,cohort,'reviewer')
                 AND a.group_id IS NULL AND a.revoked_at IS NULL AND a.validity @> checked_at) THEN RETURN NULL; END IF;
+        -- The capability authenticates a current issuer, and the tenant fence
+        -- orders this receipt lookup with issuance and withdrawal.
+        payload_digest := sha256(convert_to(jsonb_build_array(program,cohort,exact_group,expert,
+            extract(epoch FROM begins),extract(epoch FROM ends),approve,revoke,reason)::text,'UTF8'));
+        SELECT * INTO prior FROM int001_private.institutional_issuance_receipt AS r
+            WHERE (r.tenant_id,r.issuer_id,r.issuance_key)=(tenant,authority.issuer_id,operation_ref);
+        IF FOUND THEN
+            IF prior.payload_sha256 <> payload_digest THEN RETURN NULL; END IF;
+            SELECT * INTO delegation FROM gov.independent_delegation AS d
+                WHERE (d.tenant_id,d.id)=(tenant,prior.delegation_id)
+                  AND d.revoked_at IS NULL AND d.validity @> checked_at AND d.auth_epoch=epoch;
+            IF NOT FOUND THEN RETURN NULL; END IF;
+            RETURN delegation.id;
+        END IF;
+        target := gen_random_uuid();
         INSERT INTO gov.independent_delegation(tenant_id,id,expert_id,delegated_by,scope_ref,auth_epoch,validity,
             approval_ref,may_approve,may_revoke,program_id,cohort_id,group_id,covers_descendants,institutional_evidence)
             VALUES(tenant,target,expert,authority.issuer_id,coalesce(exact_group,cohort),epoch,tstzrange(begins,ends),
                 event_id,approve,revoke,program,cohort,exact_group,exact_group IS NULL,authority.evidence_sha256);
+        INSERT INTO int001_private.institutional_issuance_receipt
+            VALUES(tenant,authority.issuer_id,operation_ref,payload_digest,target);
     END IF;
     INSERT INTO audit.institutional_delegation_event VALUES(tenant,event_id,target,authority.issuer_id,
         authority.evidence_sha256,CASE WHEN withdraw THEN 'withdrawn' ELSE 'issued' END,reason,checked_at);

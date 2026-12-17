@@ -81,31 +81,42 @@ class PostgresSessionService:
                 raise OSError("Pre-session issuance unavailable")
         return issued
 
+    def _record_failed_attempt(self, event_type, reason, status=SessionStatus.UNAUTHENTICATED, *, subject=None):
+        try:
+            with self.open_credential() as sql:
+                recorded, = _query(sql, "SELECT app.int001_m01_record_auth_failure(%s,%s,%s)",
+                                   (event_type, reason.value, subject))
+            if not recorded:
+                return _failure(AuthReasonCode.AUDIT_UNAVAILABLE)
+        except (psycopg.Error, OSError):
+            return _failure(AuthReasonCode.AUDIT_UNAVAILABLE)
+        return _failure(reason, status)
+
     def sign_in(self, *, pre_session_id, handle, password, proof):
         if not _identified(pre_session_id) or len(pre_session_id) > 256:
-            return _failure(AuthReasonCode.PRE_SESSION_INVALID)
+            return self._record_failed_attempt("auth.login.failed", AuthReasonCode.PRE_SESSION_INVALID)
         token = self._csrf(proof)
         if token is None:
-            return _failure(AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
+            return self._record_failed_attempt("auth.login.failed", AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
         try:
             with self.open_credential() as sql:
                 consumed, = _query(sql, "SELECT app.int001_m01_consume_pre_session(%s,%s)",
                                     (_digest(pre_session_id), _digest(token)))
             if consumed == "csrf_rejected":
-                return _failure(AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
             if consumed != "consumed":
-                return _failure(AuthReasonCode.PRE_SESSION_INVALID)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.PRE_SESSION_INVALID)
             try:
                 identity = self.authenticate(handle, password)
             except CancelledError:
                 raise
             except Exception:
-                return _failure(AuthReasonCode.INVALID_CREDENTIALS)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.INVALID_CREDENTIALS)
             if not isinstance(identity, Identity):
-                return _failure(AuthReasonCode.INVALID_CREDENTIALS)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.INVALID_CREDENTIALS)
             pending = identity.role in SENSITIVE_ROLES
             if pending and self.policy.mfa_option is MfaOption.DISABLED:
-                return _failure(AuthReasonCode.MFA_POLICY_DENIED)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.MFA_POLICY_DENIED)
             issued = self._new_session()
             with self.open_credential() as sql:
                 db_id, = _query(sql, "SELECT app.int001_m01_issue(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -113,40 +124,42 @@ class PostgresSessionService:
                                  _digest(issued.identifier), _digest(issued.csrf_token), self.policy.idle_lifetime,
                                  self.policy.absolute_lifetime, pending))
             if db_id is None:
-                return _failure(AuthReasonCode.INVALID_CREDENTIALS)
+                return self._record_failed_attempt("auth.login.failed", AuthReasonCode.INVALID_CREDENTIALS)
             return AuthenticationResult(SessionStatus.MFA_PENDING if pending else SessionStatus.ACTIVE,
                                         session=issued, identity=identity)
         except (psycopg.Error, OSError):
             return _failure(AuthReasonCode.AUDIT_UNAVAILABLE)
 
     def _transition(self, identifier, proof, *, pending, password=None, factor_proof=None):
+        event_type = "auth.mfa.failed" if pending else "auth.reauth.failed"
         token = self._csrf(proof)
         if token is None:
-            return _failure(AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
+            return self._record_failed_attempt(event_type, AuthReasonCode.CSRF_REJECTED, SessionStatus.CSRF_REJECTED)
         if not _identified(identifier) or len(identifier) > 256:
-            return _failure(AuthReasonCode.ROLE_INVALID)
+            return self._record_failed_attempt(event_type, AuthReasonCode.ROLE_INVALID)
         proof_digests = _digest(identifier), _digest(token)
         try:
             with self.open_credential() as sql:
                 row = _query(sql, "SELECT * FROM app.int001_m01_verify_target(%s,%s,%s)", (*proof_digests, pending))
             if row is None:
-                return _failure(AuthReasonCode.ROLE_INVALID)
+                return self._record_failed_attempt(event_type, AuthReasonCode.ROLE_INVALID)
             tenant, session, subject, epoch, role = row
             identity = Identity(str(tenant), str(subject), Role(role), epoch)
             if not pending and not _verified(self.reauthenticate_identity, identity, password):
-                return _failure(AuthReasonCode.REAUTH_REJECTED, SessionStatus.REAUTH_REQUIRED)
+                return self._record_failed_attempt(event_type, AuthReasonCode.REAUTH_REJECTED,
+                                                   SessionStatus.REAUTH_REQUIRED, subject=subject)
             needs_factor = pending or identity.role in SENSITIVE_ROLES
             can_verify_factor = self.policy.mfa_option is not MfaOption.DISABLED and factor_proof is not None
             verified_factor = can_verify_factor and _verified(self.verify_factor, identity, self.policy.mfa_option, factor_proof)
             if needs_factor and not verified_factor:
-                return _failure(AuthReasonCode.MFA_REJECTED)
+                return self._record_failed_attempt(event_type, AuthReasonCode.MFA_REJECTED, subject=subject)
             issued = self._new_session()
             with self.open_credential() as sql:
                 rotated, = _query(sql, "SELECT app.int001_m01_rotate(%s,%s,%s,%s,%s,%s,%s,%s)",
                                   (*proof_digests, session, _digest(issued.identifier), _digest(issued.csrf_token),
                                    pending, None if pending else self.policy.reauthentication_window, verified_factor))
             if not rotated:
-                return _failure(AuthReasonCode.ROLE_INVALID)
+                return self._record_failed_attempt(event_type, AuthReasonCode.ROLE_INVALID, subject=subject)
             return AuthenticationResult(SessionStatus.ACTIVE, session=issued, identity=identity)
         except (psycopg.Error, OSError):
             return _failure(AuthReasonCode.AUDIT_UNAVAILABLE)

@@ -128,10 +128,10 @@ RETURNS SETOF uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     WHERE d.tenant_id = request.tenant_id AND u.active AND request.cohort_id IS NOT NULL
       AND d.expert_id NOT IN (request.subject_id, request.requester_id)
       AND d.delegated_by NOT IN (request.subject_id, request.requester_id)
-      AND CASE WHEN request.group_id IS NOT NULL THEN d.scope_ref = request.group_id
-                   OR (d.covers_descendants AND d.institutional_evidence IS NOT NULL
-                       AND (d.program_id,d.cohort_id)=(request.program_id,request.cohort_id))
-               ELSE d.scope_ref IS NULL OR d.scope_ref = request.cohort_id END
+      AND (d.program_id,d.cohort_id)=(request.program_id,request.cohort_id)
+      AND CASE WHEN request.group_id IS NULL THEN d.group_id IS NULL
+               ELSE d.group_id = request.group_id OR (d.group_id IS NULL AND d.covers_descendants
+                                                      AND d.institutional_evidence IS NOT NULL) END
       AND d.revoked_at IS NULL AND d.validity @> checked_at
       AND CASE WHEN for_revoke THEN d.may_revoke ELSE d.may_approve END
       AND r.role = 'ExpertApprover' AND r.revoked_at IS NULL AND r.validity @> checked_at
@@ -400,7 +400,7 @@ BEGIN
           AND (target IS NULL OR target = r.id)
           AND ((actor.active_role = 'OrgAdmin' AND EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id,actor.session_id,NULL,NULL,NULL)))
                OR (EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id,actor.session_id,r.program_id,r.cohort_id,r.group_id))
-                   AND (actor.user_id IN (r.subject_id, r.requester_id)
+                   AND ((actor.user_id = r.subject_id AND (r.kind = 'role' OR actor.active_role = r.role))
                         OR (actor.active_role = 'ExpertApprover' AND actor.fresh_step_up
                             AND EXISTS (SELECT 1 FROM int001_private.reviewers(r, checked_at, false) AS e(id)
                                         WHERE e.id = actor.user_id)))))
