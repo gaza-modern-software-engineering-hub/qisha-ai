@@ -23,3 +23,9 @@ def create_postgres_staff_reader(sql, session_proof):
     from .cohort_staff_postgres import PostgresStaffAssignmentReader
 
     return PostgresStaffAssignmentReader(sql, session_proof)
+
+
+def create_postgres_roster_routes(**bindings):
+    from .roster_postgres import create_postgres_roster_handler
+
+    return create_postgres_roster_handler(**bindings)

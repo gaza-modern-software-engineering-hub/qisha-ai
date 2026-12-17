@@ -5,9 +5,12 @@ from typing import Callable
 
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
-    create_postgres_account_state_handler, create_postgres_governance_handler, create_postgres_teach_results_handler,
+    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_governance_handler,
+    create_postgres_teach_results_handler,
 )
-from qisha.modules.m03.ports import create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store
+from qisha.modules.m03.ports import (
+    create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
+)
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -51,3 +54,13 @@ def create_postgres_authority_profile(*, application_dsn, resolve_db_proof, open
     teach = create_postgres_teach_results_handler(open_application=open_application, read_run=read_run,
         staff_reader=create_postgres_staff_reader)
     return PostgresAuthorityProfile(sessions, governance, account_state, staff, teach)
+
+
+def create_postgres_roster_profile(*, application_dsn, resolve_db_proof, open_application,
+                                  session_policy, record_event, replay_secret, **options):
+    """Compose the L2 roster with the same durable authority as its writers."""
+    open_application = check_postgres_authority_binding(open_application, application_dsn, "qisha_app")
+    access = create_canonical_roster_access(open_session=open_application, reader_factory=create_postgres_staff_reader,
+                                            session_policy=session_policy, record_event=record_event)
+    return create_postgres_roster_routes(access=access, application_dsn=application_dsn,
+        resolve_db_proof=resolve_db_proof, assignment_guard=None, replay_secret=replay_secret, **options)

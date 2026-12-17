@@ -11,6 +11,10 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class RosterAuthorityUnavailable(Exception):
+    """Roster preflight could not verify current authority."""
+
+
 @dataclass(frozen=True)
 class StaffAssignmentView:
     """Minimum tenant-scoped assignment facts used by the policy layer.
@@ -78,3 +82,9 @@ def create_postgres_teach_results_handler(**bindings):
     from .governance_postgres import PostgresTeachResultsHandler
 
     return PostgresTeachResultsHandler(**bindings)
+
+
+def create_canonical_roster_access(**bindings):
+    from .roster_canonical_adapter import CanonicalRosterAccess
+
+    return CanonicalRosterAccess(**bindings)
