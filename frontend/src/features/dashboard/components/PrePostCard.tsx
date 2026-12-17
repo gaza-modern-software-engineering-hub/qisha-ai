@@ -65,10 +65,17 @@ function CohortGroup({ c, i, geom, y }: GroupProps) {
         d={barPath(cx + 1.5, y(c.post), bw, (c.post / 100) * ih, 4)}
         fill="url(#qd-post)"
       />
-      <text x={cx} y={y(c.post) - 8} textAnchor="middle" fontSize={11.5} fontWeight={700} fill="#17213D">
+      <text
+        x={cx}
+        y={y(c.post) - 8}
+        textAnchor="middle"
+        fontSize={11.5}
+        fontWeight={700}
+        fill="var(--color-text)"
+      >
         +{c.change}
       </text>
-      <text x={cx} y={H - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill="#55607E">
+      <text x={cx} y={H - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill="var(--color-muted)">
         {gw > 76 ? `${t('dashboard.cohort')} ` : ''}
         {c.cohort}
       </text>
@@ -97,8 +104,8 @@ function ColumnPairChart({ cohorts }: { cohorts: CohortPoint[] }) {
       <svg width={w} height={H} viewBox={`0 0 ${w} ${H}`} role="img" aria-label={t('dashboard.prepost.alt')}>
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#2F4A99" />
-            <stop offset="1" stopColor="#1F3270" />
+            <stop offset="0" stopColor="var(--color-grad-a)" />
+            <stop offset="1" stopColor="var(--color-grad-b)" />
           </linearGradient>
         </defs>
         {[0, 25, 50, 75, 100].map((v) => (
@@ -108,10 +115,21 @@ function ColumnPairChart({ cohorts }: { cohorts: CohortPoint[] }) {
               x2={w - R}
               y1={y(v)}
               y2={y(v)}
-              stroke={v ? 'rgba(196,211,254,.8)' : 'rgba(47,74,153,.4)'}
+              stroke={
+                v
+                  ? 'color-mix(in srgb, var(--color-support-1) 80%, transparent)'
+                  : 'color-mix(in srgb, var(--color-grad-a) 40%, transparent)'
+              }
               strokeWidth={1}
             />
-            <text x={L - 8} y={y(v) + 4} textAnchor="end" fontSize={11} fontWeight={500} fill="#55607E">
+            <text
+              x={L - 8}
+              y={y(v) + 4}
+              textAnchor="end"
+              fontSize={11}
+              fontWeight={500}
+              fill="var(--color-muted)"
+            >
               {v}
             </text>
           </g>
@@ -127,7 +145,7 @@ function ColumnPairChart({ cohorts }: { cohorts: CohortPoint[] }) {
 function DataTable({ cohorts }: { cohorts: CohortPoint[] }) {
   const { t } = useTranslation();
   return (
-    <div className={styles.tableWrap}>
+    <div className={styles.tableWrap} tabIndex={0} role="region" aria-label={t('dashboard.prepost.title')}>
       <table className={styles.tbl}>
         <caption className={styles.srOnly}>{t('dashboard.prepost.title')}</caption>
         <thead>

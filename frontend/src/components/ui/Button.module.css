@@ -25,7 +25,7 @@
 }
 .secondary {
   background: var(--color-surface);
-  color: var(--color-primary);
+  color: var(--color-link);
   border-color: var(--color-primary);
 }
 .secondary:hover:not(:disabled) {
@@ -33,7 +33,7 @@
 }
 .ghost {
   background: transparent;
-  color: var(--color-primary);
+  color: var(--color-link);
 }
 .ghost:hover:not(:disabled) {
   background: var(--color-support-2);

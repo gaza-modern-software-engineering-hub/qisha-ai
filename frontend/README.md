@@ -136,3 +136,39 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 - **Trends** count scored records (25 pre + 14 post = 39); three scheduled pre-assessments have no date or score and are not counted.
 - **Export** is shown locked: no export contract exists.
 - **Not tested:** real devices, Safari/WebKit, or a screen reader. Checks were automated tests plus headless-Chrome audits at 320–1440 px in English and Arabic.
+
+## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
+
+**Status: implemented locally, awaiting visual review. Not committed.**
+
+### Global appearance (Light / Dark / System) — ships in production
+
+- `src/appearance/`: `appearance.ts` (store, persistence, `bootScript`), `useAppearance.ts`, `AppearanceMenu.tsx` (+ CSS). The control sits in the top bar and on the Login screen (`variant="onDark"`).
+- Resolved theme is written to `<html data-theme="light|dark">`, the preference to `data-appearance`, plus `color-scheme` and `<meta name="theme-color">`.
+- An inline boot script in `index.html` (kept identical to `bootScript` by a unit test) applies the stored preference before first paint, so there is no flash.
+- Only the preference string is stored (`qisha-appearance`). Storage failures are swallowed and the preference lives in memory. `prefers-color-scheme` changes apply live only while the preference is System. Language switching and navigation never reset it.
+- Dark is built from semantic tokens in `src/styles/tokens.css` (`:root[data-theme='dark']`). Light token values equal the previously hard-coded literals. No colour inversion and no blanket filters. Hard-coded light colours in module CSS were replaced by tokens / `color-mix` of tokens. Text on gold fills (heatmaps) uses a constant navy (`--color-on-accent-ink`) in both themes.
+- Brand: pre = gold, post = navy (lighter navy `#6e8df0` in Dark for contrast), gold heatmap scale and logo untouched. The handoff's proposed `#946200` outline was **not** adopted: the app already has the approved `--color-pre-outline`, which stays as is in Light and is `transparent` in Dark.
+
+### AI Insights — development preview only
+
+- Routes (DEV-guarded, not in `dist`): `/dev/ai-insights-preview`, `/predictions`, `/nlp`, `/recommendations`, `/explainability`, `/readiness`. Code: `src/features/ai-insights/`. Nav item `ai` is enabled only by `devNavigation.ts`.
+- Six views (Overview, Predictive, NLP, Smart Recommendations, Explainable AI, Model & Data Readiness) and nine preview states (ready, loading, empty, error, model unavailable, insufficient data, awaiting validation, explanation unavailable, no results).
+- Everything is labelled illustrative. No model exists: no predictions, probabilities, accuracy, confidence, versions, dates, deployment, SHAP or importance values; model fields are visible placeholders. No individual rankings, no real NLP, no external service, **no AI Assistant / chat / LLM** (excluded from the handoff).
+- Data: counts come from the shared Phase 06–08 synthetic dataset (28 enrolments, 14 pairs, 50 % descriptive coverage — coverage is explicitly not model readiness). Invented feedback texts, factor directions and insight examples live only in `fixtures/syntheticInsights.ts` (dev-only). Existing fixtures are unchanged. Thresholds (≥ 3 pairs / texts) are illustrative.
+- Human review (review / defer / dismiss, checklists) is an in-memory simulation (`store.ts`): nothing is persisted, sent or acted on.
+- Institution-specific adaptation is shown only as a proposed future capability.
+- Filters and selections live in the URL and unknown values are dropped. Every chart has a table alternative.
+- UI copy of the `aiInsights` namespace is in the shared locale JSON, so strings (not data, fixtures or routes) are present in the production bundle, like earlier dev-only modules.
+
+### Differences from the handoff ZIP
+
+React/CSS-Modules/i18next re-implementation (the ZIP is a design reference only); `#946200` not adopted; postMessage theme sync not used; handoff theme tokens adopted as dark values; the handoff's nine preview states are kept.
+
+### Verification and limits
+
+See the final report of this phase for test counts, build/isolation results and independent-review findings. Responsive checks were done with Chromium emulation (320–1440 px, AR/EN, Light/Dark, no horizontal overflow); **no real devices, iOS Safari or screen readers were used**. Contrast was computed numerically for key token pairs; full WCAG conformance is not claimed.
+
+### Outstanding dependencies (not part of the frontend)
+
+Prediction target, model/NLP specification and validation, explanation method, institution data schema, review/audit persistence contract, governance approval, authentication contract.

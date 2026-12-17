@@ -62,7 +62,11 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(rgb(196 211 254 / 17%) 1px, transparent 1px) 0 0 / 26px 26px;
+  background: radial-gradient(
+      color-mix(in srgb, var(--color-support-1) 17%, transparent) 1px,
+      transparent 1px
+    )
+    0 0 / 26px 26px;
   mask: radial-gradient(60% 90% at 70% 40%, #000 15%, transparent 80%);
 }
 
@@ -75,8 +79,8 @@
   pointer-events: none;
   background: linear-gradient(
     150deg,
-    rgb(255 255 255 / 70%),
-    rgb(196 211 254 / 12%) 40%,
+    color-mix(in srgb, var(--color-surface) 70%, transparent),
+    color-mix(in srgb, var(--color-support-1) 12%, transparent) 40%,
     rgb(245 195 106 / 50%)
   );
   mask:
@@ -143,7 +147,7 @@
 .heroSub {
   max-inline-size: 640px;
   margin-block-start: 2px;
-  color: var(--color-support-2);
+  color: var(--color-frost-2);
   font-size: 13px;
   line-height: 1.6;
 }
@@ -162,7 +166,7 @@
 }
 
 .fieldLabel {
-  color: var(--color-surface);
+  color: var(--color-white);
   font-size: 11.5px;
   font-weight: 600;
 }
@@ -187,7 +191,7 @@
   border: 0;
   border-radius: 9px;
   background: none;
-  color: var(--color-surface);
+  color: var(--color-white);
   font: inherit;
   font-size: 12.5px;
   font-weight: 600;
@@ -205,8 +209,8 @@
 }
 
 .seg button[aria-pressed='true'] {
-  background: #fff;
-  color: var(--color-primary-dark);
+  background: var(--color-surface);
+  color: var(--color-ink);
   box-shadow: 0 8px 16px -8px rgb(23 33 61 / 60%);
 }
 
@@ -239,7 +243,7 @@
 }
 
 .select option {
-  background: #fff;
+  background: var(--color-surface);
   color: var(--color-text);
 }
 
@@ -271,7 +275,7 @@
   flex-direction: column;
   min-inline-size: 0;
   padding: 16px 18px;
-  border: 1px solid rgb(196 211 254 / 60%);
+  border: 1px solid color-mix(in srgb, var(--color-support-1) 60%, transparent);
   border-radius: 16px;
   background: var(--color-surface);
   box-shadow:
@@ -307,7 +311,7 @@
 }
 
 .card :focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--color-focus-ring);
   outline-offset: 2px;
 }
 
@@ -333,7 +337,7 @@
 .qa {
   grid-column: span 12;
   padding: 14px 16px;
-  background: rgb(255 255 255 / 62%);
+  background: color-mix(in srgb, var(--color-surface) 62%, transparent);
   backdrop-filter: blur(16px);
 }
 
@@ -403,7 +407,7 @@
 
 .post,
 .cmp {
-  background: linear-gradient(var(--color-primary), var(--color-primary-dark));
+  background: linear-gradient(var(--color-grad-a), var(--color-grad-b));
 }
 
 .inp {
@@ -412,7 +416,7 @@
 }
 
 .nst {
-  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, #fff 3px 5px);
+  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, var(--color-surface) 3px 5px);
   box-shadow: inset 0 0 0 1px var(--color-support-1);
 }
 
@@ -425,7 +429,7 @@
 }
 
 .s1 {
-  background: linear-gradient(90deg, var(--color-primary-dark), var(--color-primary));
+  background: linear-gradient(90deg, var(--color-grad-b), var(--color-grad-a));
 }
 
 .s2 {
@@ -447,13 +451,13 @@
   gap: 8px;
   margin-block-start: auto;
   padding-block-start: 10px;
-  border-block-start: 1px dashed rgb(196 211 254 / 90%);
+  border-block-start: 1px dashed color-mix(in srgb, var(--color-support-1) 90%, transparent);
   color: var(--color-muted);
   font-size: 11.5px;
 }
 
 .fn svg {
-  color: var(--color-primary);
+  color: var(--color-link);
 }
 
 .chart + .fn,
@@ -462,7 +466,7 @@
 }
 
 .mini {
-  border: 1px solid rgb(196 211 254 / 80%);
+  border: 1px solid color-mix(in srgb, var(--color-support-1) 80%, transparent);
   background: var(--color-canvas);
   backdrop-filter: none;
 }
@@ -475,7 +479,7 @@
 
 .mini button:hover {
   background: var(--color-support-2);
-  color: var(--color-primary-dark);
+  color: var(--color-ink);
 }
 
 .mini button[aria-pressed='true'] {
@@ -547,7 +551,7 @@
 }
 
 .kviz:focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--color-focus-ring);
   outline-offset: 3px;
 }
 
@@ -567,7 +571,7 @@
 }
 
 .kviz .a {
-  background: linear-gradient(90deg, var(--color-primary-dark), var(--color-primary));
+  background: linear-gradient(90deg, var(--color-grad-b), var(--color-grad-a));
 }
 
 .kviz .b {
@@ -576,7 +580,7 @@
 }
 
 .kviz .c {
-  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, #fff 3px 5px);
+  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, var(--color-surface) 3px 5px);
   box-shadow: inset 0 0 0 1px var(--color-support-1);
 }
 
@@ -595,7 +599,7 @@
   flex: 1;
   max-inline-size: 24px;
   border-radius: 3px 3px 1px 1px;
-  background: linear-gradient(var(--color-primary), var(--color-primary-dark));
+  background: linear-gradient(var(--color-grad-a), var(--color-grad-b));
   transform-origin: 50% 100%;
   transition: filter 0.2s;
 }
@@ -642,7 +646,7 @@
 
 .grp:hover .hit,
 .grp:focus .hit {
-  fill: rgb(196 211 254 / 30%);
+  fill: color-mix(in srgb, var(--color-support-1) 30%, transparent);
 }
 
 .grp:focus-visible .hit {
@@ -687,7 +691,7 @@
 
 .tbl td {
   padding: 11px 10px;
-  border-block-end: 1px solid rgb(196 211 254 / 50%);
+  border-block-end: 1px solid color-mix(in srgb, var(--color-support-1) 50%, transparent);
 }
 
 .tbl tbody tr:last-child td,
@@ -696,7 +700,7 @@
 }
 
 .tbl tbody tr:hover {
-  background: rgb(220 228 255 / 45%);
+  background: color-mix(in srgb, var(--color-support-2) 45%, transparent);
 }
 
 .unit {
@@ -727,12 +731,12 @@
 .skr:focus,
 .pgr:hover,
 .pgr:focus {
-  background: rgb(220 228 255 / 50%);
+  background: color-mix(in srgb, var(--color-support-2) 50%, transparent);
 }
 
 .skr:focus-visible,
 .pgr:focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--color-focus-ring);
 }
 
 .skt {
@@ -766,7 +770,7 @@
   padding: 1px 7px;
   border-radius: 7px;
   background: var(--color-support-2);
-  color: var(--color-primary-dark);
+  color: var(--color-ink);
   font-style: normal;
   font-weight: 700;
 }
@@ -783,12 +787,12 @@
   inset-block: 0;
   inset-inline-start: 0;
   border-radius: 6px;
-  background: linear-gradient(90deg, var(--color-primary), var(--color-primary-dark));
+  background: linear-gradient(90deg, var(--color-grad-a), var(--color-grad-b));
   transform-origin: left;
 }
 
 :global(html[dir='rtl']) .fill {
-  background: linear-gradient(270deg, var(--color-primary), var(--color-primary-dark));
+  background: linear-gradient(270deg, var(--color-grad-a), var(--color-grad-b));
   transform-origin: right;
 }
 
@@ -800,7 +804,7 @@
   border-radius: 3px;
   background: var(--color-accent);
   box-shadow:
-    0 0 0 1.5px #fff,
+    0 0 0 1.5px var(--color-surface),
     0 0 0 2.5px rgb(31 50 112 / 28%);
 }
 
@@ -839,11 +843,11 @@
 }
 
 .stk .c {
-  background: linear-gradient(90deg, var(--color-primary), var(--color-primary-dark));
+  background: linear-gradient(90deg, var(--color-grad-a), var(--color-grad-b));
 }
 
 .stk .n {
-  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, #fff 3px 5px);
+  background: repeating-linear-gradient(45deg, var(--color-support-2) 0 3px, var(--color-surface) 3px 5px);
   box-shadow: inset 0 0 0 1px var(--color-support-1);
 }
 
@@ -884,7 +888,7 @@
 }
 
 .act li:hover {
-  background: rgb(220 228 255 / 50%);
+  background: color-mix(in srgb, var(--color-support-2) 50%, transparent);
 }
 
 .aic {
@@ -926,7 +930,11 @@
   color: #fff;
   background:
     radial-gradient(260px 200px at 100% 0, rgb(245 195 106 / 34%), transparent 70%),
-    radial-gradient(260px 220px at 0 100%, rgb(196 211 254 / 22%), transparent 70%),
+    radial-gradient(
+      260px 220px at 0 100%,
+      color-mix(in srgb, var(--color-support-1) 22%, transparent),
+      transparent 70%
+    ),
     linear-gradient(150deg, var(--color-primary), var(--color-primary-dark));
   box-shadow:
     0 18px 32px -22px rgb(31 50 112 / 80%),
@@ -946,8 +954,8 @@
   pointer-events: none;
   background: linear-gradient(
     150deg,
-    rgb(255 255 255 / 70%),
-    rgb(196 211 254 / 10%) 40%,
+    color-mix(in srgb, var(--color-surface) 70%, transparent),
+    color-mix(in srgb, var(--color-support-1) 10%, transparent) 40%,
     rgb(245 195 106 / 55%)
   );
   mask:
@@ -1028,7 +1036,12 @@
   border: 1px solid rgb(255 255 255 / 28%);
   border-radius: 14px;
   background:
-    linear-gradient(150deg, rgb(255 255 255 / 22%), rgb(255 255 255 / 5%) 60%, rgb(196 211 254 / 10%)),
+    linear-gradient(
+      150deg,
+      color-mix(in srgb, var(--color-surface) 22%, transparent),
+      color-mix(in srgb, var(--color-surface) 5%, transparent) 60%,
+      color-mix(in srgb, var(--color-support-1) 10%, transparent)
+    ),
     rgb(31 50 112 / 30%);
   backdrop-filter: blur(12px) saturate(1.2);
   box-shadow:
@@ -1087,7 +1100,7 @@
 }
 
 .aiText {
-  color: var(--color-support-2);
+  color: var(--color-frost-2);
   font-size: 12.5px;
   line-height: 1.65;
 }
@@ -1120,9 +1133,9 @@
   gap: 12px;
   padding: 10px 12px;
   overflow: hidden;
-  border: 1px solid rgb(196 211 254 / 80%);
+  border: 1px solid color-mix(in srgb, var(--color-support-1) 80%, transparent);
   border-radius: 12px;
-  background: #fff;
+  background: var(--color-surface);
   color: inherit;
   font: inherit;
   text-align: start;
@@ -1195,7 +1208,7 @@
 }
 
 .qb:hover .qbArr {
-  color: var(--color-primary);
+  color: var(--color-link);
   transform: translateX(calc(var(--dir) * 4px));
 }
 
@@ -1232,7 +1245,7 @@
 }
 
 .emptyIcon {
-  color: var(--color-support-1);
+  color: var(--color-frost-1);
 }
 
 .empty b {
@@ -1282,7 +1295,7 @@
   backdrop-filter: blur(8px);
   box-shadow:
     0 20px 40px -14px rgb(23 33 61 / 60%),
-    inset 0 0 0 1px rgb(196 211 254 / 25%);
+    inset 0 0 0 1px color-mix(in srgb, var(--color-support-1) 25%, transparent);
 }
 
 .tipHead {
@@ -1317,8 +1330,8 @@
 .tipFoot {
   margin-block-start: 7px;
   padding-block-start: 7px;
-  border-block-start: 1px solid rgb(196 211 254 / 25%);
-  color: var(--color-support-1);
+  border-block-start: 1px solid color-mix(in srgb, var(--color-support-1) 25%, transparent);
+  color: var(--color-frost-1);
   font-size: 11px;
 }
 
@@ -1511,5 +1524,12 @@
 
   .qg {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .seg button,
+  .select {
+    min-block-size: 44px;
   }
 }

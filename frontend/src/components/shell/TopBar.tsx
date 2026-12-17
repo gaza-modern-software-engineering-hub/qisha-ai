@@ -1,5 +1,6 @@
 import type { ReactNode, RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AppearanceMenu } from '../../appearance/AppearanceMenu';
 import type { Locale } from '../../i18n/i18n';
 import { Icon } from './icons';
 import { LanguageToggle } from './LanguageToggle';
@@ -45,6 +46,7 @@ export function TopBar({
         <kbd aria-hidden="true">⌘K</kbd>
       </label>
       <div className={styles.spacer} />
+      <AppearanceMenu />
       <LanguageToggle onSelect={onLanguage} />
       {trailing}
     </header>

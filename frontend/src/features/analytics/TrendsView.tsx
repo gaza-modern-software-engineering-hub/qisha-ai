@@ -91,7 +91,7 @@ function LineChart({
                 y1={y(p0.a)}
                 x2={x(p1.i)}
                 y2={y(p1.a)}
-                stroke={key === 'pre' ? '#17213D' : '#2F4A99'}
+                stroke={key === 'pre' ? 'var(--color-text)' : 'var(--color-grad-a)'}
                 strokeOpacity={key === 'pre' ? 0.55 : 1}
                 strokeWidth={adjacent ? 2.5 : 2}
                 strokeDasharray={adjacent ? undefined : '5 5'}
@@ -124,8 +124,12 @@ function LineChart({
                   cx={x(p.i)}
                   cy={y(p.a)}
                   r={6.5}
-                  fill={low ? '#fff' : key === 'pre' ? '#F5C36A' : '#2F4A99'}
-                  stroke={key === 'pre' ? '#17213D' : low ? '#2F4A99' : '#fff'}
+                  fill={
+                    low ? 'var(--color-surface)' : key === 'pre' ? 'var(--color-pre)' : 'var(--color-grad-a)'
+                  }
+                  stroke={
+                    key === 'pre' ? 'var(--color-text)' : low ? 'var(--color-grad-a)' : 'var(--color-surface)'
+                  }
                   strokeWidth={key === 'pre' ? (low ? 2 : 1.5) : 2.5}
                 />
                 <text className={styles.vt} x={x(p.i)} y={y(p.a) - 12} textAnchor="middle">

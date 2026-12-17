@@ -41,6 +41,20 @@ const PATHS: Record<string, string> = {
   table: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18M3 15h18M9 4v16"/>',
   passport:
     '<rect x="4" y="3" width="16" height="18" rx="2.5"/><circle cx="12" cy="10" r="3"/><path d="M8.5 17c.7-1.7 1.9-2.5 3.5-2.5s2.8.8 3.5 2.5"/>',
+  hour: '<path d="M6 3h12M6 21h12M7 3v3.5a5 5 0 002 4L12 12l3-1.5a5 5 0 002-4V3M7 21v-3.5a5 5 0 012-4L12 12l3 1.5a5 5 0 012 4V21"/>',
+  dash2: '<circle cx="12" cy="12" r="8" stroke-dasharray="3.2 3.2"/>',
+  slash: '<circle cx="12" cy="12" r="8"/><path d="M6.4 6.4l11.2 11.2"/>',
+  evalx: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.5-4.5M8.5 11l2 2 3.5-4"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4V5z"/><path d="M8 9h8M8 12h5"/>',
+  bulb: '<path d="M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
+  nodes:
+    '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.3 6.7l7.4.8M7.2 8.2l3.6 7.6M16.8 10.2l-3.6 5.8"/>',
+  down2: '<path d="M6 9l6 6 6-6"/>',
+  sliders:
+    '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
+  flask: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 001.8 3h10.4a2 2 0 001.8-3l-5-9V3"/><path d="M7.5 15h9"/>',
   overview:
     '<rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>',
 };

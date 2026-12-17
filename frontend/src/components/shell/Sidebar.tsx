@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Logo } from '../brand/Logo';
+import { LOGO_SIZES, Logo } from '../brand/Logo';
 import { Icon } from './icons';
 import { NavigationGroup } from './NavigationGroup';
 import { NavigationItem } from './NavigationItem';
@@ -112,7 +112,11 @@ export function Sidebar({
   return (
     <>
       <div className={styles.plate}>
-        <Logo variant={rail ? 'symbol' : 'dark'} width={rail ? 32 : 112} alt="QISHA" />
+        <Logo
+          variant={rail ? 'symbol' : 'dark'}
+          width={rail ? LOGO_SIZES.rail : LOGO_SIZES.sidebar}
+          alt="QISHA"
+        />
       </div>
       <nav
         ref={navRef}

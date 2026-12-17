@@ -152,7 +152,7 @@ export function AppShell({
             footerNote={footerNote}
           />
         </MobileDrawer>
-        <div className={styles.mainCol}>
+        <div className={styles.mainCol} inert={mobile && drawerOpen}>
           <TopBar
             menuRef={menuRef}
             menuExpanded={drawerOpen}

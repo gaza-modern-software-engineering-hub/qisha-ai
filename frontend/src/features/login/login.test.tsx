@@ -140,6 +140,8 @@ describe('Password visibility', () => {
     renderLogin();
     const user = userEvent.setup();
     await user.tab();
+    expect(screen.getByRole('button', { name: /Appearance|المظهر/ })).toHaveFocus(); // Phase 09 global control
+    await user.tab();
     expect(screen.getByRole('button', { name: 'العربية' })).toHaveFocus();
     await user.tab();
     expect(screen.getByRole('button', { name: 'English' })).toHaveFocus();

@@ -101,6 +101,42 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         }),
       },
       {
+        path: '/dev/ai-insights-preview',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/ai-insights-preview/predictions',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/ai-insights-preview/nlp',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/ai-insights-preview/recommendations',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/ai-insights-preview/explainability',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/ai-insights-preview/readiness',
+        lazy: async () => ({
+          Component: (await import('../features/ai-insights/preview/AiInsightsPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

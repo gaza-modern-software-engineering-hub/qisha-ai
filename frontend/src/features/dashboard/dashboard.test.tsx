@@ -116,6 +116,7 @@ describe('Pre/post chart and table', () => {
     const table = screen.getByRole('table');
     expect(within(table).getAllByRole('columnheader').length).toBeGreaterThanOrEqual(4);
     expect(within(table).getAllByRole('rowheader').length).toBe(6);
+    expect(table.parentElement).toHaveAccessibleName('Pre vs post assessment');
     await userEvent.click(screen.getByRole('button', { name: 'Chart' }));
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
   });
@@ -288,4 +289,18 @@ describe('Routing boundary', () => {
     expect(await screen.findByText('DEV PREVIEW', {}, { timeout: 10_000 })).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
   }, 15_000);
+});
+
+describe('Mobile drawer background', () => {
+  it('makes the page behind the open drawer inert, and restores it on close', async () => {
+    mockMedia(true);
+    renderDash();
+    const opener = screen.getByRole('button', { name: 'Open menu' });
+    expect(opener.closest('[inert]')).toBeNull();
+    await userEvent.click(opener);
+    expect(opener.closest('[inert]')).not.toBeNull();
+    await userEvent.keyboard('{Escape}');
+    expect(opener.closest('[inert]')).toBeNull();
+    expect(opener).toHaveFocus();
+  });
 });

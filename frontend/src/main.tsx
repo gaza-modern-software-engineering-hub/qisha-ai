@@ -8,8 +8,11 @@ import '@fontsource/ibm-plex-sans-arabic/500.css';
 import '@fontsource/ibm-plex-sans-arabic/600.css';
 import '@fontsource/ibm-plex-sans-arabic/700.css';
 import './styles/index.css';
+import { initAppearance } from './appearance/appearance';
 import { i18n } from './i18n/i18n';
 import { routes } from './app/routes';
+
+initAppearance();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

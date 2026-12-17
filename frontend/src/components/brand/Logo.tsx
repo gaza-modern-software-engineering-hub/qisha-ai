@@ -10,6 +10,21 @@ import styles from './Logo.module.css';
  * - symbol: compact symbol (76x98) for the collapsed navigation rail
  * The original qisha-logo.png is kept unchanged in assets/brand as the official source.
  */
+/**
+ * Central logo sizes (px, rendered width). Every place that shows the logo takes its size from here, so a size change
+ * is made once. The aspect ratio always comes from the source asset.
+ */
+export const LOGO_SIZES = {
+  /** Expanded sidebar and the mobile navigation drawer (same Sidebar component). */
+  sidebar: 140,
+  /** Collapsed sidebar rail symbol. */
+  rail: 38,
+  /** Login panel (desktop). */
+  login: 210,
+  /** Login panel on compact heights and phones. */
+  loginCompact: 182,
+} as const;
+
 export type LogoVariant = 'dark' | 'light' | 'symbol';
 
 const SOURCES: Record<LogoVariant, { src: string; w: number; h: number }> = {

@@ -85,7 +85,7 @@ export function OverviewView({ data, es, forceInsufficient }: AnalyticsViewProps
   const none = a.n - a.withPre;
   const C = 2 * Math.PI * 58;
   const parts = [
-    { v: a.pairs, stroke: '#2F4A99' },
+    { v: a.pairs, stroke: 'var(--color-grad-a)' },
     { v: preOnly, stroke: '#F5C36A' },
     { v: none, stroke: 'url(#an-hatch)' },
   ].map((x) => ({ ...x, len: a.n ? (x.v / a.n) * C : 0 }));
@@ -170,11 +170,11 @@ export function OverviewView({ data, es, forceInsufficient }: AnalyticsViewProps
                         patternUnits="userSpaceOnUse"
                         patternTransform="rotate(45)"
                       >
-                        <rect width="7" height="7" fill="#F2F3F8" />
-                        <rect width="3" height="7" fill="#55607E" opacity=".4" />
+                        <rect width="7" height="7" fill="var(--color-canvas)" />
+                        <rect width="3" height="7" fill="var(--color-muted)" opacity=".4" />
                       </pattern>
                     </defs>
-                    <circle cx="70" cy="70" r="58" stroke="#DCE4FF" />
+                    <circle cx="70" cy="70" r="58" stroke="var(--color-support-2)" />
                     {segs}
                   </svg>
                   <div className={styles.mid}>

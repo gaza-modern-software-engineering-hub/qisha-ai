@@ -20,8 +20,8 @@ export function Ring({ value }: { value: number }) {
       <svg viewBox="0 0 124 124" aria-hidden="true">
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#2F4A99" />
-            <stop offset="1" stopColor="#1F3270" />
+            <stop offset="0" stopColor="var(--color-grad-a)" />
+            <stop offset="1" stopColor="var(--color-grad-b)" />
           </linearGradient>
         </defs>
         <circle className={styles.tr} cx="62" cy="62" r="52" fill="none" strokeWidth="12" />
@@ -164,7 +164,7 @@ export function DumbbellLegend() {
       <span>
         <i
           style={{
-            background: '#fff',
+            background: 'var(--color-surface)',
             border: '3px solid var(--g)',
             boxShadow: '0 0 0 1px var(--color-pre-outline)',
             borderRadius: '50%',

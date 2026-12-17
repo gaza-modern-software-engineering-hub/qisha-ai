@@ -4,7 +4,7 @@
   position: relative;
   min-block-size: 100vh;
   min-block-size: 100dvh;
-  color: var(--color-surface);
+  color: var(--color-white);
   background: var(--color-primary-dark);
   font-family: var(--font-body);
   -webkit-font-smoothing: antialiased;
@@ -17,7 +17,11 @@
   z-index: 0;
   background:
     radial-gradient(700px 520px at 78% 18%, rgb(245 195 106 / 22%), transparent 70%),
-    radial-gradient(900px 700px at 70% 80%, rgb(196 211 254 / 20%), transparent 70%),
+    radial-gradient(
+      900px 700px at 70% 80%,
+      color-mix(in srgb, var(--color-frost-1) 20%, transparent),
+      transparent 70%
+    ),
     radial-gradient(800px 600px at 8% 0%, rgb(47 74 153 / 90%), transparent 70%),
     linear-gradient(145deg, #1f3270 0%, #2f4a99 55%, #1f3270 100%);
 }
@@ -26,7 +30,10 @@
   content: '';
   position: absolute;
   inset: 0;
-  background-image: radial-gradient(rgb(196 211 254 / 16%) 1px, transparent 1px);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--color-frost-1) 16%, transparent) 1px,
+    transparent 1px
+  );
   background-size: 30px 30px;
   mask-image: radial-gradient(ellipse 70% 70% at 65% 50%, #000 20%, transparent 80%);
 }
@@ -156,5 +163,27 @@
 @media (prefers-reduced-motion: reduce) {
   .stage {
     transition: none;
+  }
+}
+
+.controls {
+  position: absolute;
+  z-index: 6;
+  inset-block-start: 20px;
+  inset-inline-end: clamp(24px, 4.5vw, 72px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 980px) {
+  .controls {
+    inset-inline-end: 24px;
+  }
+}
+
+@media (max-width: 480px) {
+  .controls {
+    inset-inline-end: 16px;
   }
 }

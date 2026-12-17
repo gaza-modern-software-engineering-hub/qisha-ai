@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { AppearanceMenu } from '../../appearance/AppearanceMenu';
 import type { Locale } from '../../i18n/i18n';
 import { useLocale } from '../../i18n/useLocale';
 import { AnalyticsDeck } from './AnalyticsDeck';
@@ -55,7 +56,10 @@ export default function LoginPage({ authenticate = unavailableAuthenticator, onS
   return (
     <div ref={rootRef} className={styles.root}>
       <div className={styles.bg} aria-hidden="true" />
-      <LanguageSwitch locale={locale} onChange={changeLocale} />
+      <div className={styles.controls}>
+        <AppearanceMenu variant="onDark" />
+        <LanguageSwitch locale={locale} onChange={changeLocale} />
+      </div>
       <main className={`${styles.stage} ${fading ? styles.fading : ''}`}>
         <SignInPanel ref={panelRef} authenticate={authenticate} onSuccess={onSuccess} />
         <section className={styles.hero} aria-label={t('login.hero.kicker')}>

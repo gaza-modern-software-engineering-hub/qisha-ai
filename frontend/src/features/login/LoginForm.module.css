@@ -15,7 +15,7 @@
   margin-block-end: 7px;
   font-size: 13px;
   font-weight: 600;
-  color: var(--color-surface);
+  color: var(--color-white);
   transition: color 0.25s;
 }
 
@@ -95,7 +95,7 @@
 }
 
 .control:focus-within .icon {
-  color: var(--color-primary);
+  color: var(--color-link);
   transform: scale(1.1);
 }
 
@@ -145,12 +145,12 @@ html[dir='rtl'] .input {
 }
 
 .eye:hover {
-  background: var(--color-support-2);
-  color: var(--color-primary);
+  background: var(--color-frost-2);
+  color: var(--color-link);
 }
 
 .eye:focus-visible {
-  outline: 3px solid var(--color-primary);
+  outline: 3px solid var(--color-focus-ring);
   outline-offset: -2px;
 }
 
@@ -229,7 +229,7 @@ html[dir='rtl'] .input {
   display: flex;
   align-items: center;
   gap: 9px;
-  color: var(--color-surface);
+  color: var(--color-white);
 }
 
 .remember input {
@@ -242,7 +242,7 @@ html[dir='rtl'] .input {
   padding: 0 0 2px;
   border: 0;
   background: linear-gradient(var(--color-accent), var(--color-accent)) 100% 100% / 100% 2px no-repeat;
-  color: var(--color-surface);
+  color: var(--color-white);
   font: 600 13.5px var(--font-body);
   cursor: not-allowed;
 }
@@ -263,7 +263,7 @@ html[dir='ltr'] .help {
   border: 0;
   border-radius: 14px;
   background: linear-gradient(135deg, #f5c36a 0%, #f5c36a 55%, #fbe3b0 100%);
-  color: var(--color-text);
+  color: var(--color-on-accent-ink);
   font: 700 15.5px var(--font-body);
   cursor: pointer;
   box-shadow:
