@@ -240,7 +240,7 @@ try {
         if ($Roster) {
             $expectedCounts['test_s1_bl_002_roster_application_writers'] = 5
             $expectedCounts['test_s1_bl_002_roster_batch1'] = 20
-            $expectedCounts['test_s1_bl_002_roster_canonical'] = 5
+            $expectedCounts['test_s1_bl_002_roster_canonical'] = 8
             $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
         }
         if ($AuthorityFoundation) { $expectedCounts['test_qisha_int001_authority'] = 13 }

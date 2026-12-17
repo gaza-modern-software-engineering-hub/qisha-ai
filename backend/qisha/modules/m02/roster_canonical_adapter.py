@@ -3,11 +3,13 @@
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
+from psycopg import Error as DatabaseError
 from psycopg.rows import tuple_row
 
 from qisha.modules.m01.contracts import SessionCheck
 from qisha.modules.m01.ports import lock_current_postgres_session, postgres_csrf_proof
 
+from .ports import RosterAuthorityUnavailable
 from .roster_access import LocalRosterAccess
 
 
@@ -30,8 +32,11 @@ class _RosterAuthority:
     def sql(self, proof):
         bound = self.context.get()
         if bound is None:
-            with self.open_session(proof) as connection:
-                yield connection
+            try:
+                with self.open_session(proof) as connection:
+                    yield connection
+            except (DatabaseError, OSError):
+                raise RosterAuthorityUnavailable from None
         else:
             sql, expected = bound
             yield sql if proof == expected else None

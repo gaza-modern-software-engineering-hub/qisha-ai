@@ -11,6 +11,10 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class RosterAuthorityUnavailable(Exception):
+    """Roster preflight could not verify current authority."""
+
+
 @dataclass(frozen=True)
 class StaffAssignmentView:
     """Minimum tenant-scoped assignment facts used by the policy layer.

@@ -11,6 +11,7 @@ from secrets import token_bytes
 from threading import Lock
 from uuid import uuid4
 
+from qisha.modules.m02.ports import RosterAuthorityUnavailable
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 from .contracts import ROSTER_SCOPE_FIELDS, canonical_id, count_eligible_memberships, roster_scope_key
@@ -186,12 +187,12 @@ class _RosterHandler:
 
         unsafe = method not in ("GET", "HEAD", "OPTIONS")
         with self._access.session_guard():
-            actor, failure = self._access.authenticate(
-                _session_token(headers.get("cookie", "")), headers, unsafe=unsafe,
-            )
-            if failure:
-                return _problem(failure, headers, meta)
             try:
+                actor, failure = self._access.authenticate(
+                    _session_token(headers.get("cookie", "")), headers, unsafe=unsafe,
+                )
+                if failure:
+                    return _problem(failure, headers, meta)
                 # Publish the HTTP response only after the store transaction commits.
                 with self._store.open(actor, write=unsafe) as store:
                     if group_route:
@@ -211,7 +212,7 @@ class _RosterHandler:
                                           error.audit_action, headers, meta)
                 except (_PublicationDenied, _StorageUnavailable):
                     return _problem("unavailable", headers, meta)
-            except _StorageUnavailable:
+            except (_StorageUnavailable, RosterAuthorityUnavailable):
                 return _problem("unavailable", headers, meta)
 
     def _group(self, store, method, group_id, query, body, headers, meta, actor):

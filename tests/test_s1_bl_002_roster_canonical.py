@@ -1,6 +1,7 @@
 """Disposable PR #26 integration with INT-001's durable authority boundary."""
 
-from concurrent.futures import ThreadPoolExecutor
+from asyncio import CancelledError as AsyncCancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
 from http.client import HTTPConnection
@@ -12,9 +13,10 @@ from sys import executable
 from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 import unittest
 
+from psycopg import Cursor, OperationalError
 from psycopg.rows import dict_row
 
 import test_f05_03_postgres as postgres
@@ -53,25 +55,98 @@ class CanonicalRosterOrderingTests(unittest.TestCase):
             sql.row_factory = dict_row
             yield sql
 
-    def handler(self, checkpoint=None):
-        return create_postgres_roster_profile(application_dsn=self.dsn, open_application=self.preflight,
+    def handler(self, checkpoint=None, *, open_application=None):
+        return create_postgres_roster_profile(application_dsn=self.dsn,
+            open_application=open_application if open_application is not None else self.preflight,
             resolve_db_proof=lambda _: self.fixture.proofs[self.fixture.tenant],
             session_policy=SessionPolicy(**POLICY), record_event=lambda _: True,
             replay_secret=token_bytes(32), checkpoint=checkpoint,
         )
 
-    def create(self, endpoint, key=None):
+    def headers(self):
+        return {
+            "Cookie": f"__Host-qisha_session={self.fixture.session_proof}", "Origin": ORIGIN,
+            "X-CSRF-Token": self.fixture.csrf_proof, "Sec-Fetch-Site": "same-origin",
+            "Content-Type": "application/json", "Idempotency-Key": str(uuid4()),
+            "Accept-Language": "en",
+        }
+
+    def request(self, endpoint, method, headers, body=None):
         connection = HTTPConnection(*endpoint, timeout=16)
         try:
-            connection.request("POST", self.path, "{}", {
-                "Cookie": f"__Host-qisha_session={self.fixture.session_proof}", "Origin": ORIGIN,
-                "X-CSRF-Token": self.fixture.csrf_proof, "Sec-Fetch-Site": "same-origin",
-                "Content-Type": "application/json", "Idempotency-Key": key or str(uuid4()),
-            })
+            connection.request(method, self.path, body, headers)
             with connection.getresponse() as response:
-                return response.status, loads(response.read())
+                return response.status, dict(response.getheaders()), loads(response.read())
         finally:
             connection.close()
+
+    def create(self, endpoint, key=None):
+        headers = self.headers()
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        status, _, body = self.request(endpoint, "POST", headers, "{}")
+        return status, body
+
+    def test_authentication_storage_failures_return_sanitized_http_503(self):
+        marker = "L2-INTERNAL-DATABASE-DIAGNOSTIC"
+        execute = Cursor.execute
+
+        def fail_to_open(_):
+            raise OperationalError(marker)
+
+        def fail_query(prefix):
+            def injected(cursor, query, *args, **kwargs):
+                if isinstance(query, str) and query.startswith(prefix):
+                    raise OperationalError(marker)
+                return execute(cursor, query, *args, **kwargs)
+            return injected
+
+        for method, body, prefix in (
+            ("GET", None, "SELECT * FROM app.lock_int001_session"),
+            ("POST", "{}", "SELECT app.int001_csrf_valid"),
+        ):
+            for phase in ("connection", "query"):
+                with self.subTest(method=method, phase=phase):
+                    route = self.handler(open_application=fail_to_open if phase == "connection" else None)
+                    with http_server(route) as endpoint, patch.object(
+                        Cursor, "execute", fail_query(prefix) if phase == "query" else execute,
+                    ):
+                        status, headers, problem = self.request(endpoint, method, self.headers(), body)
+                    self.assertEqual(status, 503)
+                    self.assertEqual(headers["Content-Type"], "application/problem+json")
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                    request_id = problem["request_id"]
+                    self.assertEqual(str(UUID(request_id)), request_id)
+                    self.assertEqual(problem, {"type": "urn:qisha:problem:unavailable", "code": "unavailable",
+                        "status": 503, "title": "Service unavailable", "request_id": request_id})
+                    self.assertNotIn(marker, repr((headers, problem)))
+                    self.assert_effects(0)
+
+    def test_authentication_propagates_cancellation(self):
+        for error in (CancelledError, AsyncCancelledError):
+            def cancel(_):
+                raise error()
+
+            route = self.handler(open_application=cancel)
+            for method, body in (("GET", None), ("POST", {})):
+                with self.subTest(method=method, cancellation=error), self.assertRaises(error):
+                    route(method, self.path, self.headers(), body)
+        self.assert_effects(0)
+
+    def test_authentication_preserves_denials_and_authorized_http(self):
+        with http_server(self.handler()) as endpoint:
+            for method, body in (("GET", None), ("POST", "{}")):
+                status, _, problem = self.request(endpoint, method, {**self.headers(), "Cookie": ""}, body)
+                self.assertEqual((status, problem["code"]), (401, "unauthenticated"))
+            status, _, problem = self.request(endpoint, "POST", {**self.headers(), "X-CSRF-Token": ""}, "{}")
+            self.assertEqual((status, problem["code"]), (403, "csrf_rejected"))
+            self.assert_effects(0)
+            self.assertEqual(self.request(endpoint, "GET", self.headers())[0], 200)
+            status, roster = self.create(endpoint)
+            self.assertEqual(status, 201)
+            status, _, listing = self.request(endpoint, "GET", self.headers())
+            self.assertEqual((status, [item["id"] for item in listing["data"]]), (200, [roster["id"]]))
+            self.assert_effects(1)
 
     def revoke(self, sql):
         self.fixture.bind(sql)
