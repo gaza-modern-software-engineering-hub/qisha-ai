@@ -6,7 +6,8 @@ param(
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
     [ValidateSet('off', 'original', 'post-006')][string]$IsolationProfile = 'off',
-    [switch]$Full
+    [switch]$Full,
+    [switch]$AuthorityFoundation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,10 @@ if ($IsolationProfile -eq 'post-006' -and (-not $Green -or -not $LinkReads)) {
 }
 if ($Full -and $IsolationProfile -ne 'post-006') {
     throw 'Full discovery requires the post-006 isolation profile.'
+}
+
+if ($AuthorityFoundation -and $IsolationProfile -ne 'post-006') {
+    throw 'The INT-001 authority tests require the post-006 profile.'
 }
 
 $logDir = Join-Path $checkout '.qisha-local/test-logs'
@@ -66,7 +71,7 @@ $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Obj
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
     'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
-    'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
+    'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
@@ -161,11 +166,23 @@ try {
     if ($LinkReads -and $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
+    if ($AuthorityFoundation) { $schema += @('-f', 'infra/local/007_qisha_int001_authority.sql',
+        '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
+        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -
     if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable application login.' }
+
+    if ($AuthorityFoundation) {
+        $m01Password = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+        "ALTER ROLE qisha_int001_m01 PASSWORD '$m01Password';" | & $psql @connection -f -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable credential login.' }
+        Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
+            "127.0.0.1:${port}:${database}:qisha_int001_m01:$m01Password"
+        )
+    }
 
     if ($IsolationProfile -ne 'off') {
         $workerPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
@@ -175,12 +192,14 @@ try {
             "127.0.0.1:${port}:${database}:qisha_worker:$workerPassword"
         )
     }
+    $env:QISHA_INT001_POSTGRES = if ($AuthorityFoundation) { '1' } else { '0' }
     $env:QISHA_BATCH3_POSTGRES = '0'
     $env:QISHA_BL002_POSTGRES = '0'
     $env:QISHA_F05_03_TEST = if ($IsolationProfile -ne 'off') { '1' } else { '0' }
     $env:QISHA_F05_03_PROFILE = if ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
+               elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
@@ -200,7 +219,9 @@ try {
     $ErrorActionPreference = 'Stop'
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and $IsolationProfile -ne 'off') {
-        $expectedCounts = @{ test_f05_03_postgres = 11 }
+        $expectedCounts = @{}
+        if (-not $AuthorityFoundation -or $Full) { $expectedCounts['test_f05_03_postgres'] = 11 }
+        if ($AuthorityFoundation) { $expectedCounts['test_qisha_int001_authority'] = 13 }
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22

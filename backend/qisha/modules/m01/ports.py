@@ -1,0 +1,29 @@
+"""M01 interfaces for consumers of the bound PostgreSQL session."""
+
+
+def lock_current_postgres_session(sql, proof):
+    """Resolve current actor evidence while holding the transaction fence."""
+    from .authority_postgres import lock_current_session
+
+    return lock_current_session(sql, proof)
+
+
+def postgres_csrf_proof(headers, session_policy):
+    """Return the submitted proof only for a trusted browser request context."""
+    from .authority_postgres import trusted_csrf_proof
+
+    return trusted_csrf_proof(headers, session_policy)
+
+
+def create_postgres_session_service(**bindings):
+    """Compose only the durable M01 writers for the PostgreSQL profile."""
+    from .session_postgres import PostgresSessionService
+
+    return PostgresSessionService(**bindings)
+
+
+def check_postgres_authority_binding(open_transaction, application_dsn, expected_login):
+    """Bind participating transaction factories to the same disposable authority database."""
+    from .authority_postgres import checked_transaction_factory
+
+    return checked_transaction_factory(open_transaction, application_dsn, expected_login)

@@ -1,0 +1,33 @@
+"""External institutional trust adapter. Evidence installation stays external."""
+
+from uuid import uuid4
+
+from psycopg.rows import tuple_row
+
+
+class InstitutionalDelegationService:
+    """Execute only with an externally verified, scoped institutional capability.
+
+    The credential transaction factory uses the existing restricted M01 login.
+    No default capability, issuer identity or evidence is supplied here.
+    """
+
+    def __init__(self, open_credential, capability):
+        if not callable(open_credential) or not isinstance(capability, str) or not 32 <= len(capability) <= 256:
+            raise ValueError("A verified external capability and credential transaction factory are required")
+        self.open_credential = open_credential
+        self.capability = capability
+
+    def issue(self, *, expert, program, cohort, valid_from, valid_until, group=None,
+              may_approve=True, may_revoke=True, reason="institutional_delegation"):
+        target = uuid4()
+        with self.open_credential() as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            row = cursor.execute("SELECT app.int001_institutional_delegation(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,false,%s)",
+                (self.capability,target,expert,program,cohort,group,valid_from,valid_until,may_approve,may_revoke,reason)).fetchone()
+        return str(row[0]) if row[0] else None
+
+    def withdraw(self, delegation, *, reason="institutional_withdrawal"):
+        with self.open_credential() as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            row = cursor.execute("SELECT app.int001_institutional_delegation(%s,%s,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,true,%s)",
+                                 (self.capability,delegation,reason)).fetchone()
+        return row[0] is not None
