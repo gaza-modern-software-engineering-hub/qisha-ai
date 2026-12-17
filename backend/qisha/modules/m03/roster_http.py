@@ -383,7 +383,14 @@ class _RosterHandler:
     def _member_projection(member, pseudonyms_only):
         if pseudonyms_only:
             return {"trainee_pseudo_id": member["trainee_pseudo_id"]}
-        return dict(member)
+        projection = {
+            "membership_id": member["membership_id"],
+            "trainee_pseudo_id": member["trainee_pseudo_id"],
+            "eligible": member["eligible"],
+        }
+        if "trainee_in_program_id" in member:
+            projection["trainee_in_program_id"] = member["trainee_in_program_id"]
+        return projection
 
     def _change_member(self, store, method, roster, member_id, body, headers, meta, actor, now):
         members = dict(roster.members)

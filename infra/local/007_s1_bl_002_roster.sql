@@ -11,18 +11,6 @@ $$;
 
 SET ROLE qisha_f05_03_owner;
 
--- PostgreSQL L2 fixture directory. S1-BL-001 currently stores its group
--- commands in SQLite; this table binds the fixture to the real cohort FK.
-CREATE TABLE core.cohort_group (
-    tenant_id uuid NOT NULL,
-    program_id uuid NOT NULL,
-    cohort_id uuid NOT NULL,
-    id uuid NOT NULL,
-    PRIMARY KEY (tenant_id, id),
-    UNIQUE (tenant_id, program_id, cohort_id, id),
-    FOREIGN KEY (tenant_id, program_id, cohort_id) REFERENCES core.cohort(tenant_id, program_id, id)
-);
-
 CREATE TABLE core.trainee_in_program (
     tenant_id uuid NOT NULL,
     program_id uuid NOT NULL,
@@ -146,7 +134,7 @@ DO $$
 DECLARE relation regclass;
 BEGIN
     FOREACH relation IN ARRAY ARRAY[
-        'core.cohort_group'::regclass, 'core.trainee_in_program'::regclass,
+        'core.trainee_in_program'::regclass,
         'core.roster_version'::regclass, 'core.roster_membership'::regclass,
         'core.roster_replay'::regclass, 'audit.roster_event'::regclass
     ] LOOP
@@ -159,7 +147,20 @@ BEGIN
 END;
 $$;
 
-GRANT SELECT ON core.cohort_group, core.trainee_in_program, core.roster_version,
+-- Project only the requested roster scope. The application keeps no direct
+-- privilege on the canonical group table.
+CREATE FUNCTION app.roster_group_scope(target_tenant uuid, target_group uuid)
+RETURNS TABLE (program_id uuid, cohort_id uuid, group_id uuid)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT g.program_id, g.cohort_id, g.id
+    FROM core.cohort_group AS g
+    WHERE (g.tenant_id, g.id) = (target_tenant, target_group)
+      AND g.tenant_id = app.current_tenant();
+$$;
+REVOKE ALL ON FUNCTION app.roster_group_scope(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.roster_group_scope(uuid, uuid) TO qisha_app;
+
+GRANT SELECT ON core.trainee_in_program, core.roster_version,
     core.roster_membership, core.roster_replay, audit.roster_event TO qisha_app;
 GRANT INSERT ON core.roster_version, core.roster_membership, core.roster_replay, audit.roster_event TO qisha_app;
 GRANT UPDATE (version, frozen_at, frozen_by) ON core.roster_version TO qisha_app;

@@ -639,7 +639,11 @@ class RosterPostgresHTTPTests(unittest.TestCase):
                   "core.roster_membership", "core.roster_replay", "audit.roster_event")
         with self.connect(postgres.APP) as sql:
             for table in tables:
-                self.assertEqual(sql.execute(f"SELECT * FROM {table}").fetchall(), [])
+                if table == "core.cohort_group":
+                    with self.assertRaises(self.driver.errors.InsufficientPrivilege), sql.transaction():
+                        sql.execute("SELECT * FROM core.cohort_group")
+                else:
+                    self.assertEqual(sql.execute(f"SELECT * FROM {table}").fetchall(), [])
                 self.assertEqual(sql.execute("""
                     SELECT relrowsecurity, relforcerowsecurity, pg_get_userbyid(relowner),
                            has_table_privilege('qisha_worker', oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
@@ -649,6 +653,8 @@ class RosterPostgresHTTPTests(unittest.TestCase):
                 self.assertFalse(sql.execute("SELECT has_function_privilege(%s, 'EXECUTE')",
                                              (function,)).fetchone()[0])
             sql.execute("SELECT app.bind_session(%s)", (self.proofs[fixture.TENANT],))
+            self.assertEqual(sql.execute("SELECT * FROM app.roster_group_scope(%s,%s)",
+                                         (self.foreign_tenant, fixture.GROUP)).fetchall(), [])
             for statement, args in (
                 ("INSERT INTO core.roster_membership VALUES (%s,%s,%s,%s,%s,true)",
                  (fixture.TENANT, fixture.PROGRAM, roster_id, str(uuid4()), second)),

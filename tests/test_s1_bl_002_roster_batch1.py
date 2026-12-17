@@ -47,6 +47,7 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
         identities = {
             "manager": session.Identity(TENANT, fixture_id("manager"), Role.TRAINING_MANAGER, 1),
             "trainer": session.Identity(TENANT, fixture_id("trainer"), Role.TRAINER, 1),
+            "me": session.Identity(TENANT, fixture_id("me"), Role.ME_OFFICER, 1),
             "org-admin": session.Identity(TENANT, fixture_id("org-admin"), Role.ORG_ADMIN, 1),
             "foreign": session.Identity(fixture_id("foreign-tenant"), fixture_id("foreign-manager"),
                                         Role.TRAINING_MANAGER, 1),
@@ -59,7 +60,8 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
                 cohort_id=COHORT, group_id=GROUP, duty=duty, valid_from=NOW,
                 valid_until=None, revoked_at=None,
             )
-            for actor, duty in ((identities["manager"], "manager"), (identities["trainer"], "trainer"))
+            for actor, duty in ((identities["manager"], "manager"), (identities["trainer"], "trainer"),
+                                (identities["me"], "me"))
         }
         self.sessions = session.SessionService(
             policy=session.SessionPolicy(**{**POLICY, "mfa_option": session.MfaOption.TOTP}),
@@ -528,3 +530,23 @@ class FrozenRosterDenominatorContracts(unittest.TestCase):
         self.assertEqual(calculate_roster_denominator(roster=roster, observations=observations), {"E": 0})
         roster["memberships"] = self.memberships
         self.assertEqual(calculate_roster_denominator(roster=roster, observations=observations), {"E": 3})
+
+
+class R04WireAllowlist(unittest.TestCase):
+    def test_stored_membership_extras_are_omitted_from_role_projections(self):
+        fixture = RosterDraftAndFreezeContracts()
+        fixture.setUp()
+        path, draft = fixture.seed_draft()
+        stored = fixture.handle._store.roster(TENANT, draft["id"])
+        for member in stored.members.values():
+            member["synthetic_unapproved_field"] = "L2-UNAPPROVED-SENTINEL"
+        detailed_fields = {"membership_id", "trainee_pseudo_id", "eligible", "trainee_in_program_id"}
+        for actor, allowed in (
+            (fixture.actor, detailed_fields),
+            (fixture.sign_in("me"), detailed_fields),
+            (fixture.trainer, {"trainee_pseudo_id"}),
+        ):
+            status, _, body = fixture.request("GET", f"{path}/memberships", actor=actor)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body["data"])
+            self.assertTrue(all(set(row) == allowed for row in body["data"]), body)

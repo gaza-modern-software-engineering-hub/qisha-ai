@@ -5,12 +5,16 @@ param(
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
+    [ValidateSet('off', 'original', 'post-006')][string]$IsolationProfile = 'off',
     [switch]$Roster,
+    [switch]$RosterCompatibility,
+    [string]$LogDir,
     [switch]$Full,
-    [string]$LogDir
+    [switch]$AuthorityFoundation
 )
 
 $ErrorActionPreference = 'Stop'
+$IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $Python = (Resolve-Path -LiteralPath $Python).Path
@@ -20,17 +24,38 @@ if ($LASTEXITCODE -ne 0 -or $version -notin @('3.14.4', '3.14.10')) {
     throw 'Use Python 3.14.4 compatibility mode or the Python 3.14.10 reference runtime.'
 }
 
-if ($Roster -and (-not $Green -or $version -cne '3.14.10')) {
-    throw 'The roster run requires Green and Python 3.14.10.'
+if ($RosterCompatibility -and (-not $Roster -or $version -cne '3.14.4')) {
+    throw 'RosterCompatibility is only for the Python 3.14.4 roster profile.'
 }
-if ($Full -and -not $Roster) { throw 'Full applies to the roster run.' }
+if ($Roster -and (-not $Green -or -not $LinkReads -or
+        ($version -cne '3.14.10' -and -not $RosterCompatibility) -or $IsolationProfile -eq 'original')) {
+    throw 'Roster requires Green, LinkReads and the reference runtime or explicit compatibility mode.'
+}
+if ($IsolationProfile -eq 'original' -and ($Green -or $LinkReads -or $ReadMigrationLast)) {
+    throw 'The original isolation profile applies only migrations 001 through 003.'
+}
+if ($IsolationProfile -eq 'post-006' -and (-not $Green -or -not $LinkReads)) {
+    throw 'The post-006 isolation profile requires Green and LinkReads.'
+}
+if ($Full -and $IsolationProfile -ne 'post-006') {
+    throw 'Full discovery requires the post-006 isolation profile.'
+}
+
+if ($AuthorityFoundation -and $IsolationProfile -ne 'post-006') {
+    throw 'The INT-001 authority tests require the post-006 profile.'
+}
+if ($Roster -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
+    throw 'Use both Full and AuthorityFoundation for combined roster regression, or neither for roster-only tests.'
+}
+
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Roster) { 'QISHA-s1-bl-002-batch-1-postgres-http' } else { 's1-bl-001-batch-2' }
-$log = Join-Path $LogDir ("${tag}-${mode}-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+$tag = if ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
+"Isolation profile: $IsolationProfile, full discovery: $Full, roster: $Roster, roster compatibility: $RosterCompatibility" | Tee-Object -FilePath $log -Append
 
 $scratchRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
 $directory = [IO.DirectoryInfo]::new($scratchRoot)
@@ -58,8 +83,9 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_BL002_POSTGRES', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
-    'QISHA_F05_03_SYSTEM_ID', 'PSYCOPG_IMPL', 'PATH')
+    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
+    'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
@@ -154,36 +180,91 @@ try {
     if ($LinkReads -and $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
+    if ($AuthorityFoundation -or $Roster) { $schema += @('-f', 'infra/local/007_qisha_int001_authority.sql',
+        '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
+        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
     if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
+    "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -
     if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable application login.' }
+
+    if ($AuthorityFoundation -or $Roster) {
+        $m01Password = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+        "ALTER ROLE qisha_int001_m01 PASSWORD '$m01Password';" | & $psql @connection -f -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable credential login.' }
+        Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
+            "127.0.0.1:${port}:${database}:qisha_int001_m01:$m01Password"
+        )
+    }
+
+    if ($IsolationProfile -ne 'off') {
+        $workerPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+        "ALTER ROLE qisha_worker PASSWORD '$workerPassword';" | & $psql @connection -f -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable worker login.' }
+        Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
+            "127.0.0.1:${port}:${database}:qisha_worker:$workerPassword"
+        )
+    }
+    $env:QISHA_INT001_POSTGRES = if ($AuthorityFoundation) { '1' } else { '0' }
+    $env:QISHA_BATCH3_POSTGRES = '0'
+    $env:QISHA_BL002_POSTGRES = if ($Roster) { '1' } else { '0' }
+    $env:QISHA_F05_03_TEST = if ($IsolationProfile -ne 'off') { '1' } else { '0' }
+    $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
+    $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
+    $pattern = if ($Full) { 'test*.py' }
+               elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
+               elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
+               elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
+               else { 'test_s1_bl_001_program_create*.py' }
 
     $env:QISHA_BL001_POSTGRES = '1'
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
     $env:QISHA_F05_03_PSQL = $psql
     $env:QISHA_F05_03_PORT = "$port"
     $env:QISHA_F05_03_SYSTEM_ID = $systemId
-    $env:QISHA_BL002_POSTGRES = if ($Roster) { '1' } else { '0' }
-    $pattern = if ($Full) { 'test*.py' }
-               elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
-               else { 'test_s1_bl_001_program_create*.py' }
-    if ($Roster) {
-        Invoke-CheckedNative 'git' @('status', '--short', '--branch') | Tee-Object -FilePath $log -Append
-        Invoke-CheckedNative 'git' @('rev-parse', 'HEAD', 'origin/main') | Tee-Object -FilePath $log -Append
-    }
     $ErrorActionPreference = 'Continue'
     & $Python -B -m unittest discover -s tests -p $pattern -v 2>&1 |
         ForEach-Object {
             # Windows PowerShell wraps native stderr, including blank lines, in ErrorRecord.
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message }
             else { $_.ToString() }
-        } | Tee-Object -FilePath $log -Append
+        } | Tee-Object -FilePath $log -Append -OutVariable testOutput
     $runExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
-    if ($Roster -and $Full) {
+    if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
+        $expectedCounts = @{}
+        if ($Full -or (-not $AuthorityFoundation -and -not $Roster)) { $expectedCounts['test_f05_03_postgres'] = 11 }
+        if ($Roster) {
+            $expectedCounts['test_s1_bl_002_roster_application_writers'] = 5
+            $expectedCounts['test_s1_bl_002_roster_batch1'] = 20
+            $expectedCounts['test_s1_bl_002_roster_canonical'] = 5
+            $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
+        }
+        if ($AuthorityFoundation) { $expectedCounts['test_qisha_int001_authority'] = 13 }
+        if ($Full) {
+            $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
+            $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
+        }
+        foreach ($module in $expectedCounts.Keys) {
+            $pattern = '^test_\w+ \(' + [regex]::Escape($module) + '\.[\w.]+\) \.\.\. '
+            $records = @($testOutput | Select-String -Pattern $pattern)
+            # A test that logs during execution can emit its final "ok" on the next line.
+            $completed = @($testOutput -join "`n" | Select-String -AllMatches -Pattern (
+                '(?m)' + $pattern + '(?:ok$|[^\r\n]*?(?:\r?\n(?!test_)[^\r\n]*)*?\r?\nok$)'
+            ))
+            $count = if ($completed.Count) { $completed[0].Matches.Count } else { 0 }
+            if ($records.Count -ne $expectedCounts[$module] -or $count -ne $expectedCounts[$module]) {
+                "REQUIRED SUITE FAILED: $module expected=$($expectedCounts[$module]) observed=$($records.Count) passed=$count" |
+                    Tee-Object -FilePath $log -Append
+                $runExit = 1
+            }
+        }
+        "profile verification exit=$runExit" | Tee-Object -FilePath $log -Append
+    }
+    if ($runExit -eq 0 -and $Roster -and $Full) {
         foreach ($check in @('check_module_boundaries.py', 'check_repository_foundation.py',
                             'check_tracked_credentials.py')) {
             Invoke-CheckedNative $Python @('-B', "infra/$check") | Tee-Object -FilePath $log -Append
@@ -192,7 +273,8 @@ try {
             Invoke-CheckedNative $Python @('-B', 'infra/check_local_l2_environment.py', '--profile', $profile) |
                 Tee-Object -FilePath $log -Append
         }
-        Invoke-CheckedNative 'git' @('diff', '--check') | Tee-Object -FilePath $log -Append
+        Invoke-CheckedNative 'git' @('diff', '--check')
+        Invoke-CheckedNative 'git' @('diff', '--cached', '--check')
     }
 } catch {
     "BLOCKED: $($_.Exception.Message)" | Tee-Object -FilePath $log -Append

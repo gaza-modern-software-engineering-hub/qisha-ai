@@ -69,6 +69,7 @@ class _PostgresRosterStore:
     @contextmanager
     def open(self, actor, *, write):
         refusal = None
+        receipt = None
         try:
             if actor is None or not self.access.current(actor):
                 raise _StorageUnavailable
@@ -82,11 +83,18 @@ class _PostgresRosterStore:
                     raise _StorageUnavailable
                 sql.execute("SELECT app.bind_session(%s)", (proof,))
                 self._verify_tenant(sql, actor.tenant_id)
+                canonical = getattr(self.access, "bind_transaction", None)
+                if canonical is not None:
+                    guards.enter_context(canonical(sql, actor))
+                    if not self.access.current(actor):
+                        refusal = _PublicationDenied("unauthenticated")
+                        raise refusal
                 store = _RosterTransaction(sql, write, self.replay_secret, self.checkpoint)
                 yield store
                 if write:
                     # Recheck and lock the disposable session grant through commit.
-                    sql.execute("SELECT app.lock_program_create_grant()")
+                    if canonical is None:
+                        sql.execute("SELECT app.lock_program_create_grant()")
                     self._verify_tenant(sql, actor.tenant_id)
                     if not self.access.current(actor):
                         refusal = _PublicationDenied("unauthenticated")
@@ -95,14 +103,17 @@ class _PostgresRosterStore:
                         sql.execute("SET CONSTRAINTS ALL IMMEDIATE")
                 if store.has_success or (not write and store.has_publication_check):
                     # The fence outlives transaction exit and cannot suppress errors.
-                    guard = self.assignment_guard()
-                    guard.__enter__()
-                    guards.callback(guard.__exit__, None, None, None)
+                    if canonical is None:
+                        guard = self.assignment_guard()
+                        guard.__enter__()
+                        guards.callback(guard.__exit__, None, None, None)
                     try:
                         store.check_publication(lambda: self._verify_tenant(sql, actor.tenant_id))
                     except _PublicationDenied as error:
                         refusal = error
                         raise
+                if canonical is not None and store.has_success:
+                    receipt = store.success_receipt
         except CancelledError:
             raise
         except Exception as error:
@@ -110,7 +121,35 @@ class _PostgresRosterStore:
             # another audit transaction. Exit/cleanup failures may follow COMMIT.
             if refusal is error:
                 raise
+            if receipt is not None and isinstance(error, psycopg.OperationalError):
+                if self._reconcile_committed(actor, proof, receipt):
+                    return
             raise _StorageUnavailable from error
+
+    def _reconcile_committed(self, actor, proof, receipt):
+        event_id, resource_id, action = receipt
+        try:
+            with psycopg.connect(self.dsn, hostaddr=_LOOPBACK, row_factory=dict_row) as sql:
+                sql.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                if not sql.execute(_RUNTIME_CHECK, self.identity).fetchone()["trusted"]:
+                    return False
+                sql.execute("SELECT app.bind_session(%s)", (proof,))
+                self._verify_tenant(sql, actor.tenant_id)
+                with self.access.bind_transaction(sql, actor):
+                    if not self.access.current(actor):
+                        return False
+                    result = sql.execute("""
+                        SELECT EXISTS (SELECT 1 FROM audit.roster_event
+                            WHERE (tenant_id, id, stream) = (%s, %s, 'success')
+                              AND detail::jsonb ->> 'actor_id' = %s
+                              AND detail::jsonb ->> 'resource_id' = %s
+                              AND detail::jsonb ->> 'action' = %s) AS committed
+                    """, (actor.tenant_id, event_id, actor.user_id, resource_id, action)).fetchone()
+                    return result["committed"] is True
+        except CancelledError:
+            raise
+        except Exception:
+            return False
 
     @staticmethod
     def _verify_tenant(sql, tenant):
@@ -126,6 +165,7 @@ class _RosterTransaction:
         self.replay_secret = replay_secret
         self.checkpoint = checkpoint
         self.has_success = False
+        self.success_receipt = None
         self._receipt = None
         self._publication_check = None
 
@@ -145,8 +185,8 @@ class _RosterTransaction:
         if for_write:
             _lock(self.sql, "bl002-group", tenant, group_id)
         return self.sql.execute("""
-            SELECT program_id::text, cohort_id::text, id::text AS group_id
-            FROM core.cohort_group WHERE tenant_id = %s AND id = %s
+            SELECT program_id::text, cohort_id::text, group_id::text
+            FROM app.roster_group_scope(%s, %s)
         """, (tenant, group_id)).fetchone()
 
     def group_roster(self, tenant, group_id):
@@ -298,7 +338,9 @@ class _RosterTransaction:
         if cursor.rowcount != 1:
             raise _StorageUnavailable
         self._head(tenant, stream)
-        self.has_success |= stream == "success"
+        if stream == "success":
+            self.has_success = True
+            self.success_receipt = event.event_id, event.resource_id, event.action
 
 
 def create_postgres_roster_handler(*, access, application_dsn, resolve_db_proof, assignment_guard, replay_secret,
@@ -317,7 +359,7 @@ def create_postgres_roster_handler(*, access, application_dsn, resolve_db_proof,
         raise ValueError("Expected the disposable F05-03 application connection") from None
     if type(replay_secret) is not bytes or len(replay_secret) < 32 or not callable(resolve_db_proof):
         raise ValueError("Expected a stable local replay secret and a trusted DB proof resolver")
-    if not callable(assignment_guard):
+    if not callable(assignment_guard) and not callable(getattr(access, 'bind_transaction', None)):
         raise ValueError("Expected a current assignment fence")
     store = _PostgresRosterStore(access, application_dsn, int(port), resolve_db_proof, assignment_guard,
                                 replay_secret, checkpoint or (lambda *_: None))
