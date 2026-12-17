@@ -15,6 +15,14 @@ _DUTIES = {
 }
 
 
+class _AssignmentSnapshot:
+    def __init__(self, rows):
+        self.rows = tuple(rows)
+
+    def assignments(self, **kwargs):
+        return self.rows
+
+
 class LocalRosterAccess:
     policy_version = POLICY_VERSION
 
@@ -83,20 +91,31 @@ class LocalRosterAccess:
             return "reauth_required"
         return "not_found" if result.decision is Decision.NOT_FOUND else "forbidden"
 
-    def publication_failure(self, actor, *, scope, resource_id, state, action, clock):
+    def publication_failure(self, actor, *, scope, resource_id, state, action, clock, verify_binding):
+        if not self.current(actor):
+            return "unauthenticated"
         failure = self.permit(
             actor, scope=scope, resource_id=resource_id, state=state, action=action, now=clock(),
         )
         if failure is not None:
-            return failure
-        # The policy recorder can block. Recheck time-bound evidence after it returns.
-        if not self._role_covers(actor, scope) or not _within_scope(
-            reader=self._assignments, principal=actor, resource=self._resource(actor, scope, resource_id, state),
-            duty=_DUTIES.get(actor.active_role), as_of=clock(),
-        ):
+            return failure if self.current(actor) else "unauthenticated"
+        # Materialize even lazy readers under the assignment fence. Sample time
+        # after the final database round trip and the identity lookups.
+        snapshot = _AssignmentSnapshot(self._assignments.assignments(
+            tenant_id=actor.tenant_id, user_id=actor.user_id, as_of=clock(),
+        ))
+        verify_binding()
+        if not self.current(actor):
+            return "unauthenticated"
+        if not self._role_covers(actor, scope):
             return "forbidden"
         if action == Action.APPROVE and not self._sessions.has_fresh_step_up(actor.session_id):
             return "reauth_required"
+        if not _within_scope(
+            reader=snapshot, principal=actor, resource=self._resource(actor, scope, resource_id, state),
+            duty=_DUTIES.get(actor.active_role), as_of=clock(),
+        ):
+            return "forbidden"
         return None
 
     @staticmethod

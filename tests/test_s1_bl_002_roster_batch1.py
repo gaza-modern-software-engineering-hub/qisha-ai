@@ -7,6 +7,7 @@ run against the synthetic scope until S1-BL-001 and durable storage are wired.
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -51,6 +52,7 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
                                         Role.TRAINING_MANAGER, 1),
         }
         accounts = {(actor.tenant_id, actor.user_id): actor for actor in identities.values()}
+        self.accounts = accounts
         self.assignment_rows = {
             actor.user_id: StaffAssignmentView(
                 tenant_id=actor.tenant_id, user_id=actor.user_id, program_id=PROGRAM,
@@ -442,6 +444,33 @@ class RosterDraftAndFreezeContracts(unittest.TestCase):
         self.assertEqual(roster["eligible_count"], 3)
 
 
+    def test_cursor_rejects_changed_actor_role_or_version(self):
+        path, _ = self.seed_draft()
+        listing = path + "/memberships"
+        cursor = self.request("GET", listing + "?limit=1")[2]["page"]["next_cursor"]
+        query = "?cursor=" + cursor
+        self.assert_problem(self.request("GET", listing + query, actor=self.trainer), 400)
+        self.assertEqual(self.put_member(path, next(iter(TRAINEES)), eligible=False)[0], 200)
+        self.assert_problem(self.request("GET", listing + query), 400)
+
+    def test_epoch_and_role_change_invalidate_replay(self):
+        key = str(uuid4())
+        self.assertEqual(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key)[0], 201)
+        account = TENANT, self.manager_id
+        self.accounts[account] = replace(self.accounts[account], auth_epoch=2)
+        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key), 401)
+        self.accounts[account] = replace(self.accounts[account], auth_epoch=1)
+        self.actor = self.sign_in("manager")
+        self.sessions._assigned_roles = lambda _: (Role.TRAINING_MANAGER, Role.TRAINER)
+        switched = self.sessions.switch_role(self.actor.identifier, Role.TRAINER, self.proof(self.actor))
+        self.assertIs(switched.status, session.SessionStatus.ACTIVE)
+        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, idempotency_key=key), 401)
+        self.accounts[account] = replace(self.accounts[account], role=Role.TRAINER)
+        self.assignment_rows[self.manager_id] = replace(self.assignment_rows[self.manager_id], duty="trainer")
+        self.assert_problem(self.request("POST", ROSTER_VERSIONS, {}, actor=switched.session,
+                                         idempotency_key=key), 403)
+
+
 class FrozenRosterDenominatorContracts(unittest.TestCase):
     def setUp(self):
         self.scope = {"tenant_id": TENANT, **PUBLIC_SCOPE, "roster_version_id": fixture_id("roster")}
@@ -492,3 +521,10 @@ class FrozenRosterDenominatorContracts(unittest.TestCase):
         }
         self.assertEqual(calculate_roster_denominator(roster=conflicting, observations=[]),
                          {"code": "calculation_rejected"})
+
+    def test_empty_frozen_snapshot_and_missing_observation_values(self):
+        roster = {"scope": self.scope, "status": "frozen", "memberships": []}
+        observations = [{"trainee_in_program_id": next(iter(TRAINEES)), "occasion": "post", "score": None}]
+        self.assertEqual(calculate_roster_denominator(roster=roster, observations=observations), {"E": 0})
+        roster["memberships"] = self.memberships
+        self.assertEqual(calculate_roster_denominator(roster=roster, observations=observations), {"E": 3})

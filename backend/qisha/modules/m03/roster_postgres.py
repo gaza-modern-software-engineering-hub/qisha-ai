@@ -1,5 +1,6 @@
 """PostgreSQL roster and M12 audit transactions for the disposable L2 runtime."""
 
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -43,6 +44,18 @@ _RUNTIME_CHECK = """
 """
 
 
+@contextmanager
+def _transaction(sql):
+    try:
+        with sql.transaction():
+            yield
+    except _PublicationDenied:
+        # A driver can preserve the original exception on a failed rollback.
+        if sql.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            raise _StorageUnavailable from None
+        raise
+
+
 class _PostgresRosterStore:
     def __init__(self, access, dsn, port, resolve_proof, assignment_guard, replay_secret, checkpoint):
         self.access = access
@@ -55,6 +68,7 @@ class _PostgresRosterStore:
 
     @contextmanager
     def open(self, actor, *, write):
+        refusal = None
         try:
             if actor is None or not self.access.current(actor):
                 raise _StorageUnavailable
@@ -62,7 +76,7 @@ class _PostgresRosterStore:
             if type(proof) is not str or not 1 <= len(proof) <= 256 or "\x00" in proof:
                 raise _StorageUnavailable
             with closing(psycopg.connect(self.dsn, hostaddr=_LOOPBACK, row_factory=dict_row,
-                                         autocommit=True)) as sql, ExitStack() as guards, sql.transaction():
+                                         autocommit=True)) as sql, ExitStack() as guards, _transaction(sql):
                 sql.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if not sql.execute(_RUNTIME_CHECK, self.identity).fetchone()["trusted"]:
                     raise _StorageUnavailable
@@ -75,17 +89,27 @@ class _PostgresRosterStore:
                     sql.execute("SELECT app.lock_program_create_grant()")
                     self._verify_tenant(sql, actor.tenant_id)
                     if not self.access.current(actor):
-                        raise _PublicationDenied("unauthenticated")
+                        refusal = _PublicationDenied("unauthenticated")
+                        raise refusal
                     if store.has_success:
                         sql.execute("SET CONSTRAINTS ALL IMMEDIATE")
-                        # ExitStack releases this fence only after transaction exit.
-                        guard = self.assignment_guard()
-                        guard.__enter__()
-                        # Releasing a lock cannot suppress a transaction failure.
-                        guards.callback(guard.__exit__, None, None, None)
-                        store.check_publication()
-                        self._verify_tenant(sql, actor.tenant_id)
-        except (psycopg.Error, KeyError, TypeError, ValueError, OSError) as error:
+                if store.has_success or (not write and store.has_publication_check):
+                    # The fence outlives transaction exit and cannot suppress errors.
+                    guard = self.assignment_guard()
+                    guard.__enter__()
+                    guards.callback(guard.__exit__, None, None, None)
+                    try:
+                        store.check_publication(lambda: self._verify_tenant(sql, actor.tenant_id))
+                    except _PublicationDenied as error:
+                        refusal = error
+                        raise
+        except CancelledError:
+            raise
+        except Exception as error:
+            # Only a refusal originating inside the transaction can justify
+            # another audit transaction. Exit/cleanup failures may follow COMMIT.
+            if refusal is error:
+                raise
             raise _StorageUnavailable from error
 
     @staticmethod
@@ -102,15 +126,20 @@ class _RosterTransaction:
         self.replay_secret = replay_secret
         self.checkpoint = checkpoint
         self.has_success = False
+        self._receipt = None
         self._publication_check = None
 
     def authorize_publication(self, check):
         self._publication_check = check
 
-    def check_publication(self):
+    @property
+    def has_publication_check(self):
+        return self._publication_check is not None
+
+    def check_publication(self, verify_binding):
         if self._publication_check is None:
             raise _StorageUnavailable
-        self._publication_check()
+        self._publication_check(verify_binding)
 
     def group(self, tenant, group_id, *, for_write):
         if for_write:
@@ -172,11 +201,18 @@ class _RosterTransaction:
 
     def replay(self, key, now):
         row = self.sql.execute("""
-            SELECT roster_id::text FROM core.roster_replay
+            SELECT roster_id::text, expires_at FROM core.roster_replay
             WHERE (tenant_id, group_id, actor_id, auth_epoch, key_digest) = (%s, %s, %s, %s, %s)
               AND expires_at > %s
         """, (*self._replay_key(key), now)).fetchone()
+        self._receipt = (key, row) if row else None
         return row["roster_id"] if row else None
+
+    def receipt_current(self, key, now, roster_id):
+        # Receipts are immutable to the application. Avoid a delayed query
+        # after the last identity, assignment and step-up checks.
+        return bool(self._receipt and self._receipt[0] == key
+                    and self._receipt[1]["roster_id"] == roster_id and now < self._receipt[1]["expires_at"])
 
     def publish(self, roster, event, *, previous=None, replay=None):
         tenant, roster_id = roster.tenant_id, roster.id
@@ -285,4 +321,7 @@ def create_postgres_roster_handler(*, access, application_dsn, resolve_db_proof,
         raise ValueError("Expected a current assignment fence")
     store = _PostgresRosterStore(access, application_dsn, int(port), resolve_db_proof, assignment_guard,
                                 replay_secret, checkpoint or (lambda *_: None))
-    return _RosterHandler(access=access, store=store, clock=clock, replay_ttl=replay_ttl)
+    # Domain separation keeps cursor signatures distinct from UUID receipt keys.
+    cursor_key = digest(replay_secret, b"qisha.roster.cursor.v1", "sha256")
+    return _RosterHandler(access=access, store=store, clock=clock, replay_ttl=replay_ttl,
+                          cursor_key=cursor_key)

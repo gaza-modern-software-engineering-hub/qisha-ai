@@ -1,6 +1,7 @@
 """L2 HTTP binding for W04-03 R-01 through R-07."""
 
 from collections.abc import Mapping
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -116,8 +117,7 @@ class _MemoryRosterStore:
             yield self
 
     def authorize_publication(self, check):
-        # This fixture store publishes immediately after recording its audit event.
-        pass
+        check(lambda: None)
 
     def group(self, tenant, group_id, *, for_write):
         return self._groups.get((tenant, group_id))
@@ -136,10 +136,15 @@ class _MemoryRosterStore:
         entry = self._replays.get(key)
         return entry[0] if entry else None
 
+    def receipt_current(self, key, now, roster_id):
+        return self.replay(key, now) == roster_id
+
     def append(self, event):
         try:
             if self._audit(event) is not False:
                 return
+        except CancelledError:
+            raise
         except Exception:
             pass
         raise _StorageUnavailable
@@ -154,17 +159,18 @@ class _MemoryRosterStore:
 
 
 class _RosterHandler:
-    def __init__(self, *, access, store, clock, replay_ttl):
+    def __init__(self, *, access, store, clock, replay_ttl, cursor_key=None):
         if replay_ttl.total_seconds() <= 0:
             raise ValueError("Replay TTL must be positive")
         self._access = access
         self._store = store
         self._clock = clock
         self._replay_ttl = replay_ttl
-        self._cursor_key = token_bytes(32)
+        self._cursor_key = cursor_key or token_bytes(32)
 
     def __call__(self, method, path, headers, body=None):
-        meta = {"privacy_level": "L2", "synthetic": True, "request_id": str(uuid4())}
+        meta = {"privacy_level": "L2", "synthetic": True, "request_id": str(uuid4()),
+                "policy_version": self._access.policy_version}
         headers = _headers(headers)
         if headers is None or not isinstance(path, str):
             return _problem("malformed_request", {}, meta)
@@ -178,18 +184,19 @@ class _RosterHandler:
         if resource_id is None:
             return _problem("not_found", headers, meta)
 
+        unsafe = method not in ("GET", "HEAD", "OPTIONS")
         with self._access.session_guard():
             actor, failure = self._access.authenticate(
-                _session_token(headers.get("cookie", "")), headers, unsafe=method != "GET",
+                _session_token(headers.get("cookie", "")), headers, unsafe=unsafe,
             )
             if failure:
                 return _problem(failure, headers, meta)
             try:
                 # Publish the HTTP response only after the store transaction commits.
-                with self._store.open(actor, write=method != "GET") as store:
+                with self._store.open(actor, write=unsafe) as store:
                     if group_route:
                         return self._group(store, method, resource_id, query, body, headers, meta, actor)
-                    roster = store.roster(actor.tenant_id, resource_id, for_write=method != "GET")
+                    roster = store.roster(actor.tenant_id, resource_id, for_write=unsafe)
                     if roster is None:
                         return _problem("not_found", headers, meta)
                     return self._version(store, method, roster, route[2], route[3], query, body,
@@ -208,8 +215,6 @@ class _RosterHandler:
                 return _problem("unavailable", headers, meta)
 
     def _group(self, store, method, group_id, query, body, headers, meta, actor):
-        if method not in ("GET", "POST"):
-            return _problem("method_not_allowed", headers, meta, allow="GET, POST")
         scope = store.group(actor.tenant_id, group_id, for_write=method == "POST")
         if (scope is None or set(scope) != set(_PUBLIC_SCOPE_FIELDS)
                 or scope["group_id"] != group_id
@@ -222,20 +227,26 @@ class _RosterHandler:
         )
         if visibility:
             return _problem("unavailable" if visibility == "unavailable" else "not_found", headers, meta)
+        if method not in ("GET", "POST"):
+            return _problem("method_not_allowed", headers, meta, allow="GET, POST")
         if method == "POST":
             failure = self._access.permit(
                 actor, scope=scope, resource_id=group_id, state="draft", action="C", now=now,
             )
             if failure:
                 return _problem(failure, headers, meta)
-        if query:
+        try:
+            # Batch 1 has at most one version, so no continuation cursor exists.
+            _parse_query(query, {"limit"} if method == "GET" else set())
+        except (KeyError, ValueError):
             return _problem("malformed_request", headers, meta)
         roster = store.group_roster(*key)
         if method == "GET":
+            self._guard_publication(store, actor, scope, group_id, "draft", "R")
             data = [] if roster is None else [
                 roster.projection(meta, pseudonyms_only=self._access.pseudonyms_only(actor))
             ]
-            return _json(200, {"data": data, "page": {"has_more": False}, "meta": meta})
+            return _json(200, {"data": data, "page": {"has_more": False, "next_cursor": None}, "meta": meta})
 
         if not self._json_content(headers):
             return _problem("unsupported_media_type", headers, meta)
@@ -251,18 +262,18 @@ class _RosterHandler:
             if store.replay(replay_key, now) == roster.id:
                 self._guard_publication(
                     store, actor, scope, group_id, "draft", "C",
-                    replay_is_current=lambda: store.replay(replay_key, self._clock()) == roster.id,
+                    replay_is_current=lambda: store.receipt_current(replay_key, self._clock(), roster.id),
                 )
                 store.append(self._event("roster.replayed", actor, now, "R", roster=roster,
                                          request_id=meta["request_id"]))
-                return _json(201, roster.projection(meta, pseudonyms_only=False), replay=True)
+                return _json(201, roster.projection(meta, pseudonyms_only=False), etag=roster.etag, replay=True)
             return self._deny(store, "state_conflict", actor, now, "C", headers, meta)
         self._guard_publication(store, actor, scope, group_id, "draft", "C")
         roster = _Roster(str(uuid4()), actor.tenant_id, scope)
         event = self._event("roster.draft_created", actor, now, "C", roster=roster,
                             request_id=meta["request_id"])
         store.publish(roster, event, replay=(replay_key, now + self._replay_ttl))
-        return _json(201, roster.projection(meta, pseudonyms_only=False))
+        return _json(201, roster.projection(meta, pseudonyms_only=False), etag=roster.etag)
 
     def _version(self, store, method, roster, suffix, member_id, query, body, headers, meta, actor):
         if suffix == "/freeze" and member_id is not None:
@@ -293,6 +304,8 @@ class _RosterHandler:
             if failure:
                 return _problem(failure, headers, meta)
         pseudonyms_only = self._access.pseudonyms_only(actor)
+        if method == "GET":
+            self._guard_publication(store, actor, roster.scope, roster.id, roster.status, "R")
         if method == "GET" and suffix == "/memberships":
             return self._memberships(roster, actor, pseudonyms_only, query, headers, meta)
         if query:
@@ -311,13 +324,18 @@ class _RosterHandler:
         return self._change_member(store, method, roster, member_id, body, headers, meta, actor, now)
 
     def _guard_publication(self, store, actor, scope, resource_id, state, action, *, replay_is_current=None):
-        def check():
+        def check(verify_binding):
             failure = self._access.publication_failure(
                 actor, scope=scope, resource_id=resource_id, state=state, action=action, clock=self._clock,
+                verify_binding=verify_binding,
             )
             if failure is None and replay_is_current is not None and not replay_is_current():
                 failure = "state_conflict"
             if failure is not None:
+                if failure in ("unauthenticated", "unavailable"):
+                    raise _PublicationDenied(failure)
+                if action == "R":
+                    raise _PublicationDenied("not_found")
                 raise _PublicationDenied(failure, audit_action=action)
 
         store.authorize_publication(check)
@@ -337,7 +355,7 @@ class _RosterHandler:
 
     def _memberships(self, roster, actor, pseudonyms_only, query, headers, meta):
         binding = (actor.tenant_id, actor.user_id, actor.session_id, actor.active_role.value,
-                   roster.id, roster.version)
+                   actor.auth_epoch, roster.id, roster.version)
         try:
             limit, _, cursor = _parse_query(query, {"limit", "cursor"})
             after = ""
@@ -410,6 +428,7 @@ class _RosterHandler:
             return self._deny(store, "validation_failed", actor, now, "A", headers, meta)
         if not count_eligible_memberships(roster.members.values()):
             return self._deny(store, "validation_failed", actor, now, "A", headers, meta)
+        now = self._clock()
         frozen = replace(roster, version=roster.version + 1, frozen_at=now, frozen_by=actor.user_id)
         event = self._event("roster.frozen", actor, now, "A", roster=frozen, reason="roster_confirmed",
                             request_id=meta["request_id"], previous=roster)
@@ -452,6 +471,8 @@ class _RosterHandler:
                     action="R", now=self._clock(),
                 )):
                     return None
+                if actor is not None:
+                    self._guard_publication(store, actor, expected, roster_id, roster.status, "R")
                 return {
                     "scope": dict(zip(ROSTER_SCOPE_FIELDS, key)), "status": roster.status,
                     "memberships": tuple(
@@ -459,7 +480,7 @@ class _RosterHandler:
                         for member in roster.members.values()
                     ),
                 }
-        except _StorageUnavailable:
+        except (_PublicationDenied, _StorageUnavailable):
             return None
 
 
