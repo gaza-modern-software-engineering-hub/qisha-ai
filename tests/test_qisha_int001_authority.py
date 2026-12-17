@@ -451,7 +451,15 @@ class AuthorityFoundationTests(unittest.TestCase):
                 with self.connect() as sql:
                     sql.execute("UPDATE gov.independent_delegation SET revoked_at=NULL WHERE (tenant_id,id)=(%s,%s)",
                                 (self.tenant, delegation))
-            # Same requester, now explicitly switched to ExpertApprover.
+            # The requester has current scoped read authority after switching roles.
+            status, _, pending_grant = handler(
+                "POST", "/api/v1/grants", headers(admin, admin_csrf), grant_input)
+            self.assertEqual(status, 201, pending_grant)
+            pending_path = f"/api/v1/grants/{pending_grant['id']}"
+            status, _, group_only = handler("POST", "/api/v1/grants", headers(admin, admin_csrf),
+                {**grant_input, "scope": {**scope, "group_id": str(self.other_group)}})
+            self.assertEqual(status, 202, group_only)
+            requester_delegation = uuid4()
             with self.connect() as sql:
                 requester = sql.execute("SELECT user_id FROM core.session WHERE token_sha256=%s",
                                         (sha256(admin.encode()).digest(),)).fetchone()[0]
@@ -460,13 +468,51 @@ class AuthorityFoundationTests(unittest.TestCase):
                         validity,requested_by,approved_by,audit_ref)
                     VALUES (%s,%s,%s,'ExpertApprover',%s,%s,tstzrange(%s,NULL),%s,%s,%s)
                 """, (self.tenant, uuid4(), requester, self.program, self.cohort, starts, self.user, self.reviewer, uuid4()))
+                sql.execute("""
+                    INSERT INTO core.staff_assignment (tenant_id,id,user_id,program_id,cohort_id,duty,validity)
+                    VALUES (%s,%s,%s,%s,%s,'reviewer',tstzrange(%s,NULL))
+                """, (self.tenant, uuid4(), requester, self.program, self.cohort, starts))
+                sql.execute("""
+                    INSERT INTO gov.independent_delegation (tenant_id,id,expert_id,delegated_by,scope_ref,
+                        auth_epoch,validity,approval_ref,may_approve,may_revoke,program_id,cohort_id)
+                    VALUES (%s,%s,%s,%s,%s,1,
+                        tstzrange(%s,clock_timestamp() + interval '10 minutes'),%s,true,true,%s,%s)
+                """, (self.tenant, requester_delegation, requester, self.reviewer, self.cohort,
+                      starts, uuid4(), self.program, self.cohort))
             admin_service, admin_session = sign_in(Identity(str(self.tenant), str(requester), Role.ORG_ADMIN, 1))
             from qisha.modules.m01.contracts import RequestProof
             switched = admin_service.switch_role(admin_session.identifier, Role.EXPERT_APPROVER,
                 RequestProof(admin_session.csrf_token, ORIGIN, None, "same-origin"))
             self.assertEqual(switched.status.value, "active")
             switched_headers = headers(switched.session.identifier, switched.session.csrf_token)
-            self.assertEqual(handler("GET", "/api/v1/grants", switched_headers)[2]["data"], [])
+            status, _, listing = handler("GET", "/api/v1/grants", switched_headers)
+            self.assertEqual(status, 200)
+            self.assertIn(pending_grant["id"], {row["id"] for row in listing["data"]})
+            self.assertNotIn(group_only["id"], {row["id"] for row in listing["data"]})
+            status, detail_headers, detail = handler("GET", pending_path, switched_headers)
+            self.assertEqual((status, detail["id"]), (200, pending_grant["id"]))
+            self.assertEqual(handler("GET", f"/api/v1/grants/{group_only['id']}", switched_headers)[0], 404)
+            status, _, problem = handler("POST", f"{pending_path}/approve",
+                {**switched_headers, "If-Match": detail_headers["ETag"]}, {"reason": {"code": "in_scope"}})
+            self.assertEqual((status, problem["code"]), (403, "separation_of_duties"))
+
+            @contextmanager
+            def foreign_connection(_):
+                with self.connect(postgres.APP) as sql:
+                    self.bind(sql, self.foreign)
+                    yield sql
+
+            foreign_handler = PostgresGovernanceHandler(open_application=foreign_connection,
+                session_policy=handler.session_policy, cursor_key=handler.cursor_key, reason_codes={"in_scope"})
+            self.assertEqual(foreign_handler("GET", "/api/v1/grants", switched_headers)[0], 401)
+            self.assertEqual(foreign_handler("GET", pending_path, switched_headers)[0], 401)
+
+            with self.connect() as sql:
+                sql.execute("UPDATE gov.independent_delegation SET revoked_at=clock_timestamp() "
+                            "WHERE (tenant_id,id)=(%s,%s)", (self.tenant, requester_delegation))
+            status, _, listing = handler("GET", "/api/v1/grants", switched_headers)
+            self.assertEqual((status, listing["data"]), (200, []))
+            self.assertEqual(handler("GET", pending_path, switched_headers)[0], 404)
             self.assertEqual(handler("GET", grant_path, switched_headers)[0], 404)
             self.assertEqual(handler("GET", grant_path, admin_headers)[0], 200)
             self.assertEqual(handler("GET", grant_path, trainer_headers)[0], 200)

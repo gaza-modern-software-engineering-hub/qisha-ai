@@ -119,15 +119,13 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     ) AS c(kind, roles, resource, purpose) WHERE c.kind = $1;
 $$;
 
-CREATE FUNCTION int001_private.reviewers(request gov.authority_request, checked_at timestamptz, for_revoke boolean)
-RETURNS SETOF uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT DISTINCT d.expert_id FROM gov.independent_delegation AS d
+CREATE FUNCTION int001_private.scoped_review_authority(request gov.authority_request, checked_at timestamptz, for_revoke boolean)
+RETURNS TABLE (expert_id uuid, delegated_by uuid) LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT DISTINCT d.expert_id, d.delegated_by FROM gov.independent_delegation AS d
     JOIN core.user_account AS u ON (u.tenant_id, u.id, u.auth_epoch) = (d.tenant_id, d.expert_id, d.auth_epoch)
     JOIN gov.role_assignment AS r ON (r.tenant_id, r.user_id) = (d.tenant_id, d.expert_id)
     JOIN core.staff_assignment AS a ON (a.tenant_id, a.user_id) = (d.tenant_id, d.expert_id)
     WHERE d.tenant_id = request.tenant_id AND u.active AND request.cohort_id IS NOT NULL
-      AND d.expert_id NOT IN (request.subject_id, request.requester_id)
-      AND d.delegated_by NOT IN (request.subject_id, request.requester_id)
       AND (d.program_id,d.cohort_id)=(request.program_id,request.cohort_id)
       AND CASE WHEN request.group_id IS NULL THEN d.group_id IS NULL
                ELSE d.group_id = request.group_id OR (d.group_id IS NULL AND d.covers_descendants
@@ -141,6 +139,16 @@ RETURNS SETOF uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
       AND a.duty = 'reviewer' AND a.revoked_at IS NULL AND a.validity @> checked_at
       AND (a.program_id, a.cohort_id) = (request.program_id, request.cohort_id)
       AND a.group_id IS NULL;
+$$;
+
+-- Decisions and pending-state calculations require independence from the
+-- request parties. BL-023 grant reads only require current scoped authority.
+CREATE FUNCTION int001_private.reviewers(request gov.authority_request, checked_at timestamptz, for_revoke boolean)
+RETURNS SETOF uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT DISTINCT a.expert_id
+    FROM int001_private.scoped_review_authority(request, checked_at, for_revoke) AS a
+    WHERE a.expert_id NOT IN (request.subject_id, request.requester_id)
+      AND a.delegated_by NOT IN (request.subject_id, request.requester_id);
 $$;
 
 CREATE FUNCTION int001_private.authority_view(request gov.authority_request, checked_at timestamptz) RETURNS jsonb
@@ -402,8 +410,11 @@ BEGIN
                OR (EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id,actor.session_id,r.program_id,r.cohort_id,r.group_id))
                    AND ((actor.user_id = r.subject_id AND (r.kind = 'role' OR actor.active_role = r.role))
                         OR (actor.active_role = 'ExpertApprover' AND actor.fresh_step_up
-                            AND EXISTS (SELECT 1 FROM int001_private.reviewers(r, checked_at, false) AS e(id)
-                                        WHERE e.id = actor.user_id)))))
+                            AND CASE WHEN r.kind = 'grant' THEN EXISTS (
+                                SELECT 1 FROM int001_private.scoped_review_authority(r, checked_at, false) AS e
+                                WHERE e.expert_id = actor.user_id)
+                            ELSE EXISTS (SELECT 1 FROM int001_private.reviewers(r, checked_at, false) AS e(id)
+                                         WHERE e.id = actor.user_id) END))))
         ORDER BY r.id;
 END;
 $$;
