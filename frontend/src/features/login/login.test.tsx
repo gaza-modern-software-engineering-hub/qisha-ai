@@ -7,7 +7,8 @@ import { createI18n, LOCALE_STORAGE_KEY } from '../../i18n/i18n';
 import LoginPage from './LoginPage';
 import type { Authenticator } from './types';
 
-const SECRET = 'S3cret-pass-123';
+// Synthetic credential generated per run; no credential literal is stored in the repository.
+const SECRET = `synthetic-${globalThis.crypto.randomUUID()}`;
 const IDENT = 'INST-424242';
 
 function renderLogin(authenticate?: Authenticator, onSuccess?: () => void) {
