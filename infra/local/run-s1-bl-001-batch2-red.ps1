@@ -2,6 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][string]$PgBin,
     [switch]$Green,
+    [switch]$Skills,
+    [switch]$Full,
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast
@@ -10,6 +12,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if ($Full -and -not $Skills) { throw 'Full requires Skills.' }
+if ($Skills) {
+    if ($LinkReads -or $ReadMigrationLast) { throw 'Use a separate read migration run.' }
+    $Green = $true
+}
 $Python = (Resolve-Path -LiteralPath $Python).Path
 $PgBin = (Resolve-Path -LiteralPath $PgBin).Path
 $version = & $Python -B -c 'import platform; print(platform.python_version())'
@@ -21,6 +28,9 @@ $logDir = Join-Path $checkout '.qisha-local/test-logs'
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
 $log = Join-Path $logDir ('s1-bl-001-batch-2-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+if ($Skills) {
+    $log = $log.Replace('s1-bl-001-batch-2-', 's1-bl-004-batch-1-')
+}
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
 
@@ -50,7 +60,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
 foreach ($name in $envNames) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -140,7 +150,9 @@ try {
     if ($LinkReads -and -not $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
-    if ($Green) {
+    if ($Skills) {
+        $schema += @('-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
+    } elseif ($Green) {
         $schema += @('-c', 'SELECT f05_03_test.reset_fixture()', '-f', 'infra/local/006_s1_bl_001_program_create.sql')
     }
     if ($LinkReads -and $ReadMigrationLast) {
@@ -151,13 +163,21 @@ try {
     "ALTER ROLE qisha_app PASSWORD '$appPassword';" | & $psql @connection -f -
     if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable application login.' }
 
-    $env:QISHA_BL001_POSTGRES = '1'
+    if ($Skills) {
+        $env:QISHA_BL004_POSTGRES = '1'
+        $env:QISHA_BL001_POSTGRES = '0'
+    } else {
+        $env:QISHA_BL001_POSTGRES = '1'
+    }
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
     $env:QISHA_F05_03_PSQL = $psql
     $env:QISHA_F05_03_PORT = "$port"
     $env:QISHA_F05_03_SYSTEM_ID = $systemId
     $ErrorActionPreference = 'Continue'
-    & $Python -B -m unittest discover -s tests -p 'test_s1_bl_001_program_create*.py' -v 2>&1 |
+    $pattern = if ($Full) { 'test*.py' } elseif ($Skills) {
+        'test_s1_bl_004_skill_definitions*.py'
+    } else { 'test_s1_bl_001_program_create*.py' }
+    & $Python -B -m unittest discover -s tests -p $pattern -v 2>&1 |
         ForEach-Object {
             # Windows PowerShell wraps native stderr, including blank lines, in ErrorRecord.
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message }
