@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$PgBin,
     [switch]$Green,
     [switch]$Skills,
+    [switch]$Imports,
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
@@ -17,6 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
+if ($Imports) { $Skills = $true }
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 if ($Skills) {
     if ($LinkReads -or $ReadMigrationLast -or $Roster -or $AuthorityFoundation -or $IsolationProfile -ne 'off') {
@@ -58,7 +60,7 @@ if ($Roster -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$tag = if ($Imports) { 's1-bl-025' } elseif ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
 $log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
@@ -90,7 +92,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
     'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
@@ -183,6 +185,7 @@ try {
     }
     if ($Skills) {
         $schema += @('-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
+        if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql') }
     } elseif ($Green) {
         $schema += @('-c', 'SELECT f05_03_test.reset_fixture()', '-f', 'infra/local/006_s1_bl_001_program_create.sql')
     }
@@ -208,7 +211,7 @@ try {
         )
     }
 
-    if ($IsolationProfile -ne 'off') {
+    if ($Imports -or $IsolationProfile -ne 'off') {
         $workerPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
         "ALTER ROLE qisha_worker PASSWORD '$workerPassword';" | & $psql @connection -f -
         if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable worker login.' }
@@ -222,13 +225,15 @@ try {
     $env:QISHA_F05_03_TEST = if ($IsolationProfile -ne 'off') { '1' } else { '0' }
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full -and -not $Skills) { '1' } else { '0' }
-    $pattern = if ($Full) { 'test*.py' }
+    $pattern = if ($Imports) { 'test_s1_bl_025*.py' }
+               elseif ($Full) { 'test*.py' }
                elseif ($Skills) { 'test_s1_bl_004*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
+    $env:QISHA_BL025_POSTGRES = if ($Imports) { '1' } else { '0' }
     $env:QISHA_BL004_POSTGRES = if ($Skills) { '1' } else { '0' }
     $env:QISHA_BL001_POSTGRES = if ($Skills) { '0' } else { '1' }
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }

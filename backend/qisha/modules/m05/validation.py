@@ -1,0 +1,65 @@
+"""T-08 typed findings from already vetted rows and server-resolved references."""
+from fractions import Fraction
+from datetime import datetime, timezone
+
+from .lifecycle import Finding
+
+
+def validate_observation(row, *, eligible, instrument, occurrences, items, assessors,
+                         bounds, parse, separator):
+    def reject(code):
+        return Finding(None, None, "rejected", code)
+
+    if not any(row.values()):
+        return reject("IMP-ROW-EMPTY")
+    member = eligible.get(row.get("trainee_pseudo_id"))
+    if not member:
+        return reject("EX-NOT-ELIGIBLE")
+    if (row.get("instrument_code"), row.get("instrument_version")) != instrument:
+        return reject("IMP-ROW-UNKNOWN-INSTRUMENT")
+    occasion = row.get("occasion")
+    occurrence = occurrences.get(occasion)
+    if not occurrence or row.get("assessment_occurrence_id", occurrence) != occurrence:
+        return reject("IMP-ROW-UNKNOWN-OCCURRENCE")
+    item, assessor = row.get("item_code", ""), row.get("assessor_ref", "")
+    if item and item not in items:
+        return reject("IMP-ROW-UNKNOWN-ITEM")
+    if assessor and assessor not in assessors:
+        return reject("IMP-ROW-TYPE-INVALID")
+    attempt = row.get("attempt_seq", "")
+    try:
+        if not attempt.isdecimal() or int(attempt) < 1:
+            return reject("IMP-ROW-ATTEMPT-INVALID")
+        attempt = int(attempt)
+    except ValueError:
+        return reject("IMP-ROW-ATTEMPT-INVALID")
+    try:
+        when = datetime.fromisoformat(row.get("assessment_timestamp", ""))
+        if when.tzinfo is None:
+            return reject("IMP-ROW-DATE-AMBIGUOUS")
+        when = when.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return reject("IMP-ROW-DATE-INVALID")
+    status = row.get("result_status")
+    if status not in ("submitted", "absent", "invalid", "exempt"):
+        return reject("IMP-ROW-ENUM-INVALID")
+    grain = "assessor" if assessor else "item" if item else "total"
+    if row.get("grain", grain) != grain:
+        return reject("IMP-ROW-ENUM-INVALID")
+    key = (member, instrument, occurrence, occasion, attempt, grain, item, assessor)
+    try:
+        score = parse(row.get("raw_score"), decimal_sep=separator)
+    except ValueError:
+        return reject("EX-AMBIGUOUS-DECIMAL")
+    if score is None:
+        reason = {"pre": "EX-MISSING-PRE", "post": "EX-MISSING-POST"}.get(occasion)
+        if not reason:
+            return reject("IMP-ROW-TYPE-INVALID")
+        return Finding(key, (None, when, status), "missing_incomplete", reason)
+    if status != "submitted":
+        return reject("IMP-ROW-TYPE-INVALID")
+    def rational(number):
+        return Fraction(number.numerator, number.denominator)
+    if not rational(bounds[0]) <= rational(score) <= rational(bounds[1]):
+        return reject("EX-INVALID-RANGE")
+    return Finding(key, (score, when))

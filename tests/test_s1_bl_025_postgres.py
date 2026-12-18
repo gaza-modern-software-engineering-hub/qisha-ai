@@ -1,0 +1,267 @@
+"""Disposable loopback integration using the F05-03 identity check."""
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import test_f05_03_postgres as pg
+
+
+@unittest.skipUnless(os.getenv("QISHA_BL025_POSTGRES") == "1", "requires -Imports")
+class StorageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pg.PostgresIsolationTests.setUpClass()
+        cls.db = pg.PostgresIsolationTests()
+
+    def setUp(self):
+        import psycopg
+        from qisha.modules.m05.import_gate import template_content_sha256
+        from qisha.modules.m05.storage import Store
+        self.db.seed()
+        self.template = {
+            "id": str(uuid4()), "format": "csv", "status": "approved",
+            "fields": {"pseudo_id": {"classification": "required", "type": "pseudo_id"}},
+            "max_rows": 10, "max_cell_chars": 100, "max_columns": 3, "max_bytes": 1024,
+        }
+        self.actor = str(uuid4())
+        self.scope = {"program_id": "f0503000-0000-4000-8000-000000000011", "cohort_id": pg.COHORT}
+        self.digest = template_content_sha256(self.template)
+        from json import dumps
+        self.db.rows(pg.ADMIN, f"""
+            UPDATE f05_03_private.session_grant SET definition_actor='{self.actor}',
+                definition_role='MEOfficer' WHERE tenant_id='{pg.TENANT_A}' AND login_role='qisha_app';
+            INSERT INTO defs.import_template_version
+            VALUES ('{pg.TENANT_A}', '{self.template["id"]}', 'T-08',
+                    '{dumps(self.template)}', '{self.digest}', 'approved');
+        """)
+        self.connect = lambda: psycopg.connect(host="127.0.0.1", port=self.db.port,
+                                               dbname=pg.DATABASE, user=pg.APP, autocommit=True)
+        self.allowed = True
+        self.fail = False
+        self.store = Store(self.connect, self.authority, self.audit, lambda *args: self.allowed)
+
+    def authority(self, db, scope, action):
+        db.execute("SELECT app.bind_session('l2-session-a')")
+        if self.allowed and scope == self.scope:
+            return pg.TENANT_A, self.actor
+
+    def audit(self, db, event, batch):
+        if self.fail:
+            raise RuntimeError
+        from qisha.modules.m12.ports import append_import_event
+        append_import_event(db, event, batch)
+
+    def create(self, key="one"):
+        return self.store.create(self.scope, self.template["id"], key)
+
+    def test_replay(self):
+        from qisha.modules.m05.lifecycle import Conflict
+        first = self.create()
+        self.assertEqual(first, self.create())
+        with self.assertRaises(Conflict):
+            self.store.create(self.scope, str(uuid4()), "one")
+        self.allowed = False
+        with self.assertRaises(PermissionError):
+            self.create()
+
+    def test_rollback(self):
+        self.fail = True
+        with self.assertRaises(RuntimeError):
+            self.create()
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".import_batch'), ["0"])
+
+    def test_tenant(self):
+        self.create()
+        self.assertEqual(self.db.rows(pg.APP, "BEGIN;" + self.db.bind(pg.TENANT_B)
+                                     + 'SELECT count(*) FROM "import".import_batch; COMMIT;'), ["0"])
+
+    def test_concurrent_create(self):
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(len(set(pool.map(self.create, ["same", "same"]))), 1)
+
+    def upload(self, batch, body, state="awaiting_upload"):
+        from dataclasses import replace
+        from test_f05_06_import_gate import ImportGateTests, NOW, PURPOSE
+        fixture = ImportGateTests()
+        fixture.setUp()
+        principal = replace(fixture.principal, tenant_id=pg.TENANT_A, user_id=self.actor)
+        resource = replace(fixture.batch, tenant_id=pg.TENANT_A, resource_id=batch,
+                           program_id=self.scope["program_id"], cohort_id=pg.COHORT,
+                           state=state, created_by=self.actor, owner_id=self.actor)
+        from types import SimpleNamespace
+        return self.store.upload(self.scope, resource, principal, PURPOSE, "text/csv",
+                                 lambda limit: body[:limit],
+                                 lambda **_: SimpleNamespace(decision="permit", reason_code=None),
+                                 lambda: NOW)
+
+    def test_upload_race(self):
+        batch = self.create()
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.upload(batch, b"pseudo_id\nSYN-L2-913\n"), range(2)))
+        self.assertEqual(sorted(r["status"] for r in results), [200, 201])
+        self.assertEqual(self.upload(batch, b"pseudo_id\nSYN-L2-913\n", "staged")["status"], 200)
+        self.assertEqual(self.upload(batch, b"pseudo_id\nSYN-L2-914\n", "staged")["status"], 409)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".source_record'), ["1"])
+
+    def test_rejection_and_audit_failure(self):
+        batch = self.create()
+        result = self.upload(batch, b"pseudo_id,email\nSYN-L2-913,private\n")
+        self.assertEqual(result["status"], 422)
+        self.assertNotIn("private", str(result))
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["rejected"])
+        batch = self.create("replacement")
+        self.fail = True
+        with self.assertRaises(RuntimeError):
+            self.upload(batch, b"pseudo_id\nSYN-L2-913\n")
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".source_record'), ["0"])
+
+    def test_no_direct_commit(self):
+        batch = self.create()
+        with self.connect() as db, db.transaction():
+            self.authority(db, self.scope, "upload")
+            with self.assertRaises(Exception) as error, db.transaction():
+                db.execute("""UPDATE "import".import_batch SET state='committed' WHERE id=%s""", (batch,))
+            self.assertEqual(error.exception.sqlstate, "42501")
+
+    def test_revoked_during_audit(self):
+        self.store.audit = lambda *_: setattr(self, "allowed", False)
+        with self.assertRaises(PermissionError):
+            self.create()
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".import_batch'), ["0"])
+
+    def test_duplicate_intent(self):
+        body = b"pseudo_id\nSYN-L2-913\n"
+        first = self.create()
+        self.assertEqual(self.upload(first, body)["status"], 201)
+        duplicate = self.create("duplicate")
+        self.assertEqual(self.upload(duplicate, body)["id"], first)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch '
+                                     'WHERE reimport_of IS NOT NULL'), ["discarded"])
+
+    def command(self, batch, action, version, counts=None, key="check"):
+        return self.store.command(self.scope, batch, action, version, counts, key)
+
+    def work(self, job, *, fail=False):
+        import psycopg
+        from qisha.modules.m05.lifecycle import Finding
+        from qisha.modules.m05.worker import perform
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"""
+            SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}',
+                sha256(convert_to('{proof}', 'UTF8')))
+        """)
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            self.fail = fail
+            from qisha.modules.m06.ports import ingest_committed
+            def ingest(db, batch, rows):
+                ingest_committed(db, batch, rows)
+                self.effects.extend(rows)
+            return perform(db, proof, job, lambda *args: self.allowed,
+                           lambda db, batch, rows: ([Finding(row["pseudo_id"], "1") for row in rows],
+                                                    {"synthetic": getattr(self, "snapshot", "snapshot")}),
+                           ingest, self.audit)
+
+    def validated(self):
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\nSYN-L2-913\n")
+        self.effects = []
+        job = self.command(batch, "validate", 2)
+        self.assertEqual(job, self.command(batch, "validate", 2))
+        counts = self.work(job)
+        self.assertEqual(counts["duplicate_collapsed"], 1)
+        self.assertEqual(self.effects, [])
+        return batch, counts
+
+    def test_atomic_commit(self):
+        from qisha.modules.m05.lifecycle import Conflict
+        batch, counts = self.validated()
+        with self.assertRaises(Conflict):
+            self.command(batch, "commit", 4, dict(counts, accepted=2), "stale")
+        with ThreadPoolExecutor(2) as pool:
+            jobs = list(pool.map(lambda _: self.command(batch, "commit", 4, counts, "commit"), range(2)))
+        self.assertEqual(jobs[0], jobs[1])
+        self.work(jobs[0])
+        self.assertEqual(len(self.effects), 1)
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
+                                     "WHERE event_type='import.committed'"), ["1"])
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM measurement.observation"), ["1"])
+        self.assertEqual(self.store.read(self.scope, batch, "diagnostics")[0]["reason_code"],
+                         "EX-DUP-IDENTICAL")
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["committed"])
+
+    def test_worker_rollback(self):
+        batch, counts = self.validated()
+        job = self.command(batch, "commit", 4, counts, "commit")
+        with self.assertRaises(RuntimeError):
+            self.work(job, fail=True)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_pending"])
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".record_status_event'), ["0"])
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM measurement.observation"), ["0"])
+
+    def test_cancel(self):
+        batch = self.create()
+        self.command(batch, "cancel", 1)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["discarded"])
+
+    def test_network(self):
+        from http.client import HTTPConnection
+        from json import dumps, loads
+        from threading import Thread
+        from wsgiref.simple_server import make_server
+        from qisha.modules.m05.http import application
+
+        app = application(lambda env, action, batch: self.store
+                          if env.get("HTTP_AUTHORIZATION") == "Synthetic" else None,
+                          lambda *args: self.scope, lambda *args: None)
+        with make_server("127.0.0.1", 0, app) as server:
+            t = Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            def send(method, path, body=None, auth=True, **headers):
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
+                try:
+                    if auth:
+                        headers["Authorization"] = "Synthetic"
+                    headers["Content-Type"] = "application/json"
+                    client.request(method, "/api/v1/import-batches" + path,
+                                   dumps(body) if body is not None else None, headers)
+                    response = client.getresponse()
+                    return response.status, loads(response.read())
+                finally:
+                    client.close()
+            try:
+                self.assertEqual(send("GET", "", auth=False)[0], 401)
+                body = {"scope": self.scope, "template_version_id": self.template["id"]}
+                headers = {"Idempotency-Key": str(uuid4())}
+                self.assertEqual(send("POST", "", dict(body, tenant_id=pg.TENANT_B), **headers)[0], 400)
+                status, result = send("POST", "", body, **headers)
+                self.assertEqual(status, 201)
+                path = "/" + result["id"]
+                self.assertEqual(send("GET", path)[1]["state"], "awaiting_upload")
+                self.assertEqual(len(send("GET", "")[1]["data"]), 1)
+                self.assertEqual(send("GET", path + "/diagnostics")[1]["data"], [])
+                self.assertEqual(send("GET", path + "/records")[1]["data"], [])
+                self.assertEqual(send("POST", path + "/commit", {})[0], 428)
+                self.assertEqual(send("GET", "?state=validated")[1]["data"], [])
+                self.assertEqual(send("GET", path + "/records?pseudo_id_prefix=ab")[0], 400)
+                self.assertEqual(send("POST", path + "/cancel", {"reason": {"code": "cancel"}},
+                                      **{"If-Match": '"2"'})[0], 412)
+            finally:
+                server.shutdown()
+                t.join()
+
+    def test_cancel_validation(self):
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\n")
+        job = self.command(batch, "validate", 2)
+        self.command(batch, "cancel", 3, key="cancel")
+        self.assertEqual(self.db.rows(pg.ADMIN, f"SELECT state FROM core.job WHERE id='{job}'"), ["cancelled"])
+
+    def test_stale_snapshot(self):
+        batch, counts = self.validated()
+        job = self.command(batch, "commit", 4, counts, "commit")
+        self.snapshot = "changed"
+        self.work(job)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_failed"])
+        self.assertEqual(self.effects, [])

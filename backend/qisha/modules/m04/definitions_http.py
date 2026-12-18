@@ -248,7 +248,7 @@ class _DefinitionsHandler:
             return _problem("unavailable", headers, request_id)
         return _problem(code, headers, request_id, errors=errors)
 
-    def import_snapshot(self, headers, target_id, policy_id, as_of):
+    def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None):
         """Internal import port. Never expose source content to the caller."""
         headers = self._access.normalize_headers(headers)
         if headers is None or not identifier(target_id) or not identifier(policy_id):
@@ -270,7 +270,10 @@ class _DefinitionsHandler:
                     return row
 
                 try:
-                    return snapshot(target_id, policy_id, as_of, read)
+                    versions = snapshot(target_id, policy_id, as_of, read)
+                    if destination is not None and destination != (actor.tenant_id, *read(target_id).scope):
+                        raise PermissionError
+                    return versions
                 except Rejected as error:
                     rejection = error
             raise rejection

@@ -1,0 +1,281 @@
+"""Transactional cohort import adapter for the disposable synthetic profile."""
+from hashlib import sha256
+from uuid import uuid4
+
+from .import_gate import template_content_sha256
+from .lifecycle import Conflict, fingerprint
+
+
+class Stale(Conflict):
+    pass
+
+
+class Store:
+    """Authority binds the current M01 proof and locks M02 scope until commit.
+
+    Both authority and the mandatory M12 audit writer use the supplied transaction.
+    """
+
+    def __init__(self, connect, authority, audit, current):
+        self.current = current
+        self.connect = connect
+        self.authority = authority
+        self.audit = audit
+
+    def _bind(self, db, scope, action):
+        if set(scope) != {"program_id", "cohort_id"}:
+            raise PermissionError
+        actor = self.authority(db, scope, action)
+        if not actor or db.execute("SELECT app.current_tenant()::text").fetchone()[0] != actor[0]:
+            raise PermissionError
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))", (actor[0],))
+        self._check(db, scope, action, actor)
+        return actor
+
+    def _check(self, db, scope, action, actor):
+        if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
+                or self.current(db, scope, action, actor) is not True):
+            raise PermissionError
+
+    def create(self, scope, template, key):
+        if not isinstance(key, str) or not key.strip():
+            raise Conflict
+        with self.connect() as db, db.transaction():
+            tenant, actor = self._bind(db, scope, "create")
+            digest = fingerprint([tenant, actor, scope, template], b"")
+            token = sha256(key.encode()).hexdigest()
+            old = db.execute('SELECT id,request_digest FROM "import".import_batch '
+                             'WHERE tenant_id=%s AND creator=%s AND replay_key=%s',
+                             (tenant, actor, token)).fetchone()
+            if old:
+                if old[1] != digest:
+                    raise Conflict
+                self._check(db, scope, "create", (tenant, actor))
+                return str(old[0])
+            definition = db.execute("SELECT content,digest FROM defs.import_template_version "
+                                    "WHERE tenant_id=%s AND id=%s AND status='approved'",
+                                    (tenant, template)).fetchone()
+            if (not definition or definition[0].get("id") != template
+                    or definition[0].get("status") != "approved"
+                    or template_content_sha256(definition[0]) != definition[1]):
+                raise Conflict
+            batch = str(uuid4())
+            db.execute('INSERT INTO "import".import_batch '
+                       '(tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,'
+                       'replay_key,request_digest) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                       (tenant, batch, scope["program_id"], scope["cohort_id"], template,
+                        definition[1], actor, token, digest))
+            self.audit(db, "import.created", batch)
+            self._check(db, scope, "create", (tenant, actor))
+            return batch
+
+    def upload(self, scope, resource, principal, purpose, media_type, reader, authorize, clock,
+               *, review_ref=None, resolve_review=None):
+        """Scope, principal and R10 resource come from server-side resolvers."""
+        from types import SimpleNamespace
+        from psycopg.types.json import Jsonb
+        from .import_gate import upload_file, _resolve_verified_review
+
+        with self.connect() as db, db.transaction():
+            tenant, actor = self._bind(db, scope, "upload")
+            if ((tenant, actor) != (principal.tenant_id, principal.user_id)
+                    or resource.tenant_id != tenant or resource.group_id is not None
+                    or resource.program_id != scope["program_id"]
+                    or resource.cohort_id != scope["cohort_id"]):
+                raise PermissionError
+            batch = resource.resource_id
+            item = db.execute("""
+                SELECT b.state,b.source_sha256,b.template_digest,t.content,t.digest,t.id::text
+                FROM "import".import_batch b JOIN defs.import_template_version t
+                ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
+                WHERE b.tenant_id=%s AND b.id=%s AND b.creator=%s AND b.program_id=%s
+                AND b.cohort_id=%s AND t.status='approved'
+            """, (tenant, batch, actor, resource.program_id, resource.cohort_id)).fetchone()
+            if not item:
+                raise PermissionError
+            state, source, pinned, template, digest, version = item
+            if (state not in ("awaiting_upload", "staged") or template.get("id") != version
+                    or pinned != digest or digest != template_content_sha256(template)):
+                raise Conflict
+            from dataclasses import replace
+            resource = replace(resource, state=state)
+            replay = None
+            binding = None
+
+            def review(ref):
+                return resolve_review(db, ref)
+
+            def staging(**data):
+                nonlocal replay, binding
+                if data["template_sha256"] != pinned or data["template_version_id"] != version:
+                    return False
+                expected = data.get("expected_review")
+                binding = expected
+                if expected and not _resolve_verified_review(review, expected, clock()):
+                    return False
+                if state == "staged":
+                    if source != data["source_sha256"]:
+                        return False
+                    replay = (batch, state)
+                    return True
+                existing = db.execute("""
+                    SELECT id::text,state FROM "import".import_batch WHERE tenant_id=%s
+                    AND program_id=%s AND cohort_id=%s AND template_id=%s AND source_sha256=%s
+                    AND state NOT IN ('discarded','expired','rejected')
+                """, (tenant, resource.program_id, resource.cohort_id, version,
+                      data["source_sha256"])).fetchone()
+                if existing:
+                    replay = existing
+                    return True
+                with db.cursor() as cur:
+                    cur.executemany('INSERT INTO "import".source_record (tenant_id,batch_id,row_locator,cells) VALUES (%s,%s,%s,%s)',
+                                    [(tenant, batch, i, Jsonb(row))
+                                     for i, row in enumerate(data["rows"], 1)])
+                changed = db.execute("""
+                    UPDATE "import".import_batch SET state='staged', version=version+1,
+                    source_sha256=%s, rows_read=%s, trailing_blanks=%s WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
+                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"], tenant, batch))
+                if changed.rowcount != 1:
+                    raise Conflict
+                return True
+
+            def authorize_current(**kwargs):
+                return authorize(**{**kwargs, "resource": resource})
+
+            result = upload_file(principal=principal, batch=replace(resource, state="awaiting_upload"),
+                                 template=template,
+                                 purpose=purpose, media_type=media_type, read_upload=reader,
+                                 redaction_review_ref=review_ref, resolve_review=review,
+                                 authorize_upload=authorize_current, writes=SimpleNamespace(staging=staging),
+                                 as_of=clock())
+            if result["status"] == 503:
+                raise RuntimeError("upload unavailable")
+            if result["status"] == 422 and state == "awaiting_upload":
+                receipt = result["rejection"]
+                changed = db.execute("""
+                    UPDATE "import".import_batch SET state='rejected',version=version+1,
+                    source_sha256=%s,rejection=%s WHERE tenant_id=%s AND id=%s
+                """, (receipt["source_sha256"], Jsonb(receipt), tenant, batch))
+                if changed.rowcount != 1:
+                    raise Conflict
+                self.audit(db, "import.rejected", batch)
+                self._check(db, scope, "upload", (tenant, actor))
+            if result["status"] == 201:
+                if authorize(principal=principal, resource=resource, action="C",
+                             purpose=purpose).decision != "permit":
+                    raise PermissionError
+                if replay:
+                    self._check(db, scope, ("read", replay[0]), (tenant, actor))
+                    if replay[0] != batch:
+                        changed = db.execute("""
+                            UPDATE "import".import_batch SET state='discarded',version=version+1,
+                            reimport_of=%s,source_sha256=%s WHERE tenant_id=%s AND id=%s
+                        """, (replay[0], result["source_sha256"], tenant, batch))
+                        if changed.rowcount != 1:
+                            raise Conflict
+                    self.audit(db, "import.reimport_identical", batch)
+                    result = {"status": 200, "id": replay[0], "state": replay[1]}
+                else:
+                    self.audit(db, "import.staged", batch)
+                if binding and not _resolve_verified_review(review, binding, clock()):
+                    raise PermissionError
+                self._check(db, scope, "upload", (tenant, actor))
+            return result
+
+    def command(self, scope, batch, action, version, counts, key):
+        """Current authority must include fresh human step-up for commit."""
+        from .lifecycle import Batch, cancel, request, Result
+        if not isinstance(key, str) or not key.strip() or action not in ("validate", "commit", "cancel"):
+            raise Conflict
+        with self.connect() as db, db.transaction():
+            tenant, actor = self._bind(db, scope, action)
+            token = sha256(key.encode()).hexdigest()
+            digest = fingerprint([scope, batch, action, version, counts], b"")
+            row = db.execute("""
+                SELECT state,version,validation FROM "import".import_batch
+                WHERE tenant_id=%s AND id=%s AND program_id=%s AND cohort_id=%s AND creator=%s
+            """, (tenant, batch, scope["program_id"], scope["cohort_id"], actor)).fetchone()
+            if not row:
+                raise PermissionError
+            old = db.execute('SELECT digest,job_id::text FROM "import".command '
+                             'WHERE tenant_id=%s AND actor=%s AND token=%s',
+                             (tenant, actor, token)).fetchone()
+            if old:
+                if old[0] != digest:
+                    raise Conflict
+                self._check(db, scope, action, (tenant, actor))
+                return old[1]
+            if action in ("commit", "cancel") and (type(version) is not int or version != row[1]):
+                raise Stale
+            if action == "commit" and row[2] and counts != dict(row[2]["result"]["counts"]):
+                raise Stale
+            prior = Batch(row[0], row[1], Result(**row[2]["result"]) if row[2] else None)
+            if action == "validate" and version is None:
+                version = prior.version
+            new = cancel(prior, version) if action == "cancel" else request(prior, action, version, counts)
+            if new.job:
+                db.execute("INSERT INTO core.job(tenant_id,id,cohort_id) VALUES (%s,%s,%s)",
+                           (tenant, new.job, scope["cohort_id"]))
+            changed = db.execute("""
+                UPDATE "import".import_batch SET state=%s,version=%s,job_id=%s,requested_by=%s
+                WHERE tenant_id=%s AND id=%s AND version=%s
+            """, (new.state, new.version, new.job, actor, tenant, batch, version))
+            if changed.rowcount != 1:
+                raise Conflict
+            db.execute('INSERT INTO "import".command VALUES (%s,%s,%s,%s,%s,%s)',
+                       (tenant, actor, token, digest, batch, new.job))
+            self.audit(db, "import." + new.state, batch)
+            self._check(db, scope, action, (tenant, actor))
+            return new.job
+
+    def read(self, scope, batch=None, view="summary"):
+        """Return only projections authorized by the transaction-bound scope port."""
+        if view not in ("summary", "records", "diagnostics") or (view != "summary" and not batch):
+            raise PermissionError
+        with self.connect() as db, db.transaction():
+            action = ("read", view, batch)
+            tenant, actor = self._bind(db, scope, action)
+            rows = db.execute("""
+                SELECT b.id::text,b.state,b.version,b.template_id::text,t.code,b.source_sha256,
+                       b.validation,b.rejection,b.reimport_of::text,b.rows_read,b.trailing_blanks,
+                       b.job_id::text FROM "import".import_batch b
+                JOIN defs.import_template_version t ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
+                WHERE b.tenant_id=%s AND b.program_id=%s AND b.cohort_id=%s
+                AND (%s::uuid IS NULL OR b.id=%s) ORDER BY b.id
+            """, (tenant, scope["program_id"], scope["cohort_id"], batch, batch)).fetchall()
+            if batch and not rows:
+                raise PermissionError
+            data = []
+            for uid, state, version, template, code, source, validation, rejection, ref, n, blanks, job in rows:
+                item = dict(id=uid, state=state, version=version, template_version_id=template,
+                            template_code=code, scope=scope, privacy_level="L2")
+                if self.current(db, scope, ("detail", uid), (tenant, actor)) is True:
+                    item.update(source_sha256=source, reimport_of=ref)
+                    if rejection:
+                        item["rejection"] = rejection
+                    if job:
+                        item["job"] = {"job_id": job, "state": db.execute(
+                            "SELECT app.import_job_state(%s)", (job,)).fetchone()[0]}
+                    if n is not None and self.current(db, scope, ("counts", uid), (tenant, actor)) is True:
+                        item["rows"] = {"read": n, "materialized": n-blanks, "staged": n-blanks}
+                        if validation and state in ("validated", "commit_pending", "committed", "commit_failed"):
+                            item["fate_counts"] = dict(validation["result"]["counts"])
+                elif view != "summary":
+                    raise PermissionError
+                data.append(item)
+            if view != "summary":
+                data = []
+                if state not in ("discarded", "expired", "rejected", "validating") and validation:
+                    fates = validation["result"]["fates"]
+                    for rid, locator, cells in db.execute("""
+                        SELECT id::text,row_locator,cells FROM "import".source_record
+                        WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
+                    """, (tenant, batch)):
+                        fate = fates[locator-1]
+                        if view == "records" and fate != "duplicate_collapsed":
+                            data.append(dict(id=rid, row_locator=locator, permitted_cells=cells, status=fate))
+                        if view == "diagnostics" and fate != "accepted":
+                            reason = validation["reasons"][locator-1]
+                            data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
+            self._check(db, scope, action, (tenant, actor))
+            return data[0] if batch and view == "summary" else data
