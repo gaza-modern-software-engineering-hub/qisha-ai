@@ -1699,3 +1699,15 @@
     transition: none;
   }
 }
+
+/* The whole label is the click target for the 18px checkbox: at least 24px on desktop, 44px on touch. */
+.ck label {
+  min-block-size: 24px;
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .ck label {
+    align-items: center;
+    min-block-size: 44px;
+  }
+}

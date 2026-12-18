@@ -1,4 +1,4 @@
-Phase 02 foundation, Phase 03 Login, and development-only previews of the Dashboard (04), Smart Data Import (05) and Training Programs & Participants (06) and Assessments (07). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
+Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearance system (09), and development-only previews of the Dashboard (04), Smart Data Import (05), Training Programs & Participants (06), Assessments (07), Advanced Analytics (08) and AI Insights (09). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
 
 ## Prerequisites
 
@@ -139,7 +139,7 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
 
-**Status: implemented locally, awaiting visual review. Not committed.**
+**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phases 10 to 12 (Skill Passport, Reports, Governance) exist only as design handoff packages and are not implemented.
 
 ### Global appearance (Light / Dark / System) — ships in production
 
@@ -148,7 +148,7 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 - An inline boot script in `index.html` (kept identical to `bootScript` by a unit test) applies the stored preference before first paint, so there is no flash.
 - Only the preference string is stored (`qisha-appearance`). Storage failures are swallowed and the preference lives in memory. `prefers-color-scheme` changes apply live only while the preference is System. Language switching and navigation never reset it.
 - Dark is built from semantic tokens in `src/styles/tokens.css` (`:root[data-theme='dark']`). Light token values equal the previously hard-coded literals. No colour inversion and no blanket filters. Hard-coded light colours in module CSS were replaced by tokens / `color-mix` of tokens. Text on gold fills (heatmaps) uses a constant navy (`--color-on-accent-ink`) in both themes.
-- Brand: pre = gold, post = navy (lighter navy `#6e8df0` in Dark for contrast), gold heatmap scale and logo untouched. The handoff's proposed `#946200` outline was **not** adopted: the app already has the approved `--color-pre-outline`, which stays as is in Light and is `transparent` in Dark.
+- Brand: pre = gold, post = navy (lighter navy `#6e8df0` in Dark for contrast), gold heatmap scale and logo untouched. `--color-pre-outline` is the approved gold outline `#946200` in Light (see "Phase 09 closure") and `transparent` in Dark, where the gold fill already stands out from the surface.
 
 ### AI Insights — development preview only
 
@@ -163,11 +163,22 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ### Differences from the handoff ZIP
 
-React/CSS-Modules/i18next re-implementation (the ZIP is a design reference only); `#946200` not adopted; postMessage theme sync not used; handoff theme tokens adopted as dark values; the handoff's nine preview states are kept.
+React/CSS-Modules/i18next re-implementation (the ZIP is a design reference only); `#946200` adopted only as a Light outline token after contrast verification (see below); postMessage theme sync not used; handoff theme tokens adopted as dark values; the handoff's nine preview states are kept.
 
 ### Verification and limits
 
 See the final report of this phase for test counts, build/isolation results and independent-review findings. Responsive checks were done with Chromium emulation (320–1440 px, AR/EN, Light/Dark, no horizontal overflow); **no real devices, iOS Safari or screen readers were used**. Contrast was computed numerically for key token pairs; full WCAG conformance is not claimed.
+
+### Phase 09 closure (after `8db4e69`)
+
+- **Gold outline:** `--color-pre-outline` is `#946200` in Light (approved by the owner, subject to contrast). Measured: 5.24:1 on the white surface, 3.22:1 on the gold fill, 4.17:1 on the gold tint, 3.52:1 on the support blue, all at least 3:1 for non-text graphics. Dark stays `transparent`. Brand gold `#f5c36a`, the logo and the post navy are unchanged. Pinned by `src/styles/tokens.contrast.test.ts`.
+- **Shared UI:** the icon set moved to `src/components/icons/TIcon.tsx` and `useLang` to `src/i18n/useLang.ts` (the Training module re-exports both). AI Insights now reaches into other features' UI/CSS only through `src/features/ai-insights/shared.ts`, enforced by a test. Training's `StateBox`, `Skeleton` and `Hero` and the Analytics / Assessments CSS modules are still where they were: a full move to `components/ui` is not done.
+- **Tokens:** `--color-focus` is an alias of `--color-focus-ring`; in Dark, `--color-ok`, `--color-ok-bg`, `--color-er-bg` and `--color-wn-bg` are aliases of the success / danger / warning tokens (identical values). The remaining overlaps (`ok`/`success`, `er`/`danger`, `wn`/`warning` in Light and `er`/`danger` text in Dark) have slightly different values, so merging them would change colours and is left for a design decision.
+- **Tests:** the boot-script test now runs the inline `index.html` script and the module script through 8 stored values x 4 media situations and compares the results (the old whitespace comparison did not detect a changed operator grouping). AI Insights has per-view, per-language state coverage, threshold boundary tests and an import-boundary test.
+- **Wording and thresholds:** the baseline NLP / prediction status reads "Awaiting data (simulated)" (Arabic: "بانتظار البيانات (محاكاة)"). Threshold sentences take the number from `MIN_PAIRS` / `MIN_TEXTS` through `{{min}}` in both languages.
+- **Logo:** `LOGO_SIZES.foundation` (148 px, the previous default) now sizes the foundation page logo; all other sizes are unchanged.
+- **Small targets:** stand-alone links in tables and card titles, and the explainability checklist rows, now have at least 24 px hit areas (44 px for checklist rows on touch). Remaining items under 24 px in the browser probe are the search `<input>` inside its 40 px field (the whole field is the target), checkboxes inside 24 px label rows, and text links inside a sentence (WCAG 2.5.8 inline exception).
+- **System mode:** verified in Chromium emulation (stored `system` or nothing stored follows `prefers-color-scheme`, live changes apply, an explicit Light or Dark ignores the OS, and the theme is set before DOMContentLoaded). Not tested on real devices or Safari.
 
 ### Outstanding dependencies (not part of the frontend)
 

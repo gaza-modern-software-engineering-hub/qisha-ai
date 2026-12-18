@@ -1,7 +1,7 @@
 import { TEXT_COUNTS } from './fixtures/syntheticInsights';
 import { cohortKeys, cohortStat, dataReadiness } from './model';
 import { componentStatus, TOTAL_COMPONENTS, VERIFIED_COMPONENTS } from './status';
-import { TIcon } from '../training/icons';
+import { TIcon } from '../../components/icons/TIcon';
 import type { AiViewProps, ComponentKey, StatusKind } from './types';
 import {
   AiCard,

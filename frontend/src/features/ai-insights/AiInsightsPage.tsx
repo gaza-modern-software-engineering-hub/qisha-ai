@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router';
 import { useShell } from '../../components/shell/ShellContext';
-import { styles as astyles, useCenterActive } from '../assessments/ui';
+import { astyles, useCenterActive } from './shared';
 import type { AssessmentDataset } from '../assessments/types';
-import { TIcon } from '../training/icons';
-import { Hero, Skeleton, StateBox } from '../training/ui';
+import { TIcon } from '../../components/icons/TIcon';
+import { Hero, Skeleton, StateBox } from './shared';
 import { ExplainView } from './ExplainView';
 import { NlpView } from './NlpView';
 import { OverviewView } from './OverviewView';
@@ -16,7 +16,7 @@ import { resetReviews, useReviews } from './store';
 import type { AiSim, AiView } from './types';
 import { useAiParams } from './useAiParams';
 import { ai, tstyles, useAi } from './ui';
-import { styles as an } from '../analytics/ui';
+import { an } from './shared';
 
 const TABS: { id: AiView; key: string; icon: string; short: string }[] = [
   { id: 'overview', key: 't_ov', icon: 'overview', short: 'ov' },

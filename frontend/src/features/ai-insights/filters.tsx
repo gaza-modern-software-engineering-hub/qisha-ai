@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { TIcon } from '../training/icons';
+import { TIcon } from '../../components/icons/TIcon';
 import { LocalNote, ai, an, tstyles, useAi, useAnNames } from './ui';
 import { cohortKeys, hasAiFilters } from './model';
 import type { AssessmentDataset } from '../assessments/types';

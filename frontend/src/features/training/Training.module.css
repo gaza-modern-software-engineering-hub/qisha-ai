@@ -2766,3 +2766,14 @@
     min-block-size: 44px;
   }
 }
+
+/* Links that stand alone in table cells, list rows and card titles are not "inline in a sentence", so they get a
+   24px minimum target (WCAG 2.5.8). Inline-flex keeps their visual size; only the hit area grows. */
+.dt .nm,
+.qDbr .lb,
+.qPb h3 a,
+.qPrr a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 24px;
+}

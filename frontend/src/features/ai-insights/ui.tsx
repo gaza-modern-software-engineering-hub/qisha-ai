@@ -1,9 +1,9 @@
 import { useId, useState, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { styles as an, tipAttr, tstyles, useAnNames } from '../analytics/ui';
+import { an, tipAttr, tstyles, useAnNames } from './shared';
 import type { AssessmentDataset } from '../assessments/types';
-import { TIcon } from '../training/icons';
-import { useLang } from '../training/ui';
+import { TIcon } from '../../components/icons/TIcon';
+import { useLang } from '../../i18n/useLang';
 import ai from './AiInsights.module.css';
 import { GATE_ICON } from './status';
 import type { AiSim, GateKey, Insight, InsightType, ReviewStatus, StatusKind, ThemeKey } from './types';
@@ -137,14 +137,24 @@ export function DescList({ rows }: { rows: [string, ReactNode][] }) {
   );
 }
 
-export function Bullets({ keys, icon = 'info', ok }: { keys: string[]; icon?: string; ok?: boolean }) {
+export function Bullets({
+  keys,
+  icon = 'info',
+  ok,
+  values,
+}: {
+  keys: string[];
+  icon?: string;
+  ok?: boolean;
+  values?: Record<string, string | number>;
+}) {
   const t = useAi();
   return (
     <ul className={ai.ul} data-ok={ok ? '' : undefined}>
       {keys.map((k) => (
         <li key={k}>
           <TIcon name={icon} />
-          <span>{t(k)}</span>
+          <span>{t(k, values)}</span>
         </li>
       ))}
     </ul>

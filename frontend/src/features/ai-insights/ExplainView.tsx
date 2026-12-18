@@ -1,6 +1,6 @@
 import { LocalNote } from './ui';
-import { StateBox } from '../training/ui';
-import { TIcon } from '../training/icons';
+import { StateBox } from './shared';
+import { TIcon } from '../../components/icons/TIcon';
 import { FACTORS, INSIGHTS } from './fixtures/syntheticInsights';
 import { AiFilterBar } from './filters';
 import { cohortStat, cohortsInScope } from './model';

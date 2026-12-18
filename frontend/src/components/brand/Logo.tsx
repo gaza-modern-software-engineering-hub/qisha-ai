@@ -23,6 +23,8 @@ export const LOGO_SIZES = {
   login: 210,
   /** Login panel on compact heights and phones. */
   loginCompact: 182,
+  /** Foundation page (placeholder at `/`). */
+  foundation: 148,
 } as const;
 
 export type LogoVariant = 'dark' | 'light' | 'symbol';
@@ -34,7 +36,7 @@ const SOURCES: Record<LogoVariant, { src: string; w: number; h: number }> = {
 };
 
 export function Logo({
-  width = 148,
+  width = LOGO_SIZES.foundation,
   alt = 'QISHA',
   variant = 'light',
 }: {

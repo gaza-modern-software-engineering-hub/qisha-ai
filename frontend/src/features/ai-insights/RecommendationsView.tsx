@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { StateBox } from '../training/ui';
-import { TIcon } from '../training/icons';
+import { StateBox } from './shared';
+import { TIcon } from '../../components/icons/TIcon';
 import { INSIGHTS } from './fixtures/syntheticInsights';
 import { AiFilterBar } from './filters';
 import { cohortsInScope, filterInsights, lowestSkill } from './model';

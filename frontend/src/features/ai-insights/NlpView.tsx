@@ -1,5 +1,5 @@
-import { StateBox } from '../training/ui';
-import { TIcon } from '../training/icons';
+import { StateBox } from './shared';
+import { TIcon } from '../../components/icons/TIcon';
 import {
   COHORT_ORDER,
   FEEDBACK,
@@ -204,7 +204,7 @@ export function NlpView({ data, sim, filters, selection, onFilter, onSelect, onR
 
           <AltCard
             title={t('av_t')}
-            sub={t('av_s')}
+            sub={t('av_s', { min: MIN_TEXTS })}
             chart={
               <div className={ai.mts}>
                 {scope.map((c) => {

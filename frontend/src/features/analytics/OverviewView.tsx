@@ -34,7 +34,7 @@ function InsufficientCard({ title }: { title: string }) {
           <TIcon name="info" />
         </span>
         <b>{t('st_i_t')}</b>
-        <p>{t('st_i_s')}</p>
+        <p>{t('st_i_s', { min: MIN_PAIRS })}</p>
       </div>
       <Source>{t('st_i_n')}</Source>
     </section>
@@ -136,7 +136,7 @@ export function OverviewView({ data, es, forceInsufficient }: AnalyticsViewProps
         ) : (
           <ChartCard
             title={t('o_pp')}
-            sub={t('o_pp_s')}
+            sub={t('o_pp_s', { min: MIN_PAIRS })}
             legend={<LegendPP missing small />}
             chart={
               <ColumnChart

@@ -140,6 +140,56 @@ describe('appearance model', () => {
     const squash = (v: string) => v.replace(/[\s;()]+/g, '');
     expect(squash(html)).toContain(squash(bootScript));
   });
+  it('runs the inline index.html script and the module script to the same result in every environment', () => {
+    const html: string = readFileSync('index.html', 'utf8');
+    const m = /<script>\s*(\/\*appearance-boot\*\/[\s\S]*?)<\/script>/.exec(html);
+    expect(m, 'inline boot script with the appearance-boot marker').not.toBeNull();
+    const inline = m![1];
+    const stored: (string | null | 'throws')[] = [
+      'light',
+      'dark',
+      'system',
+      'DARK',
+      '',
+      'blue',
+      null,
+      'throws',
+    ];
+    const media: ('dark' | 'light' | 'missing' | 'throws')[] = ['dark', 'light', 'missing', 'throws'];
+    const run = (src: string, s: string | null | 'throws', mm: string) => {
+      document.documentElement.removeAttribute('data-theme');
+      document.documentElement.removeAttribute('data-appearance');
+      document.documentElement.style.colorScheme = '';
+      vi.restoreAllMocks();
+      if (s === 'throws')
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new Error('denied');
+        });
+      else if (s === null) localStorage.removeItem(APPEARANCE_STORAGE_KEY);
+      else localStorage.setItem(APPEARANCE_STORAGE_KEY, s);
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value:
+          mm === 'missing'
+            ? undefined
+            : () => {
+                if (mm === 'throws') throw new Error('no media');
+                return { matches: mm === 'dark' };
+              },
+      });
+      new Function(src)();
+      const r = document.documentElement;
+      return [r.getAttribute('data-theme'), r.getAttribute('data-appearance'), r.style.colorScheme];
+    };
+    for (const s of stored)
+      for (const mm of media) expect(run(inline, s, mm), `${s} / ${mm}`).toEqual(run(bootScript, s, mm));
+    // And the shared behaviour itself: an explicit choice wins over the OS; unknown values mean "system".
+    expect(run(inline, 'light', 'dark')).toEqual(['light', 'light', 'light']);
+    expect(run(inline, 'dark', 'light')).toEqual(['dark', 'dark', 'dark']);
+    expect(run(inline, 'blue', 'dark')).toEqual(['dark', 'system', 'dark']);
+    expect(run(inline, 'system', 'missing')).toEqual(['light', 'system', 'light']);
+  });
   it('boot script sets the theme before paint from the stored preference', () => {
     localStorage.setItem(APPEARANCE_STORAGE_KEY, 'dark');
     new Function(bootScript)();

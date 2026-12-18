@@ -18,6 +18,8 @@ import {
   THEME_KEYS,
   THEME_MENTIONS,
 } from './fixtures/syntheticInsights';
+import { MIN_PAIRS } from '../analytics/metrics';
+import type { AssessmentDataset } from '../assessments/types';
 import { cohortKeys, cohortStat, dataReadiness, hasEnoughRecords } from './model';
 import { aiPaths } from './paths';
 import { resetReviews } from './store';
@@ -127,7 +129,8 @@ describe('overview', () => {
     mount();
     expect(screen.getByText('0 / 5')).toBeInTheDocument();
     expect(screen.getAllByText('Not configured').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('Awaiting data').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Awaiting data')).toBeNull(); // never the bare wording: nothing real is awaited
+    expect(screen.getAllByText('Awaiting data (simulated)').length).toBeGreaterThan(0);
     expect(screen.getByText('50%')).toBeInTheDocument();
     expect(screen.getByText(/Descriptive coverage, not model readiness/)).toBeInTheDocument();
   });
@@ -425,5 +428,103 @@ describe('boundaries', () => {
     const ar = createI18n('ar');
     expect(ar.t('aiInsights.th_c', { count: 1 })).not.toBe(ar.t('aiInsights.th_c', { count: 2 }));
     expect(ar.t('aiInsights.th_c', { count: 3 })).not.toBe(ar.t('aiInsights.th_c', { count: 11 }));
+  });
+});
+
+describe('state and boundary coverage', () => {
+  const VIEWS: AiView[] = ['overview', 'predictive', 'nlp', 'recs', 'explain', 'readiness'];
+  const GLOBAL_SIMS: AiSim[] = ['loading', 'empty', 'error', 'noresults'];
+  const MODEL_SIMS: AiSim[] = ['modelunavail', 'insufficient', 'awaitval', 'explunavail'];
+
+  it.each(
+    VIEWS.flatMap((v) => (['en', 'ar'] as const).flatMap((l) => GLOBAL_SIMS.map((s) => [v, l, s] as const))),
+  )(
+    '%s (%s) in the %s state shows only that state: announced, no insight cards, no chart',
+    (view, lng, sim) => {
+      const { container, unmount } = mount(view, sim, lng);
+      expect(screen.getAllByRole(sim === 'error' ? 'alert' : 'status').length).toBeGreaterThan(0);
+      expect(screen.queryAllByRole('article')).toHaveLength(0);
+      expect(container.querySelector('svg[role="img"], table')).toBeNull();
+      unmount();
+    },
+  );
+
+  it.each(VIEWS.flatMap((v) => MODEL_SIMS.map((s) => [v, s] as const)))(
+    '%s in the %s state renders without a missing translation key or an invented percentage',
+    (view, sim) => {
+      const { container, unmount } = mount(view, sim);
+      const text = container.textContent ?? '';
+      expect(text).not.toMatch(/\b(aiInsights|analytics|training)\.[a-z_0-9]+\b/); // raw key leaked
+      expect(text).not.toMatch(/\b(accuracy|confidence|probability|AUC)\b[^.]{0,20}\d/i);
+      unmount();
+    },
+  );
+
+  const pairs = (n: number) =>
+    ({
+      enrolments: Array.from({ length: n }, (_, i) => ({
+        participantRef: `P${i}`,
+        programId: 'x',
+        cohort: 'A',
+        progress: 100,
+        pre: 50,
+        preDate: null,
+        post: 60,
+        postDate: null,
+        skills: [],
+      })),
+    }) as unknown as AssessmentDataset;
+  it('sufficiency switches exactly at the shared threshold (not before, not after)', () => {
+    expect(hasEnoughRecords(pairs(MIN_PAIRS - 1), 'A')).toBe(false);
+    expect(hasEnoughRecords(pairs(MIN_PAIRS), 'A')).toBe(true);
+    expect(hasEnoughRecords(pairs(MIN_PAIRS + 1), 'A')).toBe(true);
+  });
+  it('text sufficiency uses the shared MIN_TEXTS threshold', () => {
+    const counts = Object.values(TEXT_COUNTS);
+    expect(counts.some((n) => n < MIN_TEXTS)).toBe(true);
+    expect(counts.some((n) => n >= MIN_TEXTS)).toBe(true);
+  });
+  it('threshold wording comes from the shared thresholds, never a typed-in number', () => {
+    const FIELDS: [string, string, number][] = [
+      ['aiInsights', 'lm1', MIN_PAIRS],
+      ['aiInsights', 'av_s', MIN_TEXTS],
+      ['analytics', 'st_i_s', MIN_PAIRS],
+      ['analytics', 'o_pp_s', MIN_PAIRS],
+    ];
+    for (const lng of ['en', 'ar'] as const) {
+      const i18n = createI18n(lng);
+      const bundle = i18n.getResourceBundle(lng, 'translation');
+      for (const [ns, key, value] of FIELDS) {
+        const raw: string = bundle[ns][key];
+        expect(raw, `${lng} ${ns}.${key}`).toContain('{{min}}');
+        expect(raw, `${lng} ${ns}.${key}`).not.toMatch(/(?<![\d{])[3٣](?![\d}])/);
+        expect(i18n.t(`${ns}.${key}`, { min: value })).toContain(String(value));
+      }
+    }
+  });
+  it('shows the shared threshold in the rendered overview limitation and NLP availability notes', () => {
+    mount('overview');
+    expect(screen.getByText(new RegExp(`fewer than ${MIN_PAIRS} complete pairs`))).toBeInTheDocument();
+  });
+  it('shows the NLP availability threshold in the rendered NLP view', () => {
+    mount('nlp');
+    expect(screen.getByText(new RegExp(`fewer than ${MIN_TEXTS} texts`))).toBeInTheDocument();
+  });
+  it('reaches into other features only for data types, metrics and through one shared seam (no UI or CSS)', () => {
+    const dir = 'src/features/ai-insights';
+    const files: string[] = readdirSync(dir).filter((f: string) => /\.tsx?$/.test(f) && !/\.test\./.test(f));
+    const offenders = files.filter((f) => {
+      if (f === 'shared.ts') return false;
+      const src: string = readFileSync(`${dir}/${f}`, 'utf8');
+      return /from '\.\.\/(training|analytics|assessments|dashboard|data-import|login)\/(ui|icons|charts|[\w/]*\.module\.css)'/.test(
+        src,
+      );
+    });
+    expect(offenders).toEqual([]);
+    expect(readFileSync(`${dir}/shared.ts`, 'utf8')).toMatch(/from '\.\.\/training\/ui'/);
+  });
+  it('labels the baseline NLP status as simulated in Arabic too', () => {
+    mount('overview', 'ready', 'ar');
+    expect(screen.getAllByText('بانتظار البيانات (محاكاة)').length).toBeGreaterThan(0);
   });
 });

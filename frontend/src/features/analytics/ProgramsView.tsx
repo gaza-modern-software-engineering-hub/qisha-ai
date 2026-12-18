@@ -187,7 +187,7 @@ export function ProgramsView({ data, es, forceInsufficient }: AnalyticsViewProps
                 <TIcon name="info" />
               </span>
               <b>{t('st_i_t')}</b>
-              <p>{t('st_i_s')}</p>
+              <p>{t('st_i_s', { min: MIN_PAIRS })}</p>
             </div>
             <Source>{t('st_i_n')}</Source>
           </section>

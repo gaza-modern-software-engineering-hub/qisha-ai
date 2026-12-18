@@ -3,8 +3,8 @@ import { AiFilterBar } from './filters';
 import { cohortStat, cohortsInScope, hasEnoughRecords } from './model';
 import { gateFor } from './status';
 import { useReviews } from './store';
-import { StateBox } from '../training/ui';
-import { TIcon } from '../training/icons';
+import { StateBox } from './shared';
+import { TIcon } from '../../components/icons/TIcon';
 import { INSIGHTS } from './fixtures/syntheticInsights';
 import type { AiViewProps } from './types';
 import {

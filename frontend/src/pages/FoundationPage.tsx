@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { Logo } from '../components/brand/Logo';
+import { Logo, LOGO_SIZES } from '../components/brand/Logo';
 import { Page, Stack } from '../components/layout/Page';
 import { Button, Card } from '../components/ui';
 import { useLocale } from '../i18n/useLocale';
@@ -12,7 +12,7 @@ export default function FoundationPage() {
     <Page>
       <Card>
         <Stack>
-          <Logo alt={t('app.name')} />
+          <Logo width={LOGO_SIZES.foundation} alt={t('app.name')} />
           <h1>{t('app.title')}</h1>
           <p>{t('app.body')}</p>
           <Button variant="secondary" onClick={() => setLocale(locale === 'en' ? 'ar' : 'en')}>

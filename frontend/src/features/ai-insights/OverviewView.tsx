@@ -1,7 +1,7 @@
 import { Link } from 'react-router';
 import { fmt1, MIN_PAIRS } from '../analytics/metrics';
-import { StateBox } from '../training/ui';
-import { TIcon } from '../training/icons';
+import { StateBox } from './shared';
+import { TIcon } from '../../components/icons/TIcon';
 import { COHORT_ORDER, THEME_KEYS, THEME_MENTIONS, illustrativeShape } from './fixtures/syntheticInsights';
 import { INSIGHTS } from './fixtures/syntheticInsights';
 import { AiFilterBar } from './filters';
@@ -356,7 +356,7 @@ export function OverviewView({ data, sim, filters, search, onFilter, onReset, on
           </div>
         </AiCard>
         <AiCard title={t('ov_lm')}>
-          <Bullets keys={['lm1', 'lm2', 'lm3', 'lm4']} />
+          <Bullets keys={['lm1', 'lm2', 'lm3', 'lm4']} values={{ min: MIN_PAIRS }} />
           <p className={ai.mut}>
             {t('ds_ok')}: ≥ {MIN_PAIRS}
           </p>

@@ -17,9 +17,9 @@
   /* Frost & Gold branding (final). Chart semantics: pre-assessment = gold, post-assessment = navy. */
   --color-pre: var(--color-accent);
   --color-post: var(--color-primary-dark);
-  --color-pre-outline: rgb(23 33 61 / 55%);
+  --color-pre-outline: #946200; /* approved gold outline: >= 3:1 on surface, canvas, the gold fill and tints */
   --color-logo-frost: #c4d3fe;
-  --color-focus: var(--color-primary-dark);
+  --color-focus: var(--color-focus-ring); /* alias: one source for the focus colour */
 
   /* Semantic roles added for the appearance system. Light values equal the previously hard-coded literals. */
   --color-grad-a: var(--color-primary); /* post-series / progress gradients */
@@ -108,7 +108,6 @@
   --color-border: #2f3e72;
   --color-post: #6e8df0;
   --color-pre-outline: transparent;
-  --color-focus: #f5c36a;
   --color-focus-ring: #f5c36a;
   --color-ink: #dce4ff;
   --color-link: #b8cbff;
@@ -126,12 +125,13 @@
   --color-success: #6fe0ae;
   --color-success-bg: #123629;
   --color-warning-bg: #3a2d12;
-  --color-ok: #6fe0ae;
-  --color-ok-bg: #123629;
+  /* Same values as success / danger / warning backgrounds, so they are aliases here. */
+  --color-ok: var(--color-success);
+  --color-ok-bg: var(--color-success-bg);
   --color-er: #ff9a91;
-  --color-er-bg: #3f1d24;
+  --color-er-bg: var(--color-danger-bg);
   --color-wn: #f5d08a;
-  --color-wn-bg: #3a2d12;
+  --color-wn-bg: var(--color-warning-bg);
   --color-glass: rgb(19 29 63 / 78%);
   --color-glass-edge: rgb(196 211 254 / 17%);
   --glow-a: rgb(74 104 208 / 22%);

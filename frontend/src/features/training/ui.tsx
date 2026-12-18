@@ -4,10 +4,11 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { useShell } from '../../components/shell/ShellContext';
 import { TIcon } from './icons';
+import { useLang, type Lang } from '../../i18n/useLang';
 import type { CohortId, Program, ProgramStatus, SkillId, TrainingDataset } from './types';
 import styles from './Training.module.css';
 
-export type Lang = 'ar' | 'en';
+export type { Lang };
 
 export function useT() {
   const { t } = useTranslation();
@@ -15,10 +16,7 @@ export function useT() {
     values ? t(`training.${key}`, values) : t(`training.${key}`);
 }
 
-export function useLang(): Lang {
-  const { i18n } = useTranslation();
-  return i18n.language.startsWith('ar') ? 'ar' : 'en';
-}
+export { useLang };
 
 /** Localised names for the synthetic fixtures. */
 export function useNames(data: TrainingDataset) {
