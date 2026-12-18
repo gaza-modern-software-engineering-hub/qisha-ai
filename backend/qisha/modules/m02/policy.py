@@ -976,6 +976,11 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
     """Use the narrower W04-03 endpoint cells without changing R03/R04 callers."""
     role = principal.active_role
     cell = bundle.cell(role, resource.resource_type, action)
+    # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
+    if resource.resource_type == "R08" and purpose == "attempt-policies":
+        if role is Role.ME_OFFICER and action is Action.CREATE:
+            update = bundle.cell(role, "R08", Action.UPDATE)
+            return replace(update, action=action, allowed_states=frozenset({"draft"})) if update else None
     if (purpose, resource.resource_type, action) == ("P-10", "R03", Action.READ):
         return cell if cell is not None and cell.scope is Scope.ASSIGNED else None
     if (purpose, resource.resource_type, action) == ("P-11", "R03", Action.CREATE):

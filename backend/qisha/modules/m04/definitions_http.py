@@ -1,24 +1,32 @@
-"""Local L2 HTTP binding for W04-03 section 7.6 skill definitions (D-02 through D-06)."""
+"""Local L2 definition lifecycle (D-01 through D-10)."""
 
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from re import fullmatch
-from threading import Lock
+from threading import RLock
+from urllib.parse import parse_qs
+from json import loads
 from uuid import uuid4
 
 from qisha.modules.m02.ports import create_skill_definition_access
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
+from .measurement import check_links, overlaps, snapshot, validate
 from .skill_definition import (
+    content_text,
     Rejected, Skill, canonical, fingerprint, identifier, scope_json,
     validate_create_payload, validate_decision_payload, validate_patch_payload,
 )
 
 
-_COLLECTION = r"/api/v1/definitions/skills"
-_ITEM = r"/api/v1/definitions/skills/([^/]+)(?:/(submit|approve))?"
+_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies)"
+          r"(?:/([^/]+)(?:/(submit|approve|reject|retire|new-version|versions))?)?")
+
+
+def serializer(kind):
+    return content_text if kind == "skills" else lambda value: validate(kind, value)
 _PROBLEMS = {
     "malformed_request": (400, "Invalid request", "طلب غير صالح"),
     "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
@@ -105,6 +113,9 @@ class _MemoryDefinitionStore:
     def request(self, actor):
         yield
 
+    def rows(self, tenant, kind):
+        return [s for s in self.skills.values() if s.tenant_id == tenant and s.kind == kind]
+
     def get(self, tenant_id, skill_id):
         return self.skills.get((tenant_id, skill_id))
 
@@ -149,7 +160,7 @@ class _DefinitionsHandler:
         self._clock = clock
         self._record_audit = record_audit
         self._replay_ttl = replay_ttl
-        self._lock = Lock()
+        self._lock = RLock()
         self._store = store or _MemoryDefinitionStore()
 
     def __call__(self, method, path, headers, body=None):
@@ -158,30 +169,27 @@ class _DefinitionsHandler:
         if headers is None or not isinstance(path, str):
             return _problem("malformed_request", {}, request_id)
         route, _, query = path.partition("?")
-        collection = route == _COLLECTION
-        item = None if collection else fullmatch(_ITEM, route)
-        if not collection and item is None:
+        match = fullmatch(_ROUTE, route)
+        if not match:
             return _problem("not_found", headers, request_id)
-        resource_id = None
-        subpath = None
-        if item is not None:
-            resource_id = identifier(item[1])
-            if resource_id is None:
-                return _problem("not_found", headers, request_id)
-            subpath = item[2]
+        kind, resource_id, subpath = match.groups()
+        if resource_id and not identifier(resource_id):
+            return _problem("not_found", headers, request_id)
 
         write = method not in ("GET", "HEAD")
         with self._access.session(headers, write=write) as (actor, auth_failure):
             if auth_failure:
                 return _problem(auth_failure, headers, request_id)
             try:
-                with self._store.request(actor):
-                    if collection:
+                with self._lock, self._store.request(actor):
+                    if not resource_id and method == "GET" and body is None:
+                        return self._list(kind, query, actor, headers, request_id)
+                    if not resource_id:
                         return self._handle_collection(
-                            method, query, headers, body, actor, request_id,
+                            method, query, headers, body, actor, request_id, kind,
                         )
                     return self._handle_item(
-                        method, resource_id, subpath, query, headers, body, actor, request_id,
+                        method, resource_id, subpath, query, headers, body, actor, request_id, kind,
                     )
             except _StoreForbidden:
                 return _problem("forbidden", headers, request_id)
@@ -199,14 +207,14 @@ class _DefinitionsHandler:
 
     def _check_publication(self, actor, skill, action):
         if self._access.publication_failure(
-            actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
+            actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=action, now=self._clock(),
         ):
             raise _StoreForbidden
 
     def _event(
         self, kind, actor, now, action, *, request_id, skill=None,
-        reason=None, previous=None, coi_result=None,
+        reason=None, previous=None, coi_result=None, definition_kind="skills",
     ):
         return AuditEvent(
             event_id=str(uuid4()),
@@ -215,8 +223,8 @@ class _DefinitionsHandler:
             tenant_id=actor.tenant_id,
             actor_id=actor.user_id,
             actor_role=actor.active_role.value,
-            resource_type="R07",
-            resource_id=skill.id if skill else None,
+            resource_type=self._access.resource_type((skill or previous).kind) if skill or previous else self._access.resource_type(definition_kind),
+            resource_id=(skill or previous).id if skill or previous else None,
             action=action,
             outcome=(
                 AuditOutcome.DENIED if kind == "definition.write_denied"
@@ -230,35 +238,121 @@ class _DefinitionsHandler:
             coi_result=coi_result,
         )
 
-    def _deny(self, code, actor, now, action, headers, request_id, *, skill=None, errors=()):
+    def _deny(self, code, actor, now, action, headers, request_id, *, skill=None, errors=(), definition_kind="skills"):
         event = self._event(
             "definition.write_denied", actor, now, action,
             request_id=request_id, reason=code,
-            previous=skill,
+            previous=skill, definition_kind=definition_kind,
         )
         if not self._append_audit(event):
             return _problem("unavailable", headers, request_id)
         return _problem(code, headers, request_id, errors=errors)
 
-    def _handle_collection(self, method, query, headers, body, actor, request_id):
+    def import_snapshot(self, headers, target_id, policy_id, as_of):
+        """Internal import port. Never expose source content to the caller."""
+        headers = self._access.normalize_headers(headers)
+        if headers is None or not identifier(target_id) or not identifier(policy_id):
+            raise Rejected("malformed_request")
+        with self._access.session(headers, write=False) as (actor, failure):
+            if failure:
+                raise Rejected(failure)
+            with self._lock, self._store.request(actor):
+                def read(key):
+                    row = self._store.get(actor.tenant_id, key)
+                    if row is None or (actor.tenant_id, *row.scope) not in self._scopes:
+                        raise Rejected("not_found")
+                    fault = self._access.fault(
+                        actor, kind=row.kind, scope=row.scope, definition_id=row.id,
+                        state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
+                    )
+                    if fault:
+                        raise Rejected("unavailable" if fault == "unavailable" else "not_found")
+                    return row
+
+                try:
+                    return snapshot(target_id, policy_id, as_of, read)
+                except Rejected as error:
+                    rejection = error
+            raise rejection
+
+    def _list(self, kind, query, actor, headers, request_id, source=None):
+        try:
+            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=3)
+            if params.keys() - {"cursor", "limit", "status"} or any(len(v) != 1 for v in params.values()):
+                raise ValueError
+            limit = int(params.get("limit", ["50"])[0])
+            cursor = params.get("cursor", [""])[0]
+            status = params.get("status", [None])[0]
+            if not 1 <= limit <= 200 or (cursor and not identifier(cursor)):
+                raise ValueError
+        except ValueError:
+            return _problem("malformed_request", headers, request_id)
+        for scope in self._scopes:
+            if scope[0] != actor.tenant_id:
+                continue
+            fault = self._access.fault(
+                actor, kind=kind, scope=scope[1:], definition_id=None,
+                state="approved", drafter=None, action="R", now=self._clock(),
+            )
+            if fault == "unavailable":
+                return _problem(fault, headers, request_id)
+            if not fault:
+                break
+        else:
+            return _problem("forbidden", headers, request_id)
+        rows = self._store.rows(actor.tenant_id, kind)
+        if source:
+            family = {source.id}
+            for _ in range(len(rows)):
+                before = len(family)
+                for row in rows:
+                    if row.supersedes_id and (row.id in family or row.supersedes_id in family):
+                        family.update((row.id, row.supersedes_id))
+                if len(family) == before:
+                    break
+            rows = [r for r in rows if r.id in family]
+        data = []
+        for row in sorted(rows, key=lambda r: r.id):
+            if (actor.tenant_id, *row.scope) not in self._scopes:
+                continue
+            if row.id <= cursor or (status and row.status != status):
+                continue
+            fault = self._access.fault(
+                actor, kind=kind, scope=row.scope, definition_id=row.id, state=row.status,
+                drafter=row.drafted_by, action="R", now=self._clock(),
+            )
+            if fault == "unavailable":
+                return _problem(fault, headers, request_id)
+            if not fault:
+                data.append(row.projection(request_id))
+                if len(data) > limit:
+                    break
+        more = len(data) > limit
+        return _json(200, {
+            "data": data[:limit],
+            "page": {"has_more": more, "next_cursor": data[limit-1]["id"] if more else None},
+            "meta": {"privacy_level": "L2", "synthetic": True, "request_id": request_id},
+        })
+
+    def _handle_collection(self, method, query, headers, body, actor, request_id, kind, source=None):
         if method != "POST":
-            return _problem("method_not_allowed", headers, request_id, allow="POST")
+            return _problem("method_not_allowed", headers, request_id, allow="GET, POST")
         if query:
             return _problem("malformed_request", headers, request_id)
-        if not _json_content(headers):
+        if not source and not _json_content(headers):
             return _problem("unsupported_media_type", headers, request_id)
         now = self._clock()
         idem_key = identifier(headers.get("idempotency-key"))
         if idem_key is None:
             return self._deny(
-                "validation_failed", actor, now, "C", headers, request_id,
+                "validation_failed", actor, now, "C", headers, request_id, definition_kind=kind,
                 errors=[{"pointer": "/Idempotency-Key", "code": "required"}],
             )
         try:
-            validated = validate_create_payload(body)
+            validated = validate_create_payload(body, serializer(kind))
         except Rejected as error:
             return self._deny(
-                error.code, actor, now, "C", headers, request_id, errors=error.errors,
+                error.code, actor, now, "C", headers, request_id, definition_kind=kind, errors=error.errors,
             )
 
         scope = validated["scope"]
@@ -266,37 +360,38 @@ class _DefinitionsHandler:
             scope = self._access.default_scope(actor, now)
             if scope is None:
                 return self._deny(
-                    "validation_failed", actor, now, "C", headers, request_id,
+                    "validation_failed", actor, now, "C", headers, request_id, definition_kind=kind,
                     errors=[{"pointer": "/scope", "code": "required"}],
                 )
         if (actor.tenant_id, *scope) not in self._scopes:
             return _problem("not_found", headers, request_id)
 
         visibility = self._access.fault(
-            actor, scope=scope, definition_id=None, state="draft",
-            drafter=actor.user_id, action="R", now=now,
+            actor, kind=kind, scope=scope, definition_id=None, state="draft",
+            drafter=actor.user_id, action="C" if kind == "instruments" else "R", now=now,
         )
         if visibility:
             code = "unavailable" if visibility == "unavailable" else "not_found"
             return _problem(code, headers, request_id)
 
         create_fault = self._access.fault(
-            actor, scope=scope, definition_id=None, state="draft",
+            actor, kind=kind, scope=scope, definition_id=None, state="draft",
             drafter=actor.user_id, action="C", now=now,
         )
         if create_fault:
             return _problem(create_fault, headers, request_id)
 
         request_digest = sha256(canonical({
+            "kind": kind, "source": source.id if source else None,
             "code": validated["code"],
             "namespace": validated["namespace"],
             "def_version": validated["def_version"],
             "scope": scope_json(scope),
             "content": validated["content"],
         })).hexdigest()
-        replay_key = (actor.tenant_id, actor.user_id, actor.auth_epoch, "D-02", idem_key)
+        replay_key = (actor.tenant_id, actor.user_id, actor.auth_epoch, "D-09" if source else "D-02", idem_key)
         natural_key = (
-            actor.tenant_id, scope, validated["namespace"],
+            actor.tenant_id, kind, scope, validated["namespace"],
             validated["code"], validated["def_version"],
         )
 
@@ -306,12 +401,12 @@ class _DefinitionsHandler:
             if existing_replay is not None:
                 stored_digest, stored_id, _ = existing_replay
                 if stored_digest != request_digest:
-                    return self._deny("idempotency_key_reused", actor, now, "C", headers, request_id)
+                    return self._deny("idempotency_key_reused", actor, now, "C", headers, request_id, definition_kind=kind)
                 skill = self._store.get(actor.tenant_id, stored_id)
                 if skill is None:
                     return _problem("unavailable", headers, request_id)
                 pub_fault = self._access.publication_failure(
-                    actor, scope=scope, definition_id=skill.id, state="draft",
+                    actor, kind=kind, scope=scope, definition_id=skill.id, state="draft",
                     drafter=skill.drafted_by, action="C", now=now,
                 )
                 if pub_fault:
@@ -321,12 +416,18 @@ class _DefinitionsHandler:
                 )
                 if not self._append_audit(event):
                     return _problem("unavailable", headers, request_id)
+                self._check_publication(actor, replace(skill, status="draft"), "C")
+                if kind == "instruments":
+                    # C permits the original draft response only, never a later reviewer's data.
+                    skill = replace(skill, version=1, status="draft", approved_by=None,
+                                    content_sha256=None, content=validated["content"])
                 return _json(201, skill.projection(request_id), etag=skill.etag, replay=True)
 
             if self._store.has_natural_key(natural_key):
-                return self._deny("state_conflict", actor, now, "C", headers, request_id)
+                return self._deny("state_conflict", actor, now, "C", headers, request_id, definition_kind=kind)
 
             skill = Skill(
+                kind=kind, supersedes_id=source.id if source else None,
                 id=str(uuid4()),
                 tenant_id=actor.tenant_id,
                 scope=scope,
@@ -337,7 +438,7 @@ class _DefinitionsHandler:
                 drafted_by=actor.user_id,
             )
             pub_fault = self._access.publication_failure(
-                actor, scope=scope, definition_id=skill.id, state="draft",
+                actor, kind=kind, scope=scope, definition_id=skill.id, state="draft",
                 drafter=skill.drafted_by, action="C", now=now,
             )
             if pub_fault:
@@ -346,11 +447,11 @@ class _DefinitionsHandler:
                 "definition.drafted", actor, now, "C", request_id=request_id, skill=skill,
             )
             post_fault = self._access.publication_failure(
-                actor, scope=scope, definition_id=skill.id, state="draft",
+                actor, kind=kind, scope=scope, definition_id=skill.id, state="draft",
                 drafter=skill.drafted_by, action="C", now=self._clock(),
             )
             if post_fault:
-                return self._deny(post_fault, actor, self._clock(), "C", headers, request_id)
+                return self._deny(post_fault, actor, self._clock(), "C", headers, request_id, definition_kind=kind)
             result = self._store.create(
                 skill, natural_key, replay_key, request_digest,
                 now + self._replay_ttl, event,
@@ -359,27 +460,55 @@ class _DefinitionsHandler:
             if result == "unavailable":
                 return _problem("unavailable", headers, request_id)
             if result != "saved":
-                return self._deny("state_conflict", actor, now, "C", headers, request_id)
+                return self._deny("state_conflict", actor, now, "C", headers, request_id, definition_kind=kind)
             return _json(201, skill.projection(request_id), etag=skill.etag)
 
-    def _handle_item(self, method, resource_id, subpath, query, headers, body, actor, request_id):
+    def _handle_item(self, method, resource_id, subpath, query, headers, body, actor, request_id, kind):
         with self._lock:
             skill = self._store.get(actor.tenant_id, resource_id)
-        if skill is None:
+        if skill is None or skill.kind != kind or (actor.tenant_id, *skill.scope) not in self._scopes:
             return _problem("not_found", headers, request_id)
+
+        if subpath == "new-version" and method == "POST":
+            if body is not None or query:
+                return _problem("malformed_request", headers, request_id)
+            failure = self._access.fault(
+                actor, kind=kind, scope=skill.scope, definition_id=skill.id, state="draft",
+                drafter=actor.user_id, action="C", now=self._clock(),
+            )
+            if failure or (kind == "instruments" and skill.drafted_by != actor.user_id):
+                return _problem("unavailable" if failure == "unavailable" else "not_found", headers, request_id)
+            if skill.status != "approved":
+                return _problem("state_conflict", headers, request_id)
+            successor = {
+                "namespace": skill.namespace, "code": skill.code, "scope": scope_json(skill.scope),
+                "def_version": "v" + fingerprint(skill.id + headers.get("idempotency-key", ""))[:19], "content": loads(skill.content),
+            }
+            return self._handle_collection(method, query, headers, successor, actor, request_id, kind, skill)
 
         now = self._clock()
         visibility = self._access.fault(
-            actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
-            drafter=skill.drafted_by, action="R", now=now,
+            actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
+            drafter=skill.drafted_by, action=(
+                "A" if kind in ("instruments", "attempt-policies") and subpath in ("approve", "reject", "retire")
+                else "U" if kind == "instruments" and (subpath == "submit" or method == "PATCH")
+                else "R"
+            ), now=now,
         )
         if visibility:
-            code = "unavailable" if visibility == "unavailable" else "not_found"
-            return _problem(code, headers, request_id)
+            if visibility in ("reauth_required", "separation_of_duties", "definition_immutable",
+                              "state_conflict", "unavailable"):
+                return _problem(visibility, headers, request_id)
+            return _problem("not_found", headers, request_id)
 
+        if subpath in ("new-version", "versions"):
+            if subpath == "versions" and method == "GET" and body is None:
+                return self._list(kind, query, actor, headers, request_id, skill)
+            return _problem("method_not_allowed", headers, request_id,
+                            allow="GET" if subpath == "versions" else "POST")
         if subpath == "submit":
             allowed_methods = {"POST": "U"}
-        elif subpath == "approve":
+        elif subpath in ("approve", "reject", "retire"):
             allowed_methods = {"POST": "A"}
         else:
             allowed_methods = {"GET": "R", "PATCH": "U"}
@@ -398,6 +527,14 @@ class _DefinitionsHandler:
             method, resource_id, subpath, headers, body, actor, request_id, action,
         )
 
+    def _check_items(self, skill):
+        current = {i["item_version_id"]: i for i in loads(skill.content)["items"]}
+        for row in self._store.rows(skill.tenant_id, skill.kind):
+            if row.scope == skill.scope and row.status in ("approved", "retired"):
+                for item in loads(row.content)["items"]:
+                    if item["item_version_id"] in current and current[item["item_version_id"]] != item:
+                        raise Rejected("state_conflict")
+
     def _write_item(self, method, resource_id, subpath, headers, body, actor, request_id, action):
         with self._lock:
             skill = self._store.get(actor.tenant_id, resource_id)
@@ -405,7 +542,7 @@ class _DefinitionsHandler:
                 return _problem("not_found", headers, request_id)
             now = self._clock()
             fault = self._access.fault(
-                actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
+                actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
                 drafter=skill.drafted_by, action=action, now=now,
             )
             if action == "U" and fault in ("definition_immutable", "state_conflict"):
@@ -424,8 +561,8 @@ class _DefinitionsHandler:
             if not _json_content(headers):
                 return _problem("unsupported_media_type", headers, request_id)
 
-            if subpath == "approve":
-                if skill.status != "submitted":
+            if subpath in ("approve", "reject", "retire"):
+                if skill.status != ("approved" if subpath == "retire" else "submitted"):
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
@@ -443,6 +580,10 @@ class _DefinitionsHandler:
                     content_sha256=fingerprint(skill.content),
                 )
                 event_type = "definition.approved"
+                if subpath != "approve":
+                    state = "retired" if subpath == "retire" else "rejected"
+                    updated = replace(skill, version=skill.version + 1, status=state)
+                    event_type = "definition." + state
             elif subpath == "submit":
                 if skill.status != "draft":
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
@@ -461,7 +602,7 @@ class _DefinitionsHandler:
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
-                    new_content = validate_patch_payload(body)
+                    new_content = validate_patch_payload(body, serializer(skill.kind))
                 except Rejected as error:
                     return self._deny(
                         error.code, actor, now, action, headers, request_id,
@@ -471,8 +612,20 @@ class _DefinitionsHandler:
                 updated = replace(skill, version=skill.version + 1, content=new_content)
                 event_type = "definition.draft_updated"
 
+            if subpath in ("submit", "approve"):
+                try:
+                    check_links(skill, self._store.get)
+                    if skill.kind == "instruments":
+                        self._check_items(skill)
+                except Rejected as error:
+                    return self._deny(error.code, actor, now, action, headers, request_id,
+                                      skill=skill, errors=error.errors)
+                if (subpath == "approve" and skill.kind == "targets"
+                        and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind))):
+                    return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
+
             pub_fault = self._access.publication_failure(
-                actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
+                actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
                 drafter=skill.drafted_by, action=action, now=self._clock(),
             )
             if pub_fault:
@@ -482,7 +635,7 @@ class _DefinitionsHandler:
                 skill=updated, reason=reason_code, previous=skill,
             )
             post_fault = self._access.publication_failure(
-                actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
+                actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
                 drafter=skill.drafted_by, action=action, now=self._clock(),
             )
             if post_fault:
@@ -493,6 +646,8 @@ class _DefinitionsHandler:
             )
             if result == "unavailable":
                 return _problem("unavailable", headers, request_id)
+            if result == "overlap":
+                return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
             if result != "saved":
                 return self._deny(
                     "precondition_failed", actor, now, action, headers, request_id, skill=skill,
@@ -511,7 +666,7 @@ def create_definitions_handler(
     replay_ttl=timedelta(minutes=5),
     store=None,
 ):
-    """Compose the scoped L2 M04 skill definition handler (API-D-02 through D-06)."""
+    """Compose the scoped L2 M04 definition handler (API-D-01 through D-10)."""
     access = create_skill_definition_access(
         sessions=sessions, assignments=assignments, record_event=record_audit,
     )

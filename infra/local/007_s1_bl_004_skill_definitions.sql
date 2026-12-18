@@ -1,4 +1,4 @@
--- Local L2 skill-only definition slice. Apply with psql -1 on the disposable
+-- Local L2 typed definition slice. Apply with psql -1 on the disposable
 -- F05-03 loopback database, after migrations 001-003.
 DO $$
 BEGIN
@@ -10,13 +10,37 @@ BEGIN
 END;
 $$;
 
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE SCHEMA IF NOT EXISTS defs AUTHORIZATION qisha_f05_03_owner;
 CREATE SCHEMA IF NOT EXISTS audit AUTHORIZATION qisha_f05_03_owner;
 ALTER SCHEMA defs OWNER TO qisha_f05_03_owner;
 ALTER SCHEMA audit OWNER TO qisha_f05_03_owner;
 SET ROLE qisha_f05_03_owner;
 
+-- Bind each disposable M01 proof to one principal, never tenant alone.
+ALTER TABLE f05_03_private.session_grant ADD COLUMN definition_actor uuid,
+    ADD COLUMN definition_role text, ADD COLUMN definition_epoch bigint,
+    ADD COLUMN definition_session bytea;
+
+CREATE FUNCTION app.lock_definition_actor(actor uuid, active_role text, epoch bigint, sid bytea)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT true FROM f05_03_private.current_binding() b
+    JOIN f05_03_private.session_grant g ON g.digest=b.digest AND g.tenant_id=b.tenant_id
+    WHERE g.tenant_id=app.current_tenant() AND g.login_role=session_user
+      AND g.definition_actor=actor AND g.definition_role=active_role
+      AND g.definition_epoch=epoch AND g.definition_session=sid
+      AND g.revoked_at IS NULL AND g.expires_at > clock_timestamp()
+    FOR SHARE OF g
+$$;
+REVOKE ALL ON FUNCTION app.lock_definition_actor(uuid,text,bigint,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.lock_definition_actor(uuid,text,bigint,bytea) TO qisha_app;
+
+-- Shared version envelope, including the original skill rows.
 CREATE TABLE defs.skill_version (
+    kind text NOT NULL DEFAULT 'skills' CHECK (
+        kind IN ('skills', 'instruments', 'skill-maps', 'targets', 'attempt-policies')
+    ),
+    supersedes_id uuid,
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     id uuid NOT NULL,
     program_id uuid NOT NULL,
@@ -25,7 +49,7 @@ CREATE TABLE defs.skill_version (
     namespace text NOT NULL CHECK (length(namespace) BETWEEN 1 AND 60),
     code text NOT NULL CHECK (length(code) BETWEEN 1 AND 60),
     def_version text NOT NULL CHECK (length(def_version) BETWEEN 1 AND 20),
-    status text NOT NULL CHECK (status IN ('draft', 'submitted', 'approved')),
+    status text NOT NULL CHECK (status IN ('draft', 'submitted', 'approved', 'retired', 'rejected')),
     content jsonb NOT NULL,
     content_canonical text NOT NULL,
     content_sha256 text CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
@@ -33,8 +57,9 @@ CREATE TABLE defs.skill_version (
     approved_by uuid,
     version integer NOT NULL CHECK (version > 0),
     PRIMARY KEY (tenant_id, id),
+    FOREIGN KEY (tenant_id, supersedes_id) REFERENCES defs.skill_version(tenant_id, id),
     UNIQUE NULLS NOT DISTINCT (
-        tenant_id, program_id, cohort_id, group_id, namespace, code, def_version
+        tenant_id, program_id, cohort_id, group_id, kind, namespace, code, def_version
     ),
     FOREIGN KEY (tenant_id, program_id) REFERENCES core.program(tenant_id, id),
     FOREIGN KEY (tenant_id, program_id, cohort_id)
@@ -42,11 +67,22 @@ CREATE TABLE defs.skill_version (
     CHECK (group_id IS NULL OR cohort_id IS NOT NULL),
     CHECK (content = content_canonical::jsonb),
     CHECK (
-        (status IN ('draft', 'submitted') AND approved_by IS NULL AND content_sha256 IS NULL)
-        OR (status = 'approved' AND approved_by IS NOT NULL AND content_sha256 IS NOT NULL
+        (status IN ('draft', 'submitted', 'rejected') AND approved_by IS NULL AND content_sha256 IS NULL)
+        OR (status IN ('approved', 'retired') AND approved_by IS NOT NULL AND content_sha256 IS NOT NULL
             AND approved_by <> drafted_by)
     )
 );
+
+-- ISO dates are ordered as YYYYMMDD. Half-open windows allow adjacent targets.
+ALTER TABLE defs.skill_version ADD CONSTRAINT approved_target_window
+    EXCLUDE USING gist (
+        tenant_id WITH =, program_id WITH =,
+        (coalesce(cohort_id, '00000000-0000-0000-0000-000000000000'::uuid)) WITH =,
+        (coalesce(group_id, '00000000-0000-0000-0000-000000000000'::uuid)) WITH =,
+        ((content->>'skill_version_id')::uuid) WITH =,
+        (int4range(replace(content->>'valid_from', '-', '')::integer,
+                   replace(content->>'valid_until', '-', '')::integer, '[)')) WITH &&
+    ) WHERE (kind = 'targets' AND status = 'approved');
 
 CREATE TABLE audit.audit_event (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
@@ -71,7 +107,7 @@ CREATE TABLE audit.audit_event (
 
 CREATE TABLE defs.definition_approval (
     tenant_id uuid NOT NULL,
-    artifact_type text NOT NULL CHECK (artifact_type = 'skills'),
+    artifact_type text NOT NULL CHECK (artifact_type IN ('skills', 'instruments', 'skill-maps', 'targets', 'attempt-policies')),
     artifact_id uuid NOT NULL,
     content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
     drafted_by uuid NOT NULL,
@@ -87,7 +123,7 @@ CREATE TABLE defs.definition_replay (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     actor_id uuid NOT NULL,
     auth_epoch integer NOT NULL CHECK (auth_epoch > 0),
-    operation text NOT NULL CHECK (operation = 'D-02'),
+    operation text NOT NULL CHECK (operation IN ('D-02', 'D-09')),
     key_digest bytea NOT NULL CHECK (octet_length(key_digest) = 32),
     request_digest bytea NOT NULL CHECK (octet_length(request_digest) = 32),
     resource_id uuid NOT NULL,
@@ -110,7 +146,7 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
-    IF OLD.status = 'approved'
+    IF (OLD.kind, OLD.supersedes_id) IS DISTINCT FROM (NEW.kind, NEW.supersedes_id)
        OR (NEW.tenant_id, NEW.id, NEW.program_id, NEW.cohort_id, NEW.group_id,
            NEW.namespace, NEW.code, NEW.def_version, NEW.drafted_by)
           IS DISTINCT FROM
@@ -129,7 +165,15 @@ BEGIN
            OR NEW.approved_by IS NOT NULL OR NEW.content_sha256 IS NOT NULL THEN
             RAISE EXCEPTION 'Submission cannot change skill content' USING ERRCODE = '23514';
         END IF;
+    ELSIF (OLD.status, NEW.status) IN (('submitted', 'rejected'), ('approved', 'retired')) THEN
+        IF (NEW.content, NEW.content_canonical, NEW.approved_by, NEW.content_sha256)
+           IS DISTINCT FROM (OLD.content, OLD.content_canonical, OLD.approved_by, OLD.content_sha256) THEN
+            RAISE EXCEPTION 'Decision cannot change content or approval' USING ERRCODE = '23514';
+        END IF;
     ELSIF OLD.status = 'submitted' AND NEW.status = 'approved' THEN
+        IF NEW.content_sha256 <> encode(sha256(convert_to(NEW.content_canonical, 'UTF8')), 'hex') THEN
+            RAISE EXCEPTION 'Definition fingerprint mismatch' USING ERRCODE = '23514';
+        END IF;
         IF NEW.content IS DISTINCT FROM OLD.content
            OR NEW.content_canonical IS DISTINCT FROM OLD.content_canonical
            OR NEW.content_sha256 IS NULL OR NEW.approved_by IS NULL
@@ -156,7 +200,7 @@ BEGIN
         SELECT 1 FROM defs.definition_approval AS approval
         WHERE (approval.tenant_id, approval.artifact_type, approval.artifact_id,
                approval.content_sha256, approval.drafted_by, approval.approved_by)
-            = (NEW.tenant_id, 'skills', NEW.id, NEW.content_sha256,
+            = (NEW.tenant_id, NEW.kind, NEW.id, NEW.content_sha256,
                NEW.drafted_by, NEW.approved_by)
     ) THEN
         RAISE EXCEPTION 'Approved skill version requires its immutable approval record'

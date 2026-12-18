@@ -139,6 +139,15 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
             ]
         self.audit.append(event)
 
+    def eligible_reviewers(self, *, tenant_id, scope, kind, as_of):
+        return frozenset(
+            row.user_id for row in self.assignment_rows
+            if row.tenant_id == tenant_id and row.duty == "reviewer"
+            and (row.program_id, row.cohort_id, row.group_id) == scope
+            and row.valid_from <= as_of and (row.valid_until is None or as_of < row.valid_until)
+            and (row.revoked_at is None or as_of < row.revoked_at)
+        )
+
     def assignments(self, *, tenant_id, user_id, as_of):
         return tuple(
             row for row in self.assignment_rows if (row.tenant_id, row.user_id) == (tenant_id, user_id)

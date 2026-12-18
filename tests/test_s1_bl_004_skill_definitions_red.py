@@ -83,7 +83,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         self.identities = {
             name: session.Identity(self.tenant_id, fictional_id(name), role, 1)
             for name, role in (
-                ("trainer", Role.TRAINER), ("reviewer", Role.EXPERT_APPROVER),
+                ("me", Role.ME_OFFICER), ("trainer", Role.TRAINER), ("reviewer", Role.EXPERT_APPROVER),
                 ("other-reviewer", Role.EXPERT_APPROVER), ("manager", Role.TRAINING_MANAGER),
             )
         }
@@ -122,6 +122,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
                 group_id=group, duty=duty, valid_from=NOW - timedelta(minutes=1), valid_until=None, revoked_at=None,
             )
             for name, group, duty in (
+                ("me", self.group_id, "me"),
                 ("trainer", self.group_id, "trainer"), ("trainer", self.group_id, "reviewer"),
                 ("reviewer", self.group_id, "reviewer"),
                 ("other-reviewer", self.other_group_id, "reviewer"),
@@ -130,8 +131,8 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         )
         self.trainer = self.sign_in("trainer")
         self.reviewer = self.sign_in("reviewer")
-        route = self.make_handler()
-        self._start_server(route)
+        self.route = self.make_handler()
+        self._start_server(self.route)
 
     def make_handler(self):
         self.assertIsNotNone(find_spec(ADAPTER), "API-D-02 through D-06 require the M04 definitions HTTP adapter.")
@@ -171,6 +172,15 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         stack.callback(thread.join, 5)
         stack.callback(server.shutdown)
         self.endpoint = server.server_address
+
+    def eligible_reviewers(self, *, tenant_id, scope, kind, as_of):
+        return frozenset(
+            row.user_id for row in self.assignment_rows
+            if row.tenant_id == tenant_id and row.duty == "reviewer"
+            and (row.program_id, row.cohort_id, row.group_id) == scope
+            and row.valid_from <= as_of and (row.valid_until is None or as_of < row.valid_until)
+            and (row.revoked_at is None or as_of < row.revoked_at)
+        )
 
     def assignments(self, *, tenant_id, user_id, as_of):
         return tuple(
@@ -396,8 +406,32 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             f"host=127.0.0.1 port={self.db.port} dbname={postgres.DATABASE} "
             f"user={postgres.APP} connect_timeout=5"
         )
-        self.proofs = {postgres.TENANT_A: "l2-session-a"}
+        self.proofs = {}
         super().setUp()
+
+    def issue_binding(self, actor):
+        from hashlib import sha256
+
+        identity = self.sessions.current(actor.session_id, allow_scoped=True)
+        if not identity or (identity.tenant_id, identity.user_id, identity.role, identity.auth_epoch) != (
+                actor.tenant_id, actor.user_id, actor.active_role, actor.auth_epoch):
+            return None
+        key = (actor.session_id, actor.auth_epoch, actor.active_role, actor.user_id, actor.tenant_id)
+        if key not in self.proofs:
+            proof = token_urlsafe(32)
+            digest = sha256(proof.encode()).hexdigest()
+            sid = sha256(actor.session_id.encode()).hexdigest()
+            contracts_db = postgres.PostgresIsolationTests()
+            contracts_db.rows(postgres.ADMIN, f"""
+                INSERT INTO f05_03_private.session_grant
+                    (digest, tenant_id, login_role, expires_at, definition_actor,
+                     definition_role, definition_epoch, definition_session)
+                VALUES (decode('{digest}','hex'), '{UUID(actor.tenant_id)}', 'qisha_app',
+                        clock_timestamp() + interval '5 minutes', '{UUID(actor.user_id)}',
+                        '{actor.active_role.value}', {int(actor.auth_epoch)}, decode('{sid}','hex'));
+            """)
+            self.proofs[key] = proof
+        return actor, self.proofs[key]
 
     def make_handler(self):
         module = import_module("qisha.modules.m04.definitions_postgres")
@@ -409,7 +443,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                 (self.tenant_id, self.program_id, self.cohort_id, self.other_group_id),
             },
             application_dsn=self.application_dsn,
-            resolve_db_proof=lambda actor: self.proofs.get(actor.tenant_id),
+            resolve_db_proof=self.issue_binding,
             clock=lambda: self.now,
             replay_ttl=timedelta(minutes=5),
         )

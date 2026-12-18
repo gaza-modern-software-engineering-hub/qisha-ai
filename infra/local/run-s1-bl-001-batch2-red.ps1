@@ -58,7 +58,7 @@ if ($Roster -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Skills) { 's1-bl-004-batch-1' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$tag = if ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
 $log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
@@ -223,7 +223,7 @@ try {
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full -and -not $Skills) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
-               elseif ($Skills) { 'test_s1_bl_004_skill_definitions*.py' }
+               elseif ($Skills) { 'test_s1_bl_004*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
