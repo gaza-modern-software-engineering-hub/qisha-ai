@@ -11,6 +11,10 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class RosterAuthorityUnavailable(Exception):
+    """Roster preflight could not verify current authority."""
+
+
 @dataclass(frozen=True)
 class StaffAssignmentView:
     """Minimum tenant-scoped assignment facts used by the policy layer.
@@ -52,3 +56,44 @@ def create_skill_definition_access(*, sessions, assignments, record_event):
     return SkillDefinitionAccess(
         sessions=sessions, assignments=assignments, record_event=record_event,
     )
+
+
+def postgres_current_session(sql, proof):
+    """Resolve the actor for an existing PostgreSQL transaction."""
+    from .postgres_authority import current_session
+
+    return current_session(sql, proof)
+
+
+def postgres_request_context(headers, session_policy):
+    """Build the request context required by the PostgreSQL policy binding."""
+    from .postgres_authority import request_context
+
+    return request_context(headers, session_policy)
+
+
+def create_postgres_governance_handler(**bindings):
+    """Compose durable role assignment and grant operations."""
+    from .governance_postgres import PostgresGovernanceHandler
+
+    return PostgresGovernanceHandler(**bindings)
+
+
+def create_postgres_account_state_handler(**bindings):
+    """Compose durable account state requests and decisions."""
+    from .governance_postgres import PostgresAccountStateHandler
+
+    return PostgresAccountStateHandler(**bindings)
+
+
+def create_postgres_teach_results_handler(**bindings):
+    """Compose the TEACH result policy with a bound PostgreSQL authority read."""
+    from .governance_postgres import PostgresTeachResultsHandler
+
+    return PostgresTeachResultsHandler(**bindings)
+
+
+def create_canonical_roster_access(**bindings):
+    from .roster_canonical_adapter import CanonicalRosterAccess
+
+    return CanonicalRosterAccess(**bindings)
