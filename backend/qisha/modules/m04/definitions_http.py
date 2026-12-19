@@ -96,10 +96,17 @@ def _validate_scopes(scopes):
 
 
 class _MemoryDefinitionStore:
-    def __init__(self):
+    def __init__(self, reason_codes):
         self.skills = {}
         self.natural_keys = set()
         self.replays = {}
+        self.justifications = {}
+        self.reason_codes = frozenset(reason_codes)
+
+    def reason_allowed(self, status, code):
+        if not any(operation == status for operation, _ in self.reason_codes):
+            raise _StoreUnavailable
+        return (status, code) in self.reason_codes
 
     @contextmanager
     def request(self, actor):
@@ -109,11 +116,11 @@ class _MemoryDefinitionStore:
         return self.skills.get((tenant_id, skill_id))
 
     def replay(self, key, now):
-        self.replays = {
-            entry_key: value for entry_key, value in self.replays.items()
-            if value[2] > now
-        }
-        return self.replays.get(key)
+        receipt = self.replays.get(key)
+        if receipt is None:
+            return None
+        digest, resource_id, expires_at = receipt
+        return digest, resource_id, expires_at <= now
 
     def has_natural_key(self, key):
         return key in self.natural_keys
@@ -128,18 +135,20 @@ class _MemoryDefinitionStore:
         self.replays[replay_key] = (request_digest, skill.id, expires_at)
         return "saved"
 
-    def update(self, previous, updated, event, append_audit):
+    def update(self, previous, updated, event, append_audit, *, reason_note):
         current = self.get(previous.tenant_id, previous.id)
         if current is None or current.version != previous.version:
             return "conflict"
         if not append_audit(event):
             return "unavailable"
+        if event.justification_ref is not None:
+            self.justifications[(updated.tenant_id, event.justification_ref)] = reason_note
         self.skills[(updated.tenant_id, updated.id)] = updated
         return "saved"
 
 
 class _DefinitionsHandler:
-    def __init__(self, *, access, scopes, clock, record_audit, replay_ttl, store=None):
+    def __init__(self, *, access, scopes, clock, record_audit, replay_ttl, store=None, reason_codes=()):
         if replay_ttl.total_seconds() <= 0:
             raise ValueError("Replay TTL must be positive")
         if not callable(clock) or not callable(record_audit):
@@ -150,7 +159,7 @@ class _DefinitionsHandler:
         self._record_audit = record_audit
         self._replay_ttl = replay_ttl
         self._lock = Lock()
-        self._store = store or _MemoryDefinitionStore()
+        self._store = store if store is not None else _MemoryDefinitionStore(reason_codes)
 
     def __call__(self, method, path, headers, body=None):
         request_id = str(uuid4())
@@ -171,10 +180,10 @@ class _DefinitionsHandler:
             subpath = item[2]
 
         write = method not in ("GET", "HEAD")
-        with self._access.session(headers, write=write) as (actor, auth_failure):
-            if auth_failure:
-                return _problem(auth_failure, headers, request_id)
-            try:
+        try:
+            with self._access.session(headers, write=write) as (actor, auth_failure):
+                if auth_failure:
+                    return _problem(auth_failure, headers, request_id)
                 with self._store.request(actor):
                     if collection:
                         return self._handle_collection(
@@ -183,10 +192,10 @@ class _DefinitionsHandler:
                     return self._handle_item(
                         method, resource_id, subpath, query, headers, body, actor, request_id,
                     )
-            except _StoreForbidden:
-                return _problem("forbidden", headers, request_id)
-            except _StoreUnavailable:
-                return _problem("unavailable", headers, request_id)
+        except _StoreForbidden:
+            return _problem("forbidden", headers, request_id)
+        except _StoreUnavailable:
+            return _problem("unavailable", headers, request_id)
 
     def _append_audit(self, event):
         return self._record_audit(event) is not False
@@ -206,10 +215,11 @@ class _DefinitionsHandler:
 
     def _event(
         self, kind, actor, now, action, *, request_id, skill=None,
-        reason=None, previous=None, coi_result=None,
+        reason=None, previous=None, coi_result=None, has_justification=False,
     ):
+        event_id = str(uuid4())
         return AuditEvent(
-            event_id=str(uuid4()),
+            event_id=event_id,
             occurred_at=now,
             event_type=kind,
             tenant_id=actor.tenant_id,
@@ -228,6 +238,7 @@ class _DefinitionsHandler:
             before_reference=f"{previous.id}:{previous.version}" if previous else None,
             after_reference=f"{skill.id}:{skill.version}" if skill and action != "R" else None,
             coi_result=coi_result,
+            justification_ref=event_id if has_justification else None,
         )
 
     def _deny(self, code, actor, now, action, headers, request_id, *, skill=None, errors=()):
@@ -304,15 +315,17 @@ class _DefinitionsHandler:
             now = self._clock()
             existing_replay = self._store.replay(replay_key, now)
             if existing_replay is not None:
-                stored_digest, stored_id, _ = existing_replay
+                stored_digest, stored_id, expired = existing_replay
                 if stored_digest != request_digest:
                     return self._deny("idempotency_key_reused", actor, now, "C", headers, request_id)
+                if expired:
+                    return self._deny("state_conflict", actor, now, "C", headers, request_id)
                 skill = self._store.get(actor.tenant_id, stored_id)
                 if skill is None:
                     return _problem("unavailable", headers, request_id)
                 pub_fault = self._access.publication_failure(
-                    actor, scope=scope, definition_id=skill.id, state="draft",
-                    drafter=skill.drafted_by, action="C", now=now,
+                    actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
+                    drafter=skill.drafted_by, action="R", now=now,
                 )
                 if pub_fault:
                     return _problem(pub_fault, headers, request_id)
@@ -429,7 +442,7 @@ class _DefinitionsHandler:
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
-                    reason_code = validate_decision_payload(body)
+                    reason_code, reason_note = validate_decision_payload(body)
                 except Rejected as error:
                     return self._deny(
                         error.code, actor, now, action, headers, request_id,
@@ -448,7 +461,7 @@ class _DefinitionsHandler:
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
-                    reason_code = validate_decision_payload(body)
+                    reason_code, reason_note = validate_decision_payload(body)
                 except Rejected as error:
                     return self._deny(
                         error.code, actor, now, action, headers, request_id,
@@ -468,6 +481,7 @@ class _DefinitionsHandler:
                         skill=skill, errors=error.errors,
                     )
                 reason_code = None
+                reason_note = None
                 updated = replace(skill, version=skill.version + 1, content=new_content)
                 event_type = "definition.draft_updated"
 
@@ -477,9 +491,15 @@ class _DefinitionsHandler:
             )
             if pub_fault:
                 return _problem(pub_fault, headers, request_id)
+            if reason_code is not None and not self._store.reason_allowed(updated.status, reason_code):
+                return self._deny(
+                    "validation_failed", actor, now, action, headers, request_id, skill=skill,
+                    errors=[{"pointer": "/reason/code", "code": "invalid_value"}],
+                )
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,
                 skill=updated, reason=reason_code, previous=skill,
+                has_justification=reason_note is not None,
             )
             post_fault = self._access.publication_failure(
                 actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
@@ -490,6 +510,7 @@ class _DefinitionsHandler:
             result = self._store.update(
                 skill, updated, event,
                 lambda item: self._record_write(item, actor, skill, action),
+                reason_note=reason_note,
             )
             if result == "unavailable":
                 return _problem("unavailable", headers, request_id)
@@ -510,6 +531,7 @@ def create_definitions_handler(
     record_audit,
     replay_ttl=timedelta(minutes=5),
     store=None,
+    reason_codes=(),
 ):
     """Compose the scoped L2 M04 skill definition handler (API-D-02 through D-06)."""
     access = create_skill_definition_access(
@@ -522,4 +544,5 @@ def create_definitions_handler(
         record_audit=record_audit,
         replay_ttl=replay_ttl,
         store=store,
+        reason_codes=reason_codes,
     )

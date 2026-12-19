@@ -158,7 +158,7 @@ def validate_decision_payload(body):
         raise Rejected("validation_failed", [{"pointer": "/reason/code", "code": "invalid_format"}])
     if "note" in reason and not _clean_text(reason["note"], limit=1000):
         raise Rejected("validation_failed", [{"pointer": "/reason/note", "code": "invalid_value"}])
-    return code
+    return code, reason["note"].strip() if "note" in reason else None
 
 
 def fingerprint(content):

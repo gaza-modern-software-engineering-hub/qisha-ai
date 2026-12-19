@@ -6,8 +6,9 @@ The fixture creates no training or participant records.
 """
 
 import unittest
-from contextlib import ExitStack
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from importlib.util import find_spec
 from json import dumps, loads
@@ -15,10 +16,11 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from os import getenv
 from secrets import token_urlsafe
-from threading import Thread
+from threading import Barrier, Event, Thread
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import test_f05_03_postgres as postgres
+import test_qisha_int001_authority as authority_tests
 
 from test_f05_04_session import NOW, ORIGIN, POLICY
 
@@ -31,6 +33,7 @@ from qisha.modules.m12.contracts import AuditOutcome
 ADAPTER = "qisha.modules.m04.definitions_http"
 SKILLS = "/api/v1/definitions/skills"
 REASON = {"reason": {"code": "synthetic_definition_review"}}
+REASON_ENTRIES = tuple((status, REASON["reason"]["code"]) for status in ("submitted", "approved"))
 
 
 def fictional_id(label):
@@ -141,7 +144,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
                 (self.tenant_id, self.program_id, self.cohort_id, self.group_id),
                 (self.tenant_id, self.program_id, self.cohort_id, self.other_group_id),
             },
-            clock=lambda: self.now, record_audit=self.audit.append,
+            clock=lambda: self.now, record_audit=self.audit.append, reason_codes=REASON_ENTRIES,
         )
 
     def _start_server(self, route):
@@ -182,18 +185,24 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         return session.RequestProof(issued.csrf_token, ORIGIN, None, "same-origin")
 
     def sign_in(self, name):
-        pre = self.sessions.issue_pre_session()
-        result = self.sessions.sign_in(
-            pre_session_id=pre.identifier, handle=name, password=self.password, proof=self.proof(pre),
+        return self.sign_in_with(self.sessions, name)
+
+    def sign_in_with(self, sessions, handle):
+        pre = sessions.issue_pre_session()
+        result = sessions.sign_in(
+            pre_session_id=pre.identifier, handle=handle, password=self.password, proof=self.proof(pre),
         )
         if result.status is session.SessionStatus.MFA_PENDING:
             pending = result.session
-            result = self.sessions.complete_mfa(pending.identifier, self.factor, self.proof(pending))
+            result = sessions.complete_mfa(pending.identifier, self.factor, self.proof(pending))
         self.assertIs(result.status, session.SessionStatus.ACTIVE)
         return result.session
 
     def step_up(self, issued):
-        result = self.sessions.reauthenticate(
+        return self.step_up_with(self.sessions, issued)
+
+    def step_up_with(self, sessions, issued):
+        result = sessions.reauthenticate(
             issued.identifier, self.password, self.proof(issued), factor_proof=self.factor,
         )
         self.assertIs(result.status, session.SessionStatus.ACTIVE)
@@ -326,19 +335,38 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertIs(events[0].outcome, AuditOutcome.DENIED)
 
-    def test_d02_reuses_expired_key_for_new_natural_key(self):
+    def expire_replay(self):
+        self.now += timedelta(minutes=5)
+
+    def test_d05_rejects_a_reason_outside_the_configured_catalogue(self):
+        path, _ = self.create_draft()
+        etag, _ = self.read(path, self.trainer)
+        self.problem(422, "validation_failed", self.request(
+            "POST", path + "/submit", actor=self.trainer, etag=etag,
+            body={"reason": {"code": "synthetic_unlisted_reason"}},
+        ))
+        self.assertEqual(self.read(path, self.trainer)[0], etag)
+
+    def test_d02_requires_new_key_after_receipt_expires(self):
         key = str(uuid4())
-        def create(body):
+        def create(body, key):
             return self.expect(201, self.request(
                 "POST", SKILLS, actor=self.trainer, body=body, key=key,
             ))[1]["id"]
 
-        original = create(self.draft_body)
-        self.now += timedelta(minutes=5)
+        original = create(self.draft_body, key)
+        self.expire_replay()
         changed = {**self.draft_body, "code": "L2-SKILL-02"}
-        replacement = create(changed)
+        self.problem(409, "state_conflict", self.request(
+            "POST", SKILLS, actor=self.trainer, body=self.draft_body, key=key,
+        ))
+        self.problem(409, "idempotency_key_reused", self.request(
+            "POST", SKILLS, actor=self.trainer, body=changed, key=key,
+        ))
+        replacement_key = str(uuid4())
+        replacement = create(changed, replacement_key)
         self.assertNotEqual(original, replacement)
-        self.assertEqual(create(changed), replacement)
+        self.assertEqual(create(changed, replacement_key), replacement)
 
     def test_d04_denies_direct_patch_of_approved_version_and_preserves_its_hash(self):
         path, _, etag = self.submit()
@@ -365,54 +393,130 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
 class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
     @classmethod
     def setUpClass(cls):
-        postgres.PostgresIsolationTests.setUpClass()
+        authority_tests.AuthorityFoundationTests.setUpClass()
         result = postgres.PostgresIsolationTests.query(
             postgres.ADMIN, "SELECT to_regclass('defs.skill_version') IS NOT NULL;",
         )
         if result.returncode or result.stdout.strip() != "t":
             raise RuntimeError("BLOCKED: apply the S1-BL-004 skill definition migration first")
 
-    def fixture_ids(self):
-        return (
-            postgres.TENANT_A,
-            fictional_id("postgres-program"),
-            fictional_id("postgres-cohort"),
-            GROUP,
-            OTHER_GROUP,
-        )
-
     def setUp(self):
+        self.fixture = authority_tests.AuthorityFoundationTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
         self.db = postgres.PostgresIsolationTests()
-        self.db.seed()
-        tenant_id, program_id, cohort_id, _, _ = self.fixture_ids()
-        self.db.rows(postgres.ADMIN, f"""
-            INSERT INTO core.program (tenant_id, id, program_code, program_version)
-            VALUES ('{tenant_id}', '{program_id}', 'S1-BL-004-SYNTHETIC', '1');
-            INSERT INTO core.cohort (tenant_id, id, program_id, cohort_code, period)
-            VALUES ('{tenant_id}', '{cohort_id}', '{program_id}', 'S1-BL-004-SYNTHETIC',
-                    '[2030-01-01,2030-02-01)');
-        """)
+        fixture = self.fixture
+        self.now = datetime.now(UTC)
+        self.tenant_id, self.program_id, self.cohort_id = map(str, (fixture.tenant, fixture.program, fixture.cohort))
+        self.other_cohort_id = str(uuid4())
+        self.scope = {"program_id": self.program_id, "cohort_id": self.cohort_id}
+        self.draft_body = {**DRAFT, "scope": self.scope}
+        self.password = authority_tests.SYNTHETIC_LOGIN_PROOF
+        self.factor = "l2-factor"
+        self.session_policy = session.SessionPolicy(**{**POLICY, "mfa_option": session.MfaOption.TOTP})
+        self.identities = {
+            name: session.Identity(self.tenant_id, str(uuid4()), role, 1)
+            for name, role in (
+                ("trainer", Role.TRAINER), ("reviewer", Role.EXPERT_APPROVER),
+                ("other-reviewer", Role.EXPERT_APPROVER), ("manager", Role.TRAINING_MANAGER),
+            )
+        }
+        self.seed_canonical_duties()
+        self.services = {
+            name: fixture.m01_runtime(identity)[0]() for name, identity in self.identities.items()
+        }
+        self.sessions = self.services["trainer"]
+        self.actor_services = {}
+        self.trainer = self.sign_in("trainer")
+        self.reviewer = self.sign_in("reviewer")
         self.application_dsn = (
-            f"host=127.0.0.1 port={self.db.port} dbname={postgres.DATABASE} "
+            f"host=127.0.0.1 port={fixture.port} dbname={postgres.DATABASE} "
             f"user={postgres.APP} connect_timeout=5"
         )
-        self.proofs = {postgres.TENANT_A: "l2-session-a"}
-        super().setUp()
+        self._start_server(self.make_handler())
 
-    def make_handler(self):
-        module = import_module("qisha.modules.m04.definitions_postgres")
-        return module.create_postgres_definitions_handler(
-            sessions=self.sessions,
-            assignments=self,
-            scopes={
-                (self.tenant_id, self.program_id, self.cohort_id, self.group_id),
-                (self.tenant_id, self.program_id, self.cohort_id, self.other_group_id),
-            },
+    def seed_canonical_duties(self):
+        fixture = self.fixture
+        duties = (
+            ("trainer", Role.TRAINER, "trainer", self.cohort_id),
+            ("trainer", Role.EXPERT_APPROVER, "reviewer", self.cohort_id),
+            ("reviewer", Role.EXPERT_APPROVER, "reviewer", self.cohort_id),
+            ("other-reviewer", Role.EXPERT_APPROVER, "reviewer", self.other_cohort_id),
+            ("manager", Role.TRAINING_MANAGER, "manager", self.cohort_id),
+        )
+        self.role_assignments = {}
+        with fixture.connect() as sql:
+            with sql.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO defs.definition_reason_code (status, code) VALUES (%s, %s)
+                    ON CONFLICT DO NOTHING
+                """, REASON_ENTRIES)
+            sql.execute("""
+                INSERT INTO core.cohort (tenant_id, id, program_id, cohort_code, period)
+                VALUES (%s, %s, %s, 'M04-OTHER', '[2030-01-01,2030-02-01)')
+            """, (self.tenant_id, self.other_cohort_id, self.program_id))
+            for identity in self.identities.values():
+                sql.execute("INSERT INTO core.user_account VALUES (%s, %s, 1, true)",
+                            (self.tenant_id, identity.user_id))
+            for name, role, duty, cohort in duties:
+                actor, role_id = self.identities[name], uuid4()
+                self.role_assignments[name, role] = role_id
+                sql.execute("""
+                    INSERT INTO gov.role_assignment (tenant_id, id, user_id, role,
+                        program_id, cohort_id, validity, requested_by, approved_by, audit_ref)
+                    VALUES (%s, %s, %s, %s, %s, %s,
+                        tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
+                """, (self.tenant_id, role_id, actor.user_id, role.value, self.program_id, cohort,
+                      fixture.requester, fixture.reviewer, uuid4()))
+                sql.execute("""
+                    INSERT INTO core.staff_assignment
+                        (tenant_id, id, user_id, program_id, cohort_id, duty, validity)
+                    VALUES (%s, %s, %s, %s, %s, %s,
+                        tstzrange(clock_timestamp() - interval '1 minute', NULL))
+                """, (self.tenant_id, uuid4(), actor.user_id, self.program_id, cohort, duty))
+
+    def sign_in(self, name):
+        service = self.services[name]
+        issued = self.sign_in_with(service, "l2-user")
+        self.actor_services[issued.identifier] = service
+        return issued
+
+    def step_up(self, issued):
+        service = self.actor_services[issued.identifier]
+        stepped = self.step_up_with(service, issued)
+        self.actor_services[stepped.identifier] = service
+        return stepped
+
+    @contextmanager
+    def preflight(self, _proof):
+        from psycopg.rows import dict_row
+
+        with self.fixture.connect(postgres.APP) as sql:
+            self.fixture.bind(sql)
+            sql.row_factory = dict_row
+            yield sql
+
+    def make_handler(self, *, open_application=None):
+        from qisha.composition import create_postgres_definitions_profile
+
+        return create_postgres_definitions_profile(
             application_dsn=self.application_dsn,
-            resolve_db_proof=lambda actor: self.proofs.get(actor.tenant_id),
+            open_application=self.preflight if open_application is None else open_application,
+            session_policy=self.session_policy,
+            scopes={
+                (self.tenant_id, self.program_id, self.cohort_id, None),
+                (self.tenant_id, self.program_id, self.other_cohort_id, None),
+            },
             clock=lambda: self.now,
             replay_ttl=timedelta(minutes=5),
         )
+
+    def expire_replay(self):
+        with self.fixture.connect() as sql:
+            sql.execute("""
+                UPDATE defs.definition_replay SET expires_at = clock_timestamp() - interval '1 second'
+                WHERE tenant_id = %s
+            """, (self.tenant_id,))
 
     def assert_write_denied(self, request_id):
         self.assertEqual(self.db.rows(postgres.ADMIN, f"""
@@ -422,15 +526,10 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         """), [AuditOutcome.DENIED.value])
 
     def test_d02_concurrent_services_share_one_receipt(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-
         peer = type(self)()
         self.addCleanup(peer.doCleanups)
-        peer.application_dsn, peer.proofs = self.application_dsn, self.proofs
-        # Same synthetic identities and database, separate sessions, servers and locks.
-        SkillDefinitionHTTPContracts.setUp(peer)
-        self.assertIsNot(self.sessions, peer.sessions)
+        # Two independent route instances over one canonical browser session and database.
+        peer._start_server(self.make_handler())
         self.assertNotEqual(self.endpoint, peer.endpoint)
         barrier = Barrier(2)
         key = str(uuid4())
@@ -438,7 +537,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         def create(service):
             barrier.wait(timeout=5)
             return service.request(
-                "POST", SKILLS, actor=service.trainer, body=service.draft_body, key=key,
+                "POST", SKILLS, actor=self.trainer, body=self.draft_body, key=key,
             )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -453,6 +552,174 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             SELECT event_type FROM audit.audit_event WHERE resource_id = '{resource}'
               AND event_type <> 'access.decision'
             ORDER BY event_type;
+        """), ["1", "1", "definition.drafted", "definition.replayed"])
+
+    def test_runtime_has_no_direct_writes_on_skill_tables(self):
+        with self.fixture.connect() as sql:
+            for name in ("skill_version", "definition_replay", "definition_approval", "definition_justification"):
+                with self.subTest(table=name):
+                    self.assertEqual(sql.execute("""
+                        SELECT relrowsecurity, relforcerowsecurity,
+                            has_table_privilege('qisha_app', oid, 'INSERT,UPDATE,DELETE,TRUNCATE'),
+                            has_any_column_privilege('qisha_app', oid, 'INSERT,UPDATE')
+                        FROM pg_class WHERE oid = %s::regclass
+                    """, (f"defs.{name}",)).fetchone(), (True, True, False, False))
+            self.assertEqual(sql.execute("""
+                SELECT has_table_privilege('qisha_app', 'defs.definition_justification', 'SELECT')
+            """).fetchone(), (False,))
+
+    def test_competing_approvals_persist_one_decision_and_its_justification(self):
+        path, _, etag = self.submit()
+        skill_id = path.rsplit("/", 1)[1]
+        reviewer = self.step_up(self.reviewer)
+        peer = type(self)()
+        self.addCleanup(peer.doCleanups)
+        peer._start_server(self.make_handler())
+        barrier = Barrier(2)
+        note = "Synthetic review checked the bilingual outcome."
+
+        def approve(service):
+            barrier.wait(timeout=5)
+            return service.request("POST", path + "/approve", actor=reviewer, etag=etag,
+                                   body={"reason": {**REASON["reason"], "note": note}})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(approve, (self, peer)))
+        self.assertEqual(sum(response[0] == 200 for response in responses), 1)
+        rejected = next(response for response in responses if response[0] != 200)
+        self.assertIn((rejected[0], rejected[2]["code"]),
+                      {(409, "state_conflict"), (412, "precondition_failed")})
+        for response in responses:
+            self.assertNotIn(note, repr(response))
+        with self.fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT event.actor_id, event.after_reference, evidence.note, evidence.skill_version
+                FROM audit.audit_event AS event
+                JOIN defs.definition_justification AS evidence
+                  ON (evidence.tenant_id, evidence.id) = (event.tenant_id, event.justification_ref)
+                WHERE event.tenant_id = %s AND event.resource_id = %s
+                  AND event.event_type = 'definition.approved'
+            """, (self.tenant_id, skill_id)).fetchall(), [
+                (self.identities["reviewer"].user_id, f"{skill_id}:3", note, 3),
+            ])
+            self.assertEqual(sql.execute("""
+                SELECT count(*) FROM defs.definition_approval WHERE tenant_id = %s AND artifact_id = %s
+            """, (self.tenant_id, skill_id)).fetchone(), (1,))
+
+    def revoke_reviewer(self, sql):
+        sql.execute("""
+            UPDATE gov.role_assignment SET revoked_at = clock_timestamp()
+            WHERE tenant_id = %s AND id = %s
+        """, (self.tenant_id, self.role_assignments["reviewer", Role.EXPERT_APPROVER]))
+
+    def test_role_revocation_fences_pending_approval(self):
+        path, _, etag = self.submit()
+        reviewer = self.step_up(self.reviewer)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.fixture.connect() as sql:
+                self.revoke_reviewer(sql)
+                pending = pool.submit(self.approve, path, reviewer, etag)
+                self.fixture.await_any_fence_writer(sql.info.backend_pid, postgres.APP)
+                self.assertFalse(pending.done())
+            self.problem(401, "unauthenticated", pending.result(timeout=5))
+        self.assertEqual(self.read(path, self.trainer)[1]["status"], "submitted")
+        self.assertEqual(self.db.rows(postgres.ADMIN, f"""
+            SELECT count(*) FROM defs.definition_approval WHERE tenant_id = '{self.tenant_id}';
+            SELECT count(*) FROM audit.audit_event WHERE tenant_id = '{self.tenant_id}'
+              AND event_type = 'definition.approved';
+        """), ["0", "0"])
+
+    def test_approval_fences_later_role_revocation_until_success_commits(self):
+        path, _, etag = self.submit()
+        reviewer = self.step_up(self.reviewer)
+        before_commit, release = Event(), Event()
+        approval_pid = []
+
+        @contextmanager
+        def held_approval(proof):
+            with self.preflight(proof) as sql:
+                yield sql
+                approval_pid.append(sql.info.backend_pid)
+                before_commit.set()
+                if not release.wait(timeout=8):
+                    raise TimeoutError("Synthetic approval commit barrier was not released")
+
+        def revoke():
+            with self.fixture.connect() as sql:
+                self.revoke_reviewer(sql)
+
+        peer = type(self)()
+        self.addCleanup(peer.doCleanups)
+        peer._start_server(self.make_handler(open_application=held_approval))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending_approval = pool.submit(peer.approve, path, reviewer, etag)
+            try:
+                self.assertTrue(before_commit.wait(timeout=5))
+                pending_revocation = pool.submit(revoke)
+                self.fixture.await_any_fence_writer(approval_pid[0], postgres.ADMIN)
+                self.assertFalse(pending_revocation.done())
+            finally:
+                release.set()
+            _, approved = self.expect(200, pending_approval.result(timeout=5))
+            pending_revocation.result(timeout=5)
+
+        self.assertEqual(approved["status"], "approved")
+        self.problem(401, "unauthenticated", self.approve(path, reviewer, etag))
+        self.assertEqual(self.read(path, self.trainer)[1]["status"], "approved")
+        self.assertEqual(self.db.rows(postgres.ADMIN, f"""
+            SELECT count(*) FROM defs.definition_approval WHERE tenant_id = '{self.tenant_id}';
+            SELECT count(*) FROM audit.audit_event WHERE tenant_id = '{self.tenant_id}'
+              AND event_type = 'definition.approved';
+        """), ["1", "1"])
+
+    def test_logout_and_account_disable_prevent_canonical_approval(self):
+        path, _, etag = self.submit()
+        reviewer = self.step_up(self.reviewer)
+        review_service = self.services["reviewer"]
+        with self.subTest(authority="logged_out"):
+            self.assertEqual(review_service.logout(reviewer.identifier, self.proof(reviewer)), "revoked")
+            self.problem(401, "unauthenticated", self.approve(path, reviewer, etag))
+
+        reviewer = self.step_up(self.sign_in("reviewer"))
+        with self.subTest(authority="disabled_account"):
+            self.assertTrue(review_service.invalidate_account(
+                tenant_id=self.tenant_id, user_id=self.identities["reviewer"].user_id,
+                expected_epoch=1, remains_active=False, decision_reference=str(uuid4()),
+            ))
+            self.problem(401, "unauthenticated", self.approve(path, reviewer, etag))
+        self.assertEqual(self.read(path, self.trainer)[1]["status"], "submitted")
+        self.assertEqual(self.db.rows(postgres.ADMIN, f"""
+            SELECT count(*) FROM defs.definition_approval WHERE tenant_id = '{self.tenant_id}';
+            SELECT count(*) FROM audit.audit_event WHERE tenant_id = '{self.tenant_id}'
+              AND event_type = 'definition.approved';
+        """), ["0", "0"])
+
+    def test_committed_create_replays_after_lost_acknowledgement(self):
+        from psycopg import OperationalError
+
+        @contextmanager
+        def lost_acknowledgement(proof):
+            with self.preflight(proof) as sql:
+                yield sql
+            raise OperationalError("Synthetic lost commit acknowledgement")
+
+        peer = type(self)()
+        self.addCleanup(peer.doCleanups)
+        peer._start_server(self.make_handler(open_application=lost_acknowledgement))
+        key = str(uuid4())
+        self.problem(503, "unavailable", peer.request(
+            "POST", SKILLS, actor=self.trainer, body=self.draft_body, key=key,
+        ))
+        headers, skill = self.expect(201, self.request(
+            "POST", SKILLS, actor=self.trainer, body=self.draft_body, key=key,
+        ))
+        self.assertEqual(headers.get("idempotent-replayed"), "true")
+        resource = UUID(skill["id"])
+        self.assertEqual(self.db.rows(postgres.ADMIN, f"""
+            SELECT count(*) FROM defs.skill_version WHERE tenant_id = '{self.tenant_id}';
+            SELECT count(*) FROM defs.definition_replay WHERE resource_id = '{resource}';
+            SELECT event_type FROM audit.audit_event WHERE resource_id = '{resource}'
+              AND event_type <> 'access.decision' ORDER BY event_type;
         """), ["1", "1", "definition.drafted", "definition.replayed"])
 
     def test_audit_failure_rolls_back_approval_and_m12_event(self):
@@ -474,7 +741,10 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             FOR EACH ROW EXECUTE FUNCTION f05_03_test.fail_skill_approval_audit();
         """)
         try:
-            self.problem(503, "unavailable", self.approve(path, reviewer, etag))
+            self.problem(503, "unavailable", self.request(
+                "POST", path + "/approve", actor=reviewer, etag=etag,
+                body={"reason": {**REASON["reason"], "note": "Synthetic audit rollback note."}},
+            ))
             self.assertEqual(self.db.rows(postgres.ADMIN, f"""
                 SELECT status, version, content_sha256 FROM defs.skill_version
                 WHERE tenant_id = '{self.tenant_id}' AND id = '{skill_id}';
@@ -482,7 +752,9 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                 WHERE tenant_id = '{self.tenant_id}' AND artifact_id = '{skill_id}';
                 SELECT count(*) FROM audit.audit_event
                 WHERE tenant_id = '{self.tenant_id}' AND event_type = 'definition.approved';
-            """), ["submitted|2|", "0", "0"])
+                SELECT count(*) FROM defs.definition_justification
+                WHERE tenant_id = '{self.tenant_id}' AND skill_id = '{skill_id}';
+            """), ["submitted|2|", "0", "0", "0"])
         finally:
             self.db.rows(postgres.ADMIN, """
                 DROP TRIGGER fail_skill_approval_audit ON audit.audit_event;

@@ -6,11 +6,13 @@ from . import policy
 from .http_request import normalized_headers, session_id, unsafe_request_problem
 
 
-_DUTY = {
-    policy.Role.TRAINER: "trainer",
-    policy.Role.EXPERT_APPROVER: "reviewer",
-    policy.Role.TRAINING_MANAGER: "manager",
-    policy.Role.ME_OFFICER: "me",
+# Scoped staff permits use the shared D-02–D-06 Definition schema. The
+# trainee's approved name and description projection belongs to D-01.
+_STAFF_ACCESS = {
+    policy.Role.TRAINER: ("trainer", "P-TEACH-MIN"),
+    policy.Role.EXPERT_APPROVER: ("reviewer", "P-REVIEW"),
+    policy.Role.TRAINING_MANAGER: ("manager", "P-TM-SUMMARY"),
+    policy.Role.ME_OFFICER: ("me", "P-QUALITY"),
 }
 _FEATURES = policy.FeatureFlags(False, False, False)
 
@@ -76,9 +78,10 @@ class SkillDefinitionAccess:
         if action is policy.Action.APPROVE and not drafter:
             return "forbidden"
         # Trainee name-only reads require their own program and projection binding.
-        duty = _DUTY.get(actor.active_role)
-        if duty is None:
+        staff_access = _STAFF_ACCESS.get(actor.active_role)
+        if staff_access is None:
             return "not_found" if action is policy.Action.READ else "forbidden"
+        duty, definition_projection = staff_access
         resource = self._resource(actor, scope, definition_id, state, drafter)
         covered = self._sessions.role_covers(actor, scope)
         result = policy.authorize(
@@ -112,6 +115,7 @@ class SkillDefinitionAccess:
             obligations = result.obligations
             if (
                 not isinstance(obligations, policy.Obligations)
+                or obligations.projection_profile != definition_projection
                 or obligations.audit_required is not True
                 or obligations.synthetic_label_required is not True
                 or obligations.scope_predicate.tenant_id != actor.tenant_id
@@ -142,3 +146,31 @@ class SkillDefinitionAccess:
             actor, scope=scope, definition_id=definition_id, state=state,
             drafter=drafter, action=action, now=now,
         )
+
+
+class CanonicalSkillDefinitionAccess(SkillDefinitionAccess):
+    def __init__(self, *, open_request, staff_reader, session_policy, record_event, unavailable):
+        from .postgres_authority import PostgresRequestAuthority
+
+        self._open_request = open_request
+        self._session_policy = session_policy
+        self._authority = PostgresRequestAuthority(
+            None, staff_reader, session_policy, unavailable,
+        )
+        super().__init__(self._authority, self._authority, record_event)
+
+    @contextmanager
+    def session(self, headers, *, write):
+        from .postgres_authority import request_context
+
+        _, proof, csrf, _ = request_context(headers, self._session_policy)
+        if not proof:
+            yield None, "unauthenticated"
+            return
+        with self._open_request(proof, csrf) as sql:
+            if sql is None:
+                yield None, "unauthenticated"
+                return
+            # Keep authorization on the transaction that commits the definition and audit.
+            with self._authority.bind(sql, proof), super().session(headers, write=write) as result:
+                yield result

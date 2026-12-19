@@ -1,18 +1,17 @@
 """Disposable L2 PostgreSQL persistence for M04 skill definitions."""
 
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
-from json import loads
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import InsufficientPrivilege
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
-from qisha.modules.m02.ports import create_skill_definition_access
+from qisha.modules.m02.ports import create_canonical_skill_definition_access
+from qisha.modules.m12.ports import append_postgres_event
 
 from .definitions_http import (
     _DefinitionsHandler, _StoreForbidden, _StoreUnavailable,
@@ -51,12 +50,12 @@ def _skill(row):
 
 
 class _PostgresDefinitionStore:
-    def __init__(self, *, dsn, port, resolve_db_proof):
+    def __init__(self, *, port, open_application, replay_ttl):
         self._access = None
-        self._dsn = dsn
         self._port = port
-        self._resolve_db_proof = resolve_db_proof
-        self._connection = ContextVar("m04_definition_connection", default=None)
+        self._open_application = open_application
+        self._replay_ttl = replay_ttl
+        self._request = ContextVar("m04_definition_request", default=None)
 
     def bind_access(self, access):
         if self._access is not None:
@@ -64,10 +63,14 @@ class _PostgresDefinitionStore:
         self._access = access
 
     def _active(self):
-        connection = self._connection.get()
-        if connection is None or connection.info.transaction_status != TransactionStatus.INTRANS:
+        request = self._request.get()
+        if request is None or request[0].info.transaction_status != TransactionStatus.INTRANS:
             raise _StoreUnavailable
-        return connection
+        return request[0]
+
+    def _proofs(self):
+        self._active()
+        return self._request.get()[1:]
 
     @staticmethod
     def _verify_runtime(connection, port):
@@ -78,23 +81,32 @@ class _PostgresDefinitionStore:
                    AND inet_server_port() = %s
                    AND session_user = %s AND current_user = session_user
                    AND current_setting('row_security') = 'on'
+                   AND current_setting('transaction_isolation') = 'read committed'
                    AND actor.rolcanlogin AND NOT actor.rolinherit
                    AND NOT (actor.rolsuper OR actor.rolbypassrls OR actor.rolcreaterole
                             OR actor.rolcreatedb OR actor.rolreplication)
                    AND NOT EXISTS (
                        SELECT 1 FROM pg_auth_members WHERE member = actor.oid
                    )
+                   AND NOT has_table_privilege(
+                       actor.oid, 'defs.definition_reason_code', 'INSERT, UPDATE, DELETE, TRUNCATE'
+                   )
                    AND (
-                       SELECT count(*) = 4 AND bool_and(
+                       SELECT count(*) = 5 AND bool_and(
                            relation.relrowsecurity AND relation.relforcerowsecurity
                            AND NOT pg_has_role(actor.oid, relation.relowner, 'MEMBER')
-                           AND NOT has_table_privilege(actor.oid, relation.oid, 'DELETE, TRUNCATE')
+                           AND NOT has_table_privilege(actor.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE')
+                           AND (namespace.nspname = 'audit'
+                                OR NOT has_table_privilege(actor.oid, relation.oid, 'INSERT'))
+                           AND (relation.relname <> 'definition_justification'
+                                OR NOT has_table_privilege(actor.oid, relation.oid, 'SELECT'))
                        )
                        FROM pg_class AS relation
                        JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
                        WHERE (namespace.nspname, relation.relname) IN (
                            ('defs', 'skill_version'), ('defs', 'definition_approval'),
-                           ('defs', 'definition_replay'), ('audit', 'audit_event')
+                           ('defs', 'definition_replay'), ('defs', 'definition_justification'),
+                           ('audit', 'audit_event')
                        )
                    ) AS trusted
             FROM pg_roles AS actor WHERE actor.rolname = session_user
@@ -111,56 +123,46 @@ class _PostgresDefinitionStore:
             raise _StoreForbidden
 
     @contextmanager
-    def request(self, actor):
-        proof = self._resolve_db_proof(actor)
-        if type(proof) is not str or not proof or "\x00" in proof or len(proof) > 256:
-            raise _StoreForbidden
+    def open_request(self, proof, csrf):
         try:
-            with closing(psycopg.connect(
-                self._dsn,
-                hostaddr=_LOOPBACK,
-                row_factory=dict_row,
-                autocommit=True,
-            )) as connection, connection.transaction():
-                connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                self._verify_runtime(connection, self._port)
+            with self._open_application(proof) as connection:
+                if connection is None:
+                    yield None
+                    return
+                if connection.info.transaction_status != TransactionStatus.INTRANS:
+                    raise _StoreUnavailable
+                row_factory = connection.row_factory
+                connection.row_factory = dict_row
+                token = self._request.set((connection, proof, csrf))
                 try:
-                    connection.execute("SELECT app.bind_session(%s)", (proof,))
-                except InsufficientPrivilege:
-                    raise _StoreForbidden from None
-                self._verify_binding(connection, actor)
-                token = self._connection.set(connection)
-                try:
-                    yield
-                    if not self._access.current(actor):
-                        raise _StoreForbidden
-                    self._verify_binding(connection, actor)
+                    self._verify_runtime(connection, self._port)
+                    yield connection
                 finally:
-                    self._connection.reset(token)
-        except (_StoreForbidden, _StoreUnavailable):
-            raise
-        except psycopg.Error:
+                    self._request.reset(token)
+                    connection.row_factory = row_factory
+        except (psycopg.Error, OSError):
             raise _StoreUnavailable from None
 
-    def append_audit(self, event):
+    @contextmanager
+    def request(self, actor):
         connection = self._active()
-        result = connection.execute("""
-            INSERT INTO audit.audit_event (
-                tenant_id, id, occurred_at, event_type, actor_id, actor_role,
-                resource_type, resource_id, action, outcome, reason_code,
-                policy_version, reference, before_reference, after_reference,
-                coi_result, versions
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-            )
-        """, (
-            event.tenant_id, event.event_id, event.occurred_at, event.event_type,
-            event.actor_id, event.actor_role, event.resource_type, event.resource_id,
-            event.action, event.outcome.value, event.reason_code, event.policy_version,
-            event.reference, event.before_reference, event.after_reference,
-            event.coi_result, list(event.versions),
-        ))
-        return result.rowcount == 1
+        self._verify_binding(connection, actor)
+        yield
+        if not self._access.current(actor):
+            raise _StoreForbidden
+        self._verify_binding(connection, actor)
+
+    def append_audit(self, event):
+        return append_postgres_event(self._active(), event)
+
+    def reason_allowed(self, status, code):
+        row = self._active().execute("""
+            SELECT count(*) AS entries, coalesce(bool_or(code = %s), false) AS allowed
+            FROM defs.definition_reason_code WHERE status = %s
+        """, (code, status)).fetchone()
+        if row is None or row["entries"] == 0:
+            raise _StoreUnavailable
+        return row["allowed"]
 
     def get(self, tenant_id, skill_id):
         row = self._active().execute("""
@@ -172,24 +174,23 @@ class _PostgresDefinitionStore:
         """, (tenant_id, skill_id)).fetchone()
         return _skill(row)
 
-    def replay(self, key, now):
+    def replay(self, key, _now):
         tenant_id, actor_id, auth_epoch, operation, idempotency_key = key
         # Serialize identical requests across processes before taking a read snapshot.
         lock_id = int.from_bytes(sha256(repr(key).encode()).digest()[:8], "big", signed=True)
         self._active().execute("SELECT pg_advisory_xact_lock(%s::bigint)", (lock_id,))
         row = self._active().execute("""
-            SELECT request_digest, resource_id, expires_at
+            SELECT request_digest, resource_id, expires_at <= clock_timestamp() AS expired
             FROM defs.definition_replay
             WHERE tenant_id = %s AND actor_id = %s AND auth_epoch = %s
               AND operation = %s AND key_digest = %s
-            ORDER BY expires_at DESC LIMIT 1
         """, (
             tenant_id, actor_id, auth_epoch, operation,
             sha256(idempotency_key.encode("ascii")).digest(),
         )).fetchone()
-        if row is None or row["expires_at"] <= now:
+        if row is None:
             return None
-        return row["request_digest"].hex(), str(row["resource_id"]), row["expires_at"]
+        return row["request_digest"].hex(), str(row["resource_id"]), row["expired"]
 
     def has_natural_key(self, key):
         tenant_id, scope, namespace, code, def_version = key
@@ -204,101 +205,45 @@ class _PostgresDefinitionStore:
             tenant_id, program_id, cohort_id, group_id, namespace, code, def_version,
         )).fetchone() is not None
 
-    def create(self, skill, natural_key, replay_key, request_digest, expires_at, event, append_audit):
-        connection = self._active()
+    def _command_result(self, statement, parameters):
+        try:
+            row = self._active().execute(statement, parameters).fetchone()
+        except InsufficientPrivilege:
+            raise _StoreForbidden from None
+        if row is None or row["result"] not in ("saved", "conflict"):
+            raise _StoreUnavailable
+        return row["result"]
+
+    def create(self, skill, _natural_key, replay_key, request_digest, _expires_at, event, _append_audit):
         program_id, cohort_id, group_id = skill.scope
-        connection.execute("SAVEPOINT skill_definition_create")
-        inserted = connection.execute("""
-            INSERT INTO defs.skill_version (
-                tenant_id, id, program_id, cohort_id, group_id, namespace,
-                code, def_version, status, content, content_canonical,
-                content_sha256, drafted_by, approved_by, version
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'draft', %s, %s, NULL, %s, NULL, %s)
-            ON CONFLICT DO NOTHING
-            RETURNING id
+        idempotency_key = replay_key[-1]
+        return self._command_result("""
+            SELECT app.m04_create_skill(
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            ) AS result
         """, (
-            skill.tenant_id, skill.id, program_id, cohort_id, group_id,
-            skill.namespace, skill.code, skill.def_version,
-            Jsonb(loads(skill.content)), skill.content,
-            skill.drafted_by, skill.version,
-        )).fetchone()
-        if inserted is None:
-            connection.execute("ROLLBACK TO SAVEPOINT skill_definition_create")
-            connection.execute("RELEASE SAVEPOINT skill_definition_create")
-            return "conflict"
-
-        tenant_id, actor_id, auth_epoch, operation, idempotency_key = replay_key
-        receipt = connection.execute("""
-            INSERT INTO defs.definition_replay (
-                tenant_id, actor_id, auth_epoch, operation, key_digest,
-                request_digest, resource_id, expires_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT DO NOTHING
-            RETURNING resource_id
-        """, (
-            tenant_id, actor_id, auth_epoch, operation,
+            *self._proofs(), skill.id, program_id, cohort_id, group_id,
+            skill.namespace, skill.code, skill.def_version, skill.content,
             sha256(idempotency_key.encode("ascii")).digest(),
-            bytes.fromhex(request_digest), skill.id, expires_at,
-        )).fetchone()
-        if receipt is None:
-            connection.execute("ROLLBACK TO SAVEPOINT skill_definition_create")
-            connection.execute("RELEASE SAVEPOINT skill_definition_create")
-            return "conflict"
-        if not append_audit(event):
-            connection.execute("ROLLBACK TO SAVEPOINT skill_definition_create")
-            connection.execute("RELEASE SAVEPOINT skill_definition_create")
-            return "unavailable"
-        connection.execute("RELEASE SAVEPOINT skill_definition_create")
-        return "saved"
+            bytes.fromhex(request_digest), self._replay_ttl, event.event_id, event.reference,
+        ))
 
-    def update(self, previous, updated, event, append_audit):
-        connection = self._active()
-        program_id, cohort_id, group_id = updated.scope
-        connection.execute("SAVEPOINT skill_definition_update")
-        changed = connection.execute("""
-            UPDATE defs.skill_version
-            SET program_id = %s, cohort_id = %s, group_id = %s,
-                namespace = %s, code = %s, def_version = %s, status = %s,
-                content = %s, content_canonical = %s, content_sha256 = %s,
-                drafted_by = %s, approved_by = %s, version = %s
-            WHERE tenant_id = %s AND id = %s AND version = %s AND status = %s
-            RETURNING id
+    def update(self, previous, updated, event, _append_audit, *, reason_note):
+        return self._command_result("""
+            SELECT app.m04_update_skill(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) AS result
         """, (
-            program_id, cohort_id, group_id, updated.namespace, updated.code,
-            updated.def_version, updated.status, Jsonb(loads(updated.content)),
-            updated.content, updated.content_sha256, updated.drafted_by,
-            updated.approved_by, updated.version, previous.tenant_id, previous.id,
-            previous.version, previous.status,
-        )).fetchone()
-        if changed is None:
-            connection.execute("ROLLBACK TO SAVEPOINT skill_definition_update")
-            connection.execute("RELEASE SAVEPOINT skill_definition_update")
-            return "conflict"
-        if not append_audit(event):
-            connection.execute("ROLLBACK TO SAVEPOINT skill_definition_update")
-            connection.execute("RELEASE SAVEPOINT skill_definition_update")
-            return "unavailable"
-        if updated.status == "approved":
-            connection.execute("""
-                INSERT INTO defs.definition_approval (
-                    tenant_id, artifact_type, artifact_id, content_sha256,
-                    drafted_by, approved_by, audit_ref
-                ) VALUES (%s, 'skills', %s, %s, %s, %s, %s)
-            """, (
-                updated.tenant_id, updated.id, updated.content_sha256,
-                updated.drafted_by, updated.approved_by, event.event_id,
-            ))
-        connection.execute("RELEASE SAVEPOINT skill_definition_update")
-        return "saved"
+            *self._proofs(), previous.id, previous.version, updated.status,
+            updated.content, event.reason_code, reason_note, event.event_id, event.reference,
+        ))
 
 
 def create_postgres_definitions_handler(
     *,
-    sessions,
-    assignments,
     scopes,
     application_dsn,
-    resolve_db_proof,
+    open_application,
+    session_policy,
+    staff_reader,
     clock,
     replay_ttl,
 ):
@@ -318,15 +263,17 @@ def create_postgres_definitions_handler(
         or not 1 <= int(port) <= 65535
         or int(port) == 5432
         or set(settings) - _DSN_KEYS
-        or not callable(resolve_db_proof)
+        or not callable(open_application)
+        or not callable(staff_reader)
     ):
         raise ValueError("Expected the disposable F05-03 application connection")
 
     store = _PostgresDefinitionStore(
-        dsn=application_dsn, port=int(port), resolve_db_proof=resolve_db_proof,
+        port=int(port), open_application=open_application, replay_ttl=replay_ttl,
     )
-    access = create_skill_definition_access(
-        sessions=sessions, assignments=assignments, record_event=store.append_audit,
+    access = create_canonical_skill_definition_access(
+        open_request=store.open_request, staff_reader=staff_reader, session_policy=session_policy,
+        record_event=store.append_audit, unavailable=_StoreUnavailable,
     )
     store.bind_access(access)
     return _DefinitionsHandler(
