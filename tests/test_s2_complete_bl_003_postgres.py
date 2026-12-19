@@ -161,6 +161,12 @@ class Bl003CompletePostgresTests(unittest.TestCase):
             "state='resolved',decision='accept_record',version=2 "
             "WHERE id=%s", (case_id,))
         conn.commit()
+        conn.execute("SELECT app.bind_session('bl003c-session')")
+        from qisha.modules.m06.snapshot import committed_observations
+        rows = committed_observations(conn, TENANT, batch_id,
+                                      skill="S1")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["score"], "80")
         with admin.cursor() as cur:
             count = cur.execute(
                 "SELECT count(*) FROM measurement.observation "

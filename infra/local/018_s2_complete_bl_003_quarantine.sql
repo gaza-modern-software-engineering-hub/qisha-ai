@@ -169,3 +169,10 @@ CREATE CONSTRAINT TRIGGER fence_observation
     WHEN (session_user = 'qisha_worker')
     EXECUTE FUNCTION "import".fence();
 RESET ROLE;
+SET ROLE qisha_f05_03_owner;
+GRANT USAGE ON SCHEMA measurement TO qisha_app;
+GRANT SELECT ON measurement.observation TO qisha_app;
+CREATE POLICY tenant_read ON measurement.observation
+    FOR SELECT TO qisha_app
+    USING (tenant_id = app.current_tenant());
+RESET ROLE;
