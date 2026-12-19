@@ -3,8 +3,9 @@
 from asyncio import CancelledError as AsyncCancelledError
 from concurrent.futures import CancelledError
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID, uuid4
 
 from psycopg import OperationalError
@@ -14,6 +15,7 @@ from test_f05_04_session import NOW, ORIGIN, POLICY
 from test_s1_bl_004_skill_definitions_red import COHORT, DRAFT, GROUP, PROGRAM, SKILLS, TENANT
 
 from qisha.composition import create_postgres_definitions_profile
+from qisha.modules.m01.contracts import Role
 from qisha.modules.m01.session import SessionPolicy
 
 
@@ -87,3 +89,30 @@ class SkillDefinitionOutageTests(TestCase):
                 with self.assertRaises(error):
                     self.request(self.make_handler(open_application), "POST", "en")
                 open_application.assert_called_once()
+
+    def test_authenticated_denial_is_not_returned_when_its_audit_transaction_fails(self):
+        transaction = MagicMock()
+        sql = transaction.__enter__.return_value
+        sql.info.transaction_status = TransactionStatus.INTRANS
+        sql.execute.return_value.fetchone.return_value = {"trusted": True}
+        cursor = sql.cursor.return_value.__enter__.return_value
+        cursor.execute.return_value.fetchone.return_value = (False,)
+        actor = SimpleNamespace(tenant_id=TENANT, user_id=str(uuid4()), role=Role.TRAINER, auth_epoch=1)
+        open_application = Mock()
+
+        def open_transaction(_):
+            if open_application.call_count == 1:
+                return transaction
+            transaction.__exit__.assert_called_once_with(None, None, None)
+            raise OSError("Synthetic denial audit connection failure")
+
+        open_application.side_effect = open_transaction
+        with patch("qisha.modules.m02.postgres_authority.current_session", return_value=actor):
+            status, headers, problem = self.request(self.make_handler(open_application), "POST", "en")
+        self.assertEqual(status, 503)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(problem["code"], "unavailable")
+        self.assertEqual(problem["title"], "Service unavailable")
+        self.assertNotIn("Synthetic denial audit connection failure", repr((headers, problem)))
+        self.assertEqual(open_application.call_count, 2)
+        sql.execute.assert_called_once()

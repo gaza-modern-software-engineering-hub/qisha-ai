@@ -11,10 +11,11 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
 from qisha.modules.m02.ports import create_canonical_skill_definition_access
+from qisha.modules.m12.contracts import AuditOutcome
 from qisha.modules.m12.ports import append_postgres_event
 
 from .definitions_http import (
-    _DefinitionsHandler, _StoreForbidden, _StoreUnavailable,
+    _DefinitionsHandler, _DenialAuditUnavailable, _StoreForbidden, _StoreUnavailable,
 )
 from .skill_definition import Skill, canonical
 
@@ -70,7 +71,7 @@ class _PostgresDefinitionStore:
 
     def _proofs(self):
         self._active()
-        return self._request.get()[1:]
+        return self._request.get()[1:3]
 
     @staticmethod
     def _verify_runtime(connection, port):
@@ -114,16 +115,20 @@ class _PostgresDefinitionStore:
         if row is None or row["trusted"] is not True:
             raise _StoreUnavailable
 
-    @staticmethod
-    def _verify_binding(connection, actor):
-        row = connection.execute(
-            "SELECT app.current_tenant() = %s::uuid AS matches", (actor.tenant_id,),
-        ).fetchone()
-        if row is None or row["matches"] is not True:
+    def _verify_binding(self, connection, actor):
+        if not self._bound_to_tenant(connection, actor.tenant_id):
             raise _StoreForbidden
+
+    @staticmethod
+    def _bound_to_tenant(connection, tenant_id):
+        row = connection.execute(
+            "SELECT app.current_tenant() = %s::uuid AS matches", (tenant_id,),
+        ).fetchone()
+        return row is not None and row["matches"] is True
 
     @contextmanager
     def open_request(self, proof, csrf):
+        denials = []
         try:
             with self._open_application(proof) as connection:
                 if connection is None:
@@ -133,15 +138,43 @@ class _PostgresDefinitionStore:
                     raise _StoreUnavailable
                 row_factory = connection.row_factory
                 connection.row_factory = dict_row
-                token = self._request.set((connection, proof, csrf))
+                token = self._request.set((connection, proof, csrf, denials))
                 try:
                     self._verify_runtime(connection, self._port)
                     yield connection
                 finally:
                     self._request.reset(token)
                     connection.row_factory = row_factory
+        except (_StoreForbidden, _StoreUnavailable):
+            self._append_denials(proof, denials)
+            raise
         except (psycopg.Error, OSError):
+            self._append_denials(proof, denials)
             raise _StoreUnavailable from None
+        else:
+            self._append_denials(proof, denials)
+
+    def _append_denials(self, proof, denials):
+        if not denials:
+            return
+        try:
+            with self._open_application(proof) as connection:
+                if connection is None or connection.info.transaction_status != TransactionStatus.INTRANS:
+                    raise _DenialAuditUnavailable
+                row_factory = connection.row_factory
+                connection.row_factory = dict_row
+                try:
+                    self._verify_runtime(connection, self._port)
+                    tenant_id = denials[0].tenant_id
+                    if not tenant_id or not self._bound_to_tenant(connection, tenant_id):
+                        raise _DenialAuditUnavailable
+                    for event in denials:
+                        if event.tenant_id != tenant_id or not append_postgres_event(connection, event):
+                            raise _DenialAuditUnavailable
+                finally:
+                    connection.row_factory = row_factory
+        except (_StoreUnavailable, psycopg.Error, OSError):
+            raise _DenialAuditUnavailable from None
 
     @contextmanager
     def request(self, actor):
@@ -153,7 +186,12 @@ class _PostgresDefinitionStore:
         self._verify_binding(connection, actor)
 
     def append_audit(self, event):
-        return append_postgres_event(self._active(), event)
+        connection = self._active()
+        if event.outcome is AuditOutcome.DENIED:
+            # The response waits for this event after the business transaction closes.
+            self._request.get()[3].append(event)
+            return True
+        return append_postgres_event(connection, event)
 
     def reason_allowed(self, status, code):
         row = self._active().execute("""

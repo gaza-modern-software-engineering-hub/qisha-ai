@@ -48,6 +48,10 @@ class _StoreForbidden(Exception):
     pass
 
 
+class _DenialAuditUnavailable(_StoreUnavailable):
+    pass
+
+
 def _problem(code, headers, request_id, *, allow=None, errors=()):
     status, english, arabic = _PROBLEMS[code]
     language = headers.get("accept-language", "").strip().lower()
@@ -180,20 +184,34 @@ class _DefinitionsHandler:
             subpath = item[2]
 
         write = method not in ("GET", "HEAD")
+        response = None
         try:
             with self._access.session(headers, write=write) as (actor, auth_failure):
-                if auth_failure:
-                    return _problem(auth_failure, headers, request_id)
-                with self._store.request(actor):
-                    if collection:
-                        return self._handle_collection(
-                            method, query, headers, body, actor, request_id,
-                        )
-                    return self._handle_item(
-                        method, resource_id, subpath, query, headers, body, actor, request_id,
+                if auth_failure == "csrf_rejected" and actor is not None:
+                    action = "C" if collection else "A" if subpath == "approve" else "U"
+                    response = self._deny(
+                        auth_failure, actor, self._clock(), action, headers, request_id,
                     )
+                elif auth_failure:
+                    return _problem(auth_failure, headers, request_id)
+                else:
+                    with self._store.request(actor):
+                        if collection:
+                            response = self._handle_collection(
+                                method, query, headers, body, actor, request_id,
+                            )
+                        else:
+                            response = self._handle_item(
+                                method, resource_id, subpath, query, headers, body, actor, request_id,
+                            )
+            return response
         except _StoreForbidden:
             return _problem("forbidden", headers, request_id)
+        except _DenialAuditUnavailable:
+            # A sink outage must not distinguish hidden resources from absent ones.
+            if response is not None and response[0] == 404:
+                return response
+            return _problem("unavailable", headers, request_id)
         except _StoreUnavailable:
             return _problem("unavailable", headers, request_id)
 

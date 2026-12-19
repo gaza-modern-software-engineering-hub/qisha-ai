@@ -46,7 +46,7 @@ class SkillDefinitionAccess:
                 failure = unsafe_request_problem(
                     self._sessions, identifier, headers, allow_scoped=True,
                 )
-            yield (None if failure else actor), failure
+            yield (actor if failure in (None, "csrf_rejected") else None), failure
 
     def current(self, actor):
         return actor is not None and self._principal(actor.session_id) == actor

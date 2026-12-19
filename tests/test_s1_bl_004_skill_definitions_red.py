@@ -208,10 +208,11 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         self.assertIs(result.status, session.SessionStatus.ACTIVE)
         return result.session
 
-    def request(self, method, path, *, actor, body=None, etag=None, key=None):
+    def request(self, method, path, *, actor, body=None, etag=None, key=None, csrf=None):
         headers = {
             "Cookie": f"__Host-qisha_session={actor.identifier}",
-            "Origin": ORIGIN, "Sec-Fetch-Site": "same-origin", "X-CSRF-Token": actor.csrf_token,
+            "Origin": ORIGIN, "Sec-Fetch-Site": "same-origin",
+            "X-CSRF-Token": actor.csrf_token if csrf is None else csrf,
             "Accept-Language": "en",
         }
         if body is not None:
@@ -506,6 +507,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             scopes={
                 (self.tenant_id, self.program_id, self.cohort_id, None),
                 (self.tenant_id, self.program_id, self.other_cohort_id, None),
+                (self.tenant_id, self.program_id, self.cohort_id, str(self.fixture.group)),
             },
             clock=lambda: self.now,
             replay_ttl=timedelta(minutes=5),
@@ -553,6 +555,128 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
               AND event_type <> 'access.decision'
             ORDER BY event_type;
         """), ["1", "1", "definition.drafted", "definition.replayed"])
+
+    def test_decision_reason_membership_is_specific_to_the_transition(self):
+        submitted_code = "synthetic_submit_only"
+        approved_code = "synthetic_approve_only"
+        with self.fixture.connect() as sql:
+            sql.execute("""
+                INSERT INTO defs.definition_reason_code (status, code)
+                VALUES ('submitted', %s), ('approved', %s)
+                ON CONFLICT DO NOTHING
+            """, (submitted_code, approved_code))
+
+        path, _ = self.create_draft()
+        original, _ = self.read(path, self.trainer)
+
+        def decide(operation, actor, etag, code):
+            return self.request("POST", path + "/" + operation, actor=actor, etag=etag,
+                                body={"reason": {"code": code}})
+
+        self.problem(422, "validation_failed", decide("submit", self.trainer, original, approved_code))
+        self.assertEqual(self.read(path, self.trainer)[0], original)
+        headers, _ = self.expect(200, decide("submit", self.trainer, original, submitted_code))
+        submitted = headers["etag"]
+        reviewer = self.step_up(self.reviewer)
+        self.problem(422, "validation_failed", decide("approve", reviewer, submitted, submitted_code))
+
+        with self.fixture.connect() as sql:
+            removed = sql.execute("""
+                DELETE FROM defs.definition_reason_code WHERE status = 'approved' RETURNING code
+            """).fetchall()
+        self.addCleanup(self.restore_approval_reasons, removed)
+        self.assertIn((approved_code,), removed)
+        self.problem(503, "unavailable", decide("approve", reviewer, submitted, approved_code))
+        self.assertEqual(self.read(path, self.trainer)[0], submitted)
+        with self.fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT event_type, reason_code FROM audit.audit_event
+                WHERE tenant_id = %s AND resource_id = %s
+                  AND event_type IN ('definition.submitted', 'definition.approved')
+            """, (self.tenant_id, path.rsplit("/", 1)[1])).fetchall(),
+                [("definition.submitted", submitted_code)])
+
+        self.restore_approval_reasons(removed)
+        _, approved = self.expect(200, decide("approve", reviewer, submitted, approved_code))
+        self.assertEqual(approved["status"], "approved")
+
+    def restore_approval_reasons(self, codes):
+        with self.fixture.connect() as sql, sql.cursor() as cursor:
+            cursor.executemany("""
+                INSERT INTO defs.definition_reason_code (status, code)
+                VALUES ('approved', %s) ON CONFLICT DO NOTHING
+            """, codes)
+
+    def test_cohort_reviewer_cannot_approve_a_group_skill(self):
+        fixture = self.fixture
+        trainer = self.identities["trainer"].user_id
+        with fixture.connect() as sql:
+            sql.execute("""
+                INSERT INTO gov.role_assignment (tenant_id, id, user_id, role, program_id,
+                    cohort_id, group_id, validity, requested_by, approved_by, audit_ref)
+                VALUES (%s, %s, %s, 'Trainer', %s, %s, %s,
+                    tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
+            """, (self.tenant_id, uuid4(), trainer, fixture.program, fixture.cohort, fixture.group,
+                  fixture.requester, fixture.reviewer, uuid4()))
+            sql.execute("""
+                INSERT INTO core.staff_assignment
+                    (tenant_id, id, user_id, program_id, cohort_id, group_id, duty, validity)
+                VALUES (%s, %s, %s, %s, %s, %s, 'trainer',
+                    tstzrange(clock_timestamp() - interval '1 minute', NULL))
+            """, (self.tenant_id, uuid4(), trainer, fixture.program, fixture.cohort, fixture.group))
+
+        # A fresh canonical session binds the newly seeded Trainer group scope.
+        self.trainer = self.sign_in("trainer")
+        cohort_path, _, cohort_etag = self.submit()
+        reviewer = self.step_up(self.reviewer)
+        self.expect(200, self.approve(cohort_path, reviewer, cohort_etag))
+
+        group_scope = {**self.scope, "group_id": str(fixture.group)}
+        self.draft_body = {**self.draft_body, "scope": group_scope}
+        path, _ = self.create_draft()
+        original, _ = self.read(path, self.trainer)
+        headers, submitted = self.expect(200, self.request(
+            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=original,
+        ))
+        self.assertEqual(submitted["status"], "submitted")
+        self.problem(404, "not_found", self.approve(path, reviewer, headers["etag"]))
+        current, detail = self.read(path, self.trainer)
+        self.assertEqual((current, detail["status"]), (headers["etag"], "submitted"))
+
+        skill_id = path.rsplit("/", 1)[1]
+        with fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT
+                    (SELECT count(*) FROM defs.definition_approval
+                     WHERE tenant_id = %s AND artifact_id = %s),
+                    (SELECT count(*) FROM audit.audit_event
+                     WHERE tenant_id = %s AND resource_id = %s AND event_type = 'definition.approved')
+            """, (self.tenant_id, skill_id, self.tenant_id, skill_id)).fetchone(), (0, 0))
+            self.assertEqual(sql.execute("""
+                SELECT outcome, reason_code, action, reference FROM audit.audit_event
+                WHERE tenant_id = %s AND resource_id = %s AND actor_id = %s
+                  AND resource_type = 'R07' AND event_type = 'access.decision'
+            """, (self.tenant_id, skill_id, self.identities["reviewer"].user_id)).fetchall(),
+                [("denied", "scope_denied", "R", None)])
+
+    def test_authenticated_csrf_denial_persists_without_drafting(self):
+        response = self.request("POST", SKILLS, actor=self.trainer, body=self.draft_body,
+                                key=str(uuid4()), csrf="synthetic-mismatched-csrf")
+        self.problem(403, "csrf_rejected", response)
+        request_id = str(UUID(response[2]["request_id"]))
+        with self.fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT outcome, reason_code, action, resource_id, actor_id
+                FROM audit.audit_event WHERE tenant_id = %s AND resource_type = 'R07'
+                  AND reference = %s AND event_type = 'definition.write_denied'
+            """, (self.tenant_id, request_id)).fetchall(),
+                [("denied", "csrf_rejected", "C", None, self.identities["trainer"].user_id)])
+            self.assertEqual(sql.execute("""
+                SELECT (SELECT count(*) FROM defs.skill_version WHERE tenant_id = %s),
+                       (SELECT count(*) FROM defs.definition_replay WHERE tenant_id = %s),
+                       (SELECT count(*) FROM audit.audit_event
+                        WHERE tenant_id = %s AND event_type = 'definition.drafted')
+            """, (self.tenant_id, self.tenant_id, self.tenant_id)).fetchone(), (0, 0, 0))
 
     def test_runtime_has_no_direct_writes_on_skill_tables(self):
         with self.fixture.connect() as sql:
