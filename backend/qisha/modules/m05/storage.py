@@ -358,7 +358,7 @@ class Store:
 
     def _read(self, scope, batch=None, view="summary"):
         """Return only projections authorized by the transaction-bound scope port."""
-        if view not in ("summary", "records", "diagnostics") or (view != "summary" and not batch):
+        if view not in ("summary", "records", "diagnostics", "quarantine") or (view != "summary" and not batch):
             raise PermissionError
         with self.connect() as db, db.transaction():
             action = ("read", view, batch)
@@ -391,7 +391,28 @@ class Store:
                 elif view != "summary":
                     raise PermissionError
                 data.append(item)
-            if view != "summary":
+            if view == "quarantine":
+                if state not in ("validated", "commit_pending", "committed",
+                                 "commit_failed"):
+                    data = []
+                    self._check(db, scope, action, (tenant, actor))
+                    return data
+                data = [dict(id=case, batch_id=batch,
+                             state=state,
+                             decision=decision, version=case_version,
+                             record_ids=[str(r[0]) for r in db.execute("""
+                                 SELECT sr.id FROM "import".quarantine_case_record q
+                                 JOIN "import".source_record sr
+                                   ON (sr.tenant_id,sr.batch_id,sr.row_locator)
+                                    = (q.tenant_id,q.batch_id,q.row_locator)
+                                 WHERE q.tenant_id=%s AND q.case_id=%s
+                                 ORDER BY q.row_locator""", (tenant, case))])
+                        for case, key, state, decision, case_version in db.execute("""
+                            SELECT id::text,conceptual_key_sha256,state,decision,version
+                            FROM "import".quarantine_case
+                            WHERE tenant_id=%s AND batch_id=%s ORDER BY id""",
+                            (tenant, batch))]
+            elif view != "summary":
                 data = []
                 if state not in ("discarded", "expired", "rejected", "validating") and validation:
                     fates = validation["result"]["fates"]
@@ -407,3 +428,106 @@ class Store:
                             data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
+
+
+    def read_case(self, scope, case):
+        """API-I-11 scoped quarantine case read (no S1 write path)."""
+        try:
+            with self.connect() as db, db.transaction():
+                tenant, actor = self._bind(db, scope, ("read", "quarantine", case))
+                row = db.execute("""
+                    SELECT c.id::text,c.batch_id::text,c.conceptual_key_sha256,
+                           c.state,c.decision,c.version
+                    FROM "import".quarantine_case c
+                    JOIN "import".import_batch b
+                      ON (b.tenant_id,b.id)=(c.tenant_id,c.batch_id)
+                    WHERE c.tenant_id=%s AND c.id=%s AND b.program_id=%s
+                      AND b.cohort_id=%s
+                      AND b.state IN ('validated','commit_pending',
+                                      'committed','commit_failed')""",
+                    (tenant, case, scope["program_id"], scope["cohort_id"])).fetchone()
+                if not row:
+                    raise PermissionError
+                records = [dict(id=str(r[0]), row_locator=r[1], status=r[2],
+                                reason_code=r[3]) for r in db.execute("""
+                    SELECT sr.id,q.row_locator,e.status,e.reason_code
+                    FROM "import".quarantine_case_record q
+                    JOIN "import".source_record sr
+                      ON (sr.tenant_id,sr.batch_id,sr.row_locator)
+                       = (q.tenant_id,q.batch_id,q.row_locator)
+                    LEFT JOIN LATERAL (
+                        SELECT status,reason_code FROM "import".record_status_event
+                        WHERE tenant_id=q.tenant_id AND batch_id=q.batch_id
+                          AND row_locator=q.row_locator
+                        ORDER BY version DESC LIMIT 1) e ON true
+                    WHERE q.tenant_id=%s AND q.case_id=%s
+                    ORDER BY q.row_locator""", (tenant, case))]
+                self._check(db, scope, ("read", "quarantine", case), (tenant, actor))
+                return dict(id=row[0], batch_id=row[1],
+                            state=row[3],
+                            decision=row[4], version=row[5], records=records)
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None
+
+    def trainees(self, scope, prefix=None, limit=200, after=None):
+        """API-P-15 pseudonymous trainees with separated record statuses."""
+        from .statuses import trainee_view
+        try:
+            with self.connect() as db, db.transaction():
+                tenant, actor = self._bind(db, scope, ("read", "trainees"))
+                rows = db.execute("""
+                    SELECT t.id::text,t.pseudo_id,
+                           bool_or(m.eligible) AS eligible
+                    FROM core.trainee_in_program t
+                    JOIN core.roster_membership m
+                      ON (m.tenant_id,m.program_id,m.trainee_id)
+                       = (t.tenant_id,t.program_id,t.id)
+                    JOIN core.roster_version rv
+                      ON (rv.tenant_id,rv.id)=(m.tenant_id,m.roster_id)
+                     AND rv.frozen_at IS NOT NULL
+                     AND rv.version=(SELECT max(version) FROM core.roster_version
+                                     WHERE tenant_id=rv.tenant_id
+                                       AND cohort_id=rv.cohort_id
+                                       AND frozen_at IS NOT NULL)
+                    WHERE t.tenant_id=%s AND t.program_id=%s AND rv.cohort_id=%s
+                      AND (%s::text IS NULL OR starts_with(t.pseudo_id, %s))
+                      AND (%s::text IS NULL OR t.pseudo_id > %s)
+                    GROUP BY t.id,t.pseudo_id ORDER BY t.pseudo_id LIMIT %s""",
+                    (tenant, scope["program_id"], scope["cohort_id"],
+                     prefix, prefix, after, after, limit)).fetchall()
+                events = {}
+                for pseudo, occasion, status, reason in db.execute("""
+                    SELECT sr.cells->>'trainee_pseudo_id',
+                           sr.cells->>'occasion',e.status,e.reason_code
+                    FROM "import".record_status_event e
+                    JOIN "import".source_record sr
+                      ON (sr.tenant_id,sr.batch_id,sr.row_locator)
+                       = (e.tenant_id,e.batch_id,e.row_locator)
+                    JOIN "import".import_batch b
+                      ON (b.tenant_id,b.id)=(e.tenant_id,e.batch_id)
+                    WHERE e.tenant_id=%s AND b.program_id=%s AND b.cohort_id=%s
+                      AND b.state IN ('validated','commit_pending','committed')
+                      AND b.id=(SELECT id FROM "import".import_batch
+                                WHERE tenant_id=b.tenant_id
+                                  AND program_id=b.program_id
+                                  AND cohort_id=b.cohort_id
+                                  AND state IN ('validated','commit_pending','committed')
+                                ORDER BY created_seq DESC LIMIT 1)
+                      AND e.version=(SELECT max(version)
+                                     FROM "import".record_status_event
+                                     WHERE tenant_id=e.tenant_id
+                                       AND batch_id=e.batch_id
+                                       AND row_locator=e.row_locator)""",
+                    (tenant, scope["program_id"], scope["cohort_id"])):
+                    events.setdefault(pseudo, []).append(
+                        {"occasion": occasion, "status": status,
+                         "reason_code": reason})
+                self._check(db, scope, ("read", "trainees"), (tenant, actor))
+                return [dict(id=uid, program_id=scope["program_id"],
+                             trainee_pseudo_id=pseudo, eligible=bool(eligible),
+                             **trainee_view(events.get(pseudo, [])))
+                        for uid, pseudo, eligible in rows]
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None

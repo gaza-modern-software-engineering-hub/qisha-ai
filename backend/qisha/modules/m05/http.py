@@ -15,7 +15,8 @@ def page(data, view, query):
     limit = int(params.pop("limit", "50"))
     allowed = {"summary": {"state", "template_code", "cohort_id"},
                "diagnostics": {"reason_code", "fate", "severity"},
-               "records": {"status", "pseudo_id_prefix"}}[view]
+               "records": {"status", "pseudo_id_prefix"},
+               "quarantine": {"state"}, "trainees": set()}[view]
     cursor = params.pop("cursor", None)
     if (not 1 <= limit <= 200 or set(params) - allowed
             or any(not 1 <= len(v) <= 64 for v in params.values())):
@@ -33,6 +34,8 @@ def page(data, view, query):
         return all(row.get(k, row.get("scope", {}).get(k)) == v for k, v in params.items())
     data = [row for row in data if matches(row)]
     def position(row):
+        if view == "trainees":
+            return row["trainee_pseudo_id"]
         return str(row.get("id", row.get("row_locator")))
     if cursor is not None:
         data = data[[position(r) for r in data].index(cursor)+1:]
@@ -59,11 +62,41 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
     """authenticate enforces current session, CSRF and operation-specific authorization."""
     def dispatch(env):
         method = env["REQUEST_METHOD"]
-        match = fullmatch(r"/api/v1/import-batches(?:/([a-f0-9-]+)(?:/(file|records|diagnostics|validate|commit|cancel))?)?",
+        match = fullmatch(r"/api/v1/import-batches(?:/([a-f0-9-]+)(?:/(file|records|diagnostics|validate|commit|cancel|quarantine-cases))?)?",
                           env["PATH_INFO"])
+        case = fullmatch(r"/api/v1/quarantine-cases/([a-f0-9-]+)", env["PATH_INFO"])
+        program = fullmatch(r"/api/v1/programs/([a-f0-9-]+)/trainees",
+                            env["PATH_INFO"])
+        if case or program:
+            # S1 reads only: resolve/escalate writes are S2 and stay 404.
+            if method != "GET":
+                return 404, {}
+            store = authenticate(env, "read", (case or program)[1])
+            if store is None:
+                return 401, {}
+            identifier((case or program)[1])
+            scope = resolve_scope(env, (case or program)[1])
+            if case:
+                return 200, store.read_case(scope, case[1])
+            if scope.get("program_id") != program[1]:
+                return 404, {}
+            params = unique(parse_qsl(env.get("QUERY_STRING", ""),
+                                      strict_parsing=True, keep_blank_values=True))
+            if set(params) - {"cursor", "limit", "pseudo_id_prefix"}:
+                return 400, {}
+            prefix = params.get("pseudo_id_prefix")
+            if prefix is not None and not 3 <= len(prefix) <= 64:
+                return 400, {}
+            query = "&".join(f"{k}={v}" for k, v in params.items()
+                             if k in ("cursor", "limit"))
+            return 200, page(store.trainees(scope, prefix, limit=201,
+                                            after=params.get("cursor")),
+                             "trainees", "limit=" + params.get("limit", "50"))
         if not match:
             return 404, {}
         batch, suffix = match.groups()
+        if suffix == "quarantine-cases":
+            suffix = "quarantine"
         action = suffix or ("create" if method == "POST" else "summary")
         store = authenticate(env, action, batch)
         if store is None:
@@ -77,7 +110,7 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
             return 400, {}
         if method == "POST" and length > 65536:
             return 400, {}
-        if method == "GET" and action in ("summary", "records", "diagnostics"):
+        if method == "GET" and action in ("summary", "records", "diagnostics", "quarantine"):
             data = store.read(resolve_scope(env, batch), batch, action)
             if isinstance(data, list):
                 return 200, page(data, action, env.get("QUERY_STRING", ""))

@@ -185,7 +185,7 @@ try {
     }
     if ($Skills) {
         $schema += @('-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
-        if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql') }
+        if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql') }
     } elseif ($Green) {
         $schema += @('-c', 'SELECT f05_03_test.reset_fixture()', '-f', 'infra/local/006_s1_bl_001_program_create.sql')
     }
