@@ -110,3 +110,43 @@ class AbstentionTests(unittest.TestCase):
         self.assertEqual(len(store.status_events), 1)
         self.assertEqual(store.status_events[0]["to_state"],
                          "abstained")
+
+    def test_reason_code_invariant_without_m11_proof(self):
+        # Without any M11 history proof, the abstention projection
+        # is byte-identical across different hidden observed values
+        # and denominators: the fixed reason_code discloses no cell.
+        projections = []
+        for observed, denominator in (("1", 3), ("49", 4)):
+            service, store, _ = make_service()
+            service._history_proof = None
+            RUNS["run1"] = {**RUN, "coverage_pct": "10",
+                            "denominator": denominator,
+                            "metrics": {"attainment_pct": observed}}
+            out = service.generate(ME, {"run_id": "run1"},
+                                   idempotency_key="g1")
+            self.assertEqual(out["drafts"], [])
+            abstained = next(
+                r for r in store.recommendations.values()
+                if r.state == "abstained")
+            item = service.get(ME, abstained.id)
+            item.pop("id")
+            item.pop("draft_sha256")
+            projections.append(item)
+        self.assertEqual(projections[0], projections[1])
+        self.assertEqual(projections[0]["reason_code"],
+                         "insufficient_coverage")
+
+    def test_no_permission_or_evidence_no_draft(self):
+        from tests.test_s2_bl_006_recommendations import TRAINER
+        service, store, _ = make_service()
+        RUNS["run1"] = dict(RUN)
+        with self.assertRaises(RecommendationError) as ctx:
+            service.generate(TRAINER, {"run_id": "run1"},
+                             idempotency_key="g1")
+        self.assertEqual(ctx.exception.status, 403)
+        RUNS["run1"] = {**RUN, "metrics": {}}
+        out = service.generate(ME, {"run_id": "run1"},
+                               idempotency_key="g2")
+        self.assertEqual(out["drafts"], [])
+        self.assertEqual(out["abstentions"][0]["reason_code"],
+                         "evidence_unavailable")
