@@ -238,6 +238,19 @@ class PostgresSessionService:
             status, = _query(sql, "SELECT app.int001_logout(%s,%s)", (identifier, self._csrf(proof)))
         return status
 
+    def revoke_others(self, identifier, proof=None):
+        """S-08 on PostgreSQL: keep current, revoke others, step-up gated."""
+        if not _identified(identifier) or len(identifier) > 256:
+            return None
+        with self.open_application(identifier) as sql:
+            revoked, = _query(
+                sql, "SELECT app.int001_revoke_others(%s,%s)",
+                (identifier, self._csrf(proof)))
+        return revoked
+
+    def revoke_session(self, identifier, *, actor=None):
+        return self.logout(identifier, None) == "revoked"
+
     def role_covers(self, actor, scope=None):
         identifier = getattr(actor, "session_id", None)
         if not _identified(identifier):

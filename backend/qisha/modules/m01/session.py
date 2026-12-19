@@ -925,6 +925,38 @@ class SessionService:
             ))
             return True
 
+    def revoke_others(self, identifier, proof=None):
+        """S-08: revoke all other sessions of the caller, keep current.
+
+        Requires an active session with fresh step-up. Returns the number
+        revoked, or None when unauthenticated / step-up is not fresh.
+        Idempotent: a repeat call revokes zero and still succeeds.
+        """
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return None
+            if not self._fresh_step_up(record, now):
+                return None
+            identity = record.identity
+            others = [k for k, r in self._sessions.items()
+                      if k != key and r.identity is not None
+                      and (r.identity.tenant_id, r.identity.user_id)
+                      == (identity.tenant_id, identity.user_id)]
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED,
+                action="auth.sessions_revoked", identity=identity,
+                reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                return None
+            for other in others:
+                self._sessions.pop(other, None)
+            return len(others)
+
     def revoke_account(self, tenant_id, user_id, *, actor=None):
         return self._revoke_identity_sessions(tenant_id, user_id, actor, "revoke_account")
 

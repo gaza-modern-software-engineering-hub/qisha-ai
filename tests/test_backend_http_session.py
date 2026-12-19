@@ -92,3 +92,35 @@ class HttpSessionTests(unittest.TestCase):
         cookie, csrf = self.login()
         status, _, _ = self.call("POST", "/api/v1/session/logout", {}, cookie)
         self.assertEqual(status, 403)
+
+    def test_revoke_others_keeps_current_session(self):
+        first_cookie, first_csrf = self.login()
+        second_cookie, _ = self.login()
+        # Without fresh step-up: rejected.
+        status, _, _ = self.call(
+            "POST", "/api/v1/session/revoke-others", {},
+            first_cookie, first_csrf)
+        self.assertEqual(status, 401)
+        status, headers, payload = self.call(
+            "POST", "/api/v1/session/reauth",
+            {"password": "synthetic-password"}, first_cookie, first_csrf)
+        self.assertEqual(status, 200, payload)
+        first_cookie = headers["Set-Cookie"].split(";")[0]
+        first_csrf = payload["csrf_token"]
+        status, _, _ = self.call(
+            "POST", "/api/v1/session/revoke-others", {},
+            first_cookie, first_csrf)
+        self.assertEqual(status, 204)
+        status, _, _ = self.call("GET", "/api/v1/session",
+                                 cookie=first_cookie)
+        self.assertEqual(status, 200)
+        status, _, _ = self.call("GET", "/api/v1/session",
+                                 cookie=second_cookie)
+        self.assertEqual(status, 401)
+        # Idempotent repeat.
+        status, _, _ = self.call(
+            "POST", "/api/v1/session/revoke-others", {},
+            first_cookie, first_csrf)
+        self.assertEqual(status, 204)
+        self.assertTrue(any(e.action == "auth.sessions_revoked"
+                            for e in self.audit))

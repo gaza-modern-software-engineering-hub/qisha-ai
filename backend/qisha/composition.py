@@ -261,9 +261,14 @@ def create_app(*, sessions, import_app=None, allowed_origins=()):
                 problem = sessions.check_unsafe(identifier, proof(env))
                 if problem.value != "allowed":
                     return error(start_response, env, 403, "csrf_rejected")
-                sessions.revoke_account(identity.tenant_id, identity.user_id)
-                return respond(start_response, env, 200,
-                               {"status": "revoked_all_relogin_required"})
+                revoked = sessions.revoke_others(identifier, proof(env))
+                if revoked is None:
+                    return error(start_response, env, 401, "unauthenticated")
+                start_response("204 No Content",
+                               [("Content-Length", "0"),
+                                ("X-Request-Id", env["qisha.request_id"]),
+                                ("Cache-Control", "no-store")])
+                return [b""]
             if import_app is not None and (
                     path.startswith(("/api/v1/import-batches",
                                      "/api/v1/quarantine-cases"))
