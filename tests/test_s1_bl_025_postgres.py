@@ -379,3 +379,18 @@ class StorageTests(unittest.TestCase):
             "SELECT status FROM measurement.observation"), ["missing_incomplete"])
         self.assertEqual(self.db.rows(pg.ADMIN,
             'SELECT state FROM "import".quarantine_case'), ["open"])
+
+    def test_bl026_committed_snapshot_engine(self):
+        from qisha.modules.m06.snapshot import compute_committed
+        batch, counts = self.validated()
+        job = self.command(batch, "commit", 4, counts, "commit-026")
+        self.work(job)
+        import psycopg
+        with psycopg.connect(host="127.0.0.1", port=self.db.port,
+                             dbname=pg.DATABASE, user=pg.ADMIN,
+                             autocommit=True) as db:
+            result = compute_committed(db, pg.TENANT_A, batch,
+                                       eligible=["SYN-L2-913"], skill="test", target="80",
+                                       bounds=None)
+        self.assertEqual(result["E"], 1)
+        self.assertEqual(result["status"], "RAW_UNITS_ONLY")
