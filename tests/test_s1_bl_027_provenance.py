@@ -4,7 +4,7 @@ from fractions import Fraction
 
 from qisha.modules.m06.engine import compute
 from qisha.modules.m06.provenance import (
-    CalculationRun, manifest_digest, reproduce, mark_stale)
+    CalculationRun, manifest_digest, reconcile, reproduce, mark_stale)
 
 
 def snapshot(score="90"):
@@ -48,7 +48,11 @@ class ProvenanceTests(unittest.TestCase):
         dependent = {"id": "report-1", "run_id": run.id, "state": "current"}
         stale = mark_stale([run], [dependent], reason="source_corrected")
         self.assertEqual(run.state, "stale")
+        new = self.make_run(snapshot(score="95"))
+        reconcile(run, new, [dependent])
+        self.assertEqual(run.state, "superseded")
         self.assertEqual(dependent["state"], "needs_re_review")
+        self.assertEqual(dependent["run_id"], new.id)
         self.assertEqual(stale, [run.id])
         # Original result preserved, never overwritten.
         self.assertEqual(run.result["mean_post_pct"], Fraction(75))
