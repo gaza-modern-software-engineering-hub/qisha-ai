@@ -15,10 +15,23 @@ not_applicable; respondents counts every responded row in scope.
 PostgreSQL schema in 014_s2_bl_015_feedback_triage.sql (forced RLS,
 append-only label grants, manual-source constraint, validation
 triggers for approved taxonomy/theme membership/triagable response
-and command-label match, version bump by trigger only); disposable
-PostgreSQL execution NOT RUN in this environment (no server
-installed), in-memory store mirrors the same rules. Canonical
+and command-label match, version bump by trigger only). Disposable
+PostgreSQL 18.7 execution PASS (tests/test_s2_bl_015_postgres.py,
+5/5 as non-owner qisha_app: RLS tenant isolation, redacted reads,
+append-only labels, taxonomy/NLP refusal, idempotency conflict
+rollback, concurrent version serialization; cluster cleaned). The
+first real run caught and fixed a migration defect (schema creation
+after SET ROLE lacked database CREATE privilege). Label and
+idempotency command commit or roll back in one transaction; audit
+atomicity is enforced in the service (audit before mutation). Canonical
 M01/M02 composition binding (session + policy permit) is injected;
 production binder remains the deployment gate. Documented conflict:
 API-F-04 lists ME among aggregate readers while the R15 policy cell
 grants MEOfficer CREATE/UPDATE only; policy was not widened.
+
+M11 history-aware proof deferral basis: the plan index places
+S2-COMPLETE-BL-005 (authorized completeness projection proof)
+before BL-011, and BL-011 is the first consumer of aggregate
+evidence; until that proof lands, aggregates here release only
+floor-5 cells with complementary suppression and no history-aware
+release is claimed.

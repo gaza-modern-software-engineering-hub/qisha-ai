@@ -9,8 +9,8 @@ BEGIN
         RAISE EXCEPTION 'Disposable instance required';
     END IF;
 END $$;
-SET ROLE qisha_f05_03_owner;
 CREATE SCHEMA IF NOT EXISTS decision AUTHORIZATION qisha_f05_03_owner;
+SET ROLE qisha_f05_03_owner;
 CREATE TABLE decision.theme_taxonomy_version (
     tenant_id uuid NOT NULL,
     version_id text NOT NULL,
