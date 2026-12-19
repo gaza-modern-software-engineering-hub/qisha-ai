@@ -258,6 +258,72 @@ class StorageTests(unittest.TestCase):
         self.command(batch, "cancel", 3, key="cancel")
         self.assertEqual(self.db.rows(pg.ADMIN, f"SELECT state FROM core.job WHERE id='{job}'"), ["cancelled"])
 
+
+    def test_destination_persisted_and_chain_and_denial(self):
+        destination = {"scope": self.scope, "target": "t", "validation": {
+            "eligible": {}, "instrument": ["t", "v1"], "occurrences": {},
+            "items": [], "assessors": [], "bounds": [0, 10]}}
+        batch = self.store.create(self.scope, self.template["id"], "dest",
+                                  destination=destination)
+        self.assertEqual(self.store.create(self.scope, self.template["id"], "dest",
+                                           destination=destination), batch)
+        rows = self.db.rows(pg.ADMIN, 'SELECT destination_digest IS NOT NULL FROM "import".import_batch')
+        self.assertEqual(rows, ["t"])
+        chain = self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
+                                       "WHERE event_hash IS NOT NULL AND prev_hash IS NOT NULL")
+        self.assertNotEqual(chain, ["0"])
+        self.allowed = False
+        with self.assertRaises(PermissionError):
+            self.command(batch, "cancel", 1, key="deny")
+        self.allowed = True
+        denied = self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
+                                        "WHERE event_type='import.denied' AND outcome='denied'")
+        self.assertTrue(denied == ["1"], denied)
+
+    def test_validation_failure_state_and_revalidate(self):
+        import psycopg
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\n")
+        job = self.command(batch, "validate", 2)
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        def boom(db, batch_id, rows, destination):
+            raise RuntimeError("synthetic validation failure")
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            result = perform(db, proof, job, lambda *args: True, boom,
+                             ingest_committed, self.audit)
+        self.assertEqual(result, {"validation_failed": 1})
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'),
+                         ["validation_failed"])
+        job2 = self.command(batch, "validate", 4, key="again")
+        self.assertTrue(job2)
+
+    def test_cancel_wins_during_validation(self):
+        import psycopg
+        from qisha.modules.m05.lifecycle import Conflict, Finding
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\n")
+        job = self.command(batch, "validate", 2)
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        def cancelling(db, batch_id, rows, destination):
+            self.command(batch, "cancel", 3, key="cancel-active")
+            return [Finding("SYN-L2-913", "1")], {"synthetic": "snapshot"}
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            with self.assertRaises((Conflict, PermissionError)):
+                perform(db, proof, job, lambda *args: True, cancelling,
+                        ingest_committed, self.audit)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'),
+                         ["discarded"])
+
     def test_stale_snapshot(self):
         batch, counts = self.validated()
         job = self.command(batch, "commit", 4, counts, "commit")

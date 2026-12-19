@@ -55,7 +55,7 @@ def unique(pairs):
     return result
 
 
-def application(authenticate, resolve_scope, upload_context):
+def application(authenticate, resolve_scope, upload_context, resolve_destination=None):
     """authenticate enforces current session, CSRF and operation-specific authorization."""
     def dispatch(env):
         method = env["REQUEST_METHOD"]
@@ -74,6 +74,8 @@ def application(authenticate, resolve_scope, upload_context):
             return 400, {}
         length = int(env.get("CONTENT_LENGTH") or 0)
         if length < 0 or env.get("HTTP_TRANSFER_ENCODING"):
+            return 400, {}
+        if method == "POST" and length > 65536:
             return 400, {}
         if method == "GET" and action in ("summary", "records", "diagnostics"):
             data = store.read(resolve_scope(env, batch), batch, action)
@@ -111,8 +113,11 @@ def application(authenticate, resolve_scope, upload_context):
                 return 400, {}
             for value in scope.values():
                 identifier(value)
+            destination = (resolve_destination(env, scope)
+                           if resolve_destination is not None else None)
             uid = store.create(scope, identifier(body["template_version_id"]),
-                               identifier(env.get("HTTP_IDEMPOTENCY_KEY")))
+                               identifier(env.get("HTTP_IDEMPOTENCY_KEY")),
+                               destination=destination)
             return 201, store.read(scope, uid)
         scope = resolve_scope(env, batch)
         if action == "validate":
@@ -129,9 +134,11 @@ def application(authenticate, resolve_scope, upload_context):
             if action == "cancel":
                 reason = body.get("reason")
                 if (set(body) != {"reason"} or type(reason) is not dict or set(reason) != {"code"}
-                        or not isinstance(reason["code"], str) or not reason["code"].strip()):
+                        or not isinstance(reason["code"], str)
+                        or not fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", reason["code"])):
                     return 400, {}
-        key = str(uuid4()) if action == "cancel" else identifier(env.get("HTTP_IDEMPOTENCY_KEY"))
+        key = (identifier(env["HTTP_IDEMPOTENCY_KEY"]) if env.get("HTTP_IDEMPOTENCY_KEY")
+               else str(uuid4())) if action == "cancel" else identifier(env.get("HTTP_IDEMPOTENCY_KEY"))
         job = store.command(scope, batch, action, version, body.get("expected_fate_counts"), key)
         if job:
             return 202, {"job_id": job, "state": "ready"}

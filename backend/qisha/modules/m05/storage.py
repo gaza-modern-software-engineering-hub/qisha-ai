@@ -10,6 +10,24 @@ class Stale(Conflict):
     pass
 
 
+class _Denied(PermissionError):
+    def __init__(self, actor, action):
+        super().__init__("import access denied")
+        self.actor = actor
+        self.action = action
+
+
+def _public_state(state):
+    """Map internal states to the approved OpenAPI vocabulary.
+
+    ``staged`` is not an approved OpenAPI batch state (recorded conflict);
+    externally a staged batch is still awaiting validation, so it is
+    reported as ``awaiting_upload`` until validation starts.
+    """
+    return {"staged": "awaiting_upload",
+            "validation_failed": "commit_failed"}.get(state, state)
+
+
 class Store:
     """Authority binds the current M01 proof and locks M02 scope until commit.
 
@@ -22,27 +40,83 @@ class Store:
         self.authority = authority
         self.audit = audit
 
-    def _bind(self, db, scope, action):
+    def _bind(self, db, scope, action, lock_key=None, check=True):
+        """Bind authority without a tenant-wide lock.
+
+        Serialization is scoped to the smallest key that protects the
+        invariant (replay key, duplicate source, or the batch row lock),
+        and never spans network reads or business validation, so a cancel
+        can win against an in-flight upload or validation.
+        """
         if set(scope) != {"program_id", "cohort_id"}:
             raise PermissionError
         actor = self.authority(db, scope, action)
-        if not actor or db.execute("SELECT app.current_tenant()::text").fetchone()[0] != actor[0]:
+        if not actor:
+            # Session may still be bound even when the action is denied;
+            # recover tenant/actor so the denial itself can be audited.
+            row = db.execute("SELECT app.current_tenant()::text, "
+                             "app.import_actor()::text").fetchone()
+            if row and row[0] and row[1]:
+                raise _Denied((row[0], row[1]), action)
             raise PermissionError
-        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))", (actor[0],))
-        self._check(db, scope, action, actor)
+        if db.execute("SELECT app.current_tenant()::text").fetchone()[0] != actor[0]:
+            raise PermissionError
+        if lock_key is not None:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))",
+                       (actor[0] + ":" + lock_key,))
+        if check:
+            try:
+                self._check(db, scope, action, actor)
+            except PermissionError:
+                raise _Denied(actor, action) from None
         return actor
+
+    def _audit_denial(self, scope, denied, batch=None):
+        """Best-effort chained denial audit in its own transaction."""
+        try:
+            from qisha.modules.m12.ports import append_import_denial
+            with self.connect() as db, db.transaction():
+                try:
+                    tenant, actor = self._bind(db, scope, "read", check=False)
+                except _Denied:
+                    tenant, actor = denied.actor
+                if (tenant, actor) != denied.actor:
+                    return
+                append_import_denial(db, tenant, actor,
+                                     denied.action if isinstance(denied.action, str) else "read",
+                                     batch)
+        except Exception:
+            pass
 
     def _check(self, db, scope, action, actor):
         if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
                 or self.current(db, scope, action, actor) is not True):
             raise PermissionError
 
-    def create(self, scope, template, key):
+    def create(self, scope, template, key, destination=None):
         if not isinstance(key, str) or not key.strip():
             raise Conflict
+        try:
+            return self._create(scope, template, key, destination)
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None
+
+    def _create(self, scope, template, key, destination):
+        from json import dumps
+        from psycopg.types.json import Jsonb
+        if destination is not None:
+            spec = destination.get("validation") if isinstance(destination, dict) else None
+            if not isinstance(spec, dict) or not {
+                    "eligible", "instrument", "occurrences", "items",
+                    "assessors", "bounds"} <= set(spec):
+                raise Conflict
+        destination_digest = (sha256(dumps(destination, sort_keys=True,
+                                           separators=(",", ":")).encode()).hexdigest()
+                              if destination is not None else None)
         with self.connect() as db, db.transaction():
-            tenant, actor = self._bind(db, scope, "create")
-            digest = fingerprint([tenant, actor, scope, template], b"")
+            tenant, actor = self._bind(db, scope, "create", lock_key="create:" + key)
+            digest = fingerprint([tenant, actor, scope, template, destination_digest], b"")
             token = sha256(key.encode()).hexdigest()
             old = db.execute('SELECT id,request_digest FROM "import".import_batch '
                              'WHERE tenant_id=%s AND creator=%s AND replay_key=%s',
@@ -62,19 +136,53 @@ class Store:
             batch = str(uuid4())
             db.execute('INSERT INTO "import".import_batch '
                        '(tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,'
-                       'replay_key,request_digest) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                       'replay_key,request_digest,destination,destination_digest) '
+                       'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                        (tenant, batch, scope["program_id"], scope["cohort_id"], template,
-                        definition[1], actor, token, digest))
+                        definition[1], actor, token, digest,
+                        Jsonb(destination) if destination is not None else None,
+                        destination_digest))
             self.audit(db, "import.created", batch)
             self._check(db, scope, "create", (tenant, actor))
             return batch
 
     def upload(self, scope, resource, principal, purpose, media_type, reader, authorize, clock,
                *, review_ref=None, resolve_review=None):
+        try:
+            return self._upload(scope, resource, principal, purpose, media_type,
+                                reader, authorize, clock, review_ref=review_ref,
+                                resolve_review=resolve_review)
+        except _Denied as denied:
+            self._audit_denial(scope, denied, resource.resource_id)
+            raise PermissionError from None
+
+    def _upload(self, scope, resource, principal, purpose, media_type, reader, authorize, clock,
+                *, review_ref=None, resolve_review=None):
         """Scope, principal and R10 resource come from server-side resolvers."""
         from types import SimpleNamespace
         from psycopg.types.json import Jsonb
         from .import_gate import upload_file, _resolve_verified_review
+
+        # Phase 1 (short tx): authorize and learn the template byte cap.
+        # The body is then read with no transaction or lock held, so a slow
+        # client cannot block the tenant and a cancel can win mid-read.
+        with self.connect() as db, db.transaction():
+            tenant, actor = self._bind(db, scope, "upload")
+            row = db.execute("""
+                SELECT t.content FROM "import".import_batch b
+                JOIN defs.import_template_version t
+                ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
+                WHERE b.tenant_id=%s AND b.id=%s AND b.creator=%s AND t.status='approved'
+            """, (tenant, resource.resource_id, actor)).fetchone()
+            if not row:
+                raise PermissionError
+            cap = row[0].get("max_bytes")
+            if type(cap) is not int or cap < 0:
+                raise Conflict
+        body = reader(cap + 1)
+        if type(body) is not bytes:
+            raise Conflict
+        reader = lambda limit: body[:limit]
 
         with self.connect() as db, db.transaction():
             tenant, actor = self._bind(db, scope, "upload")
@@ -118,6 +226,10 @@ class Store:
                         return False
                     replay = (batch, state)
                     return True
+                db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))",
+                           (tenant + ":source:" + resource.program_id + ":"
+                            + resource.cohort_id + ":" + version + ":"
+                            + data["source_sha256"],))
                 existing = db.execute("""
                     SELECT id::text,state FROM "import".import_batch WHERE tenant_id=%s
                     AND program_id=%s AND cohort_id=%s AND template_id=%s AND source_sha256=%s
@@ -174,21 +286,30 @@ class Store:
                         if changed.rowcount != 1:
                             raise Conflict
                     self.audit(db, "import.reimport_identical", batch)
-                    result = {"status": 200, "id": replay[0], "state": replay[1]}
+                    result = {"status": 200, "id": replay[0], "state": _public_state(replay[1])}
                 else:
                     self.audit(db, "import.staged", batch)
                 if binding and not _resolve_verified_review(review, binding, clock()):
                     raise PermissionError
                 self._check(db, scope, "upload", (tenant, actor))
+            if result.get("state"):
+                result = {**result, "state": _public_state(result["state"])}
             return result
 
     def command(self, scope, batch, action, version, counts, key):
         """Current authority must include fresh human step-up for commit."""
+        try:
+            return self._command(scope, batch, action, version, counts, key)
+        except _Denied as denied:
+            self._audit_denial(scope, denied, batch)
+            raise PermissionError from None
+
+    def _command(self, scope, batch, action, version, counts, key):
         from .lifecycle import Batch, cancel, request, Result
         if not isinstance(key, str) or not key.strip() or action not in ("validate", "commit", "cancel"):
             raise Conflict
         with self.connect() as db, db.transaction():
-            tenant, actor = self._bind(db, scope, action)
+            tenant, actor = self._bind(db, scope, action, lock_key="batch:" + str(batch))
             token = sha256(key.encode()).hexdigest()
             digest = fingerprint([scope, batch, action, version, counts], b"")
             row = db.execute("""
@@ -229,6 +350,13 @@ class Store:
             return new.job
 
     def read(self, scope, batch=None, view="summary"):
+        try:
+            return self._read(scope, batch, view)
+        except _Denied as denied:
+            self._audit_denial(scope, denied, batch)
+            raise PermissionError from None
+
+    def _read(self, scope, batch=None, view="summary"):
         """Return only projections authorized by the transaction-bound scope port."""
         if view not in ("summary", "records", "diagnostics") or (view != "summary" and not batch):
             raise PermissionError
@@ -247,7 +375,7 @@ class Store:
                 raise PermissionError
             data = []
             for uid, state, version, template, code, source, validation, rejection, ref, n, blanks, job in rows:
-                item = dict(id=uid, state=state, version=version, template_version_id=template,
+                item = dict(id=uid, state=_public_state(state), version=version, template_version_id=template,
                             template_code=code, scope=scope, privacy_level="L2")
                 if self.current(db, scope, ("detail", uid), (tenant, actor)) is True:
                     item.update(source_sha256=source, reimport_of=ref)

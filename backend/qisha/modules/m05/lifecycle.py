@@ -85,7 +85,7 @@ def _check(batch, version, states):
 
 def request(batch, action, version, counts=None):
     if action == "validate" and counts is None:
-        _check(batch, version, ("staged", "validated", "commit_failed"))
+        _check(batch, version, ("staged", "validated", "commit_failed", "validation_failed"))
         return Batch("validating", version + 1, job=str(uuid4()))
     _check(batch, version, ("validated",))
     if (action != "commit" or not batch.result or type(counts) is not dict
@@ -100,7 +100,9 @@ def finish(batch, job, version, result=None, *, failed=False):
     if not job or batch.job != job:
         raise Conflict
     if batch.state == "validating":
-        if failed or not isinstance(result, Result):
+        if failed:
+            return Batch("validation_failed", version + 1)
+        if not isinstance(result, Result):
             raise Conflict
         return Batch("validated", version + 1, result)
     if result is not None or not batch.result:
@@ -109,5 +111,5 @@ def finish(batch, job, version, result=None, *, failed=False):
 
 
 def cancel(batch, version):
-    _check(batch, version, ("awaiting_upload", "staged", "validating", "validated", "commit_failed"))
+    _check(batch, version, ("awaiting_upload", "staged", "validating", "validated", "commit_failed", "validation_failed"))
     return Batch("discarded", version + 1)

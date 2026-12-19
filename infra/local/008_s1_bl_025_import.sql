@@ -30,7 +30,7 @@ CREATE TABLE "import".import_batch (
     request_digest text NOT NULL,
     state text NOT NULL DEFAULT 'awaiting_upload' CHECK (state IN
         ('awaiting_upload','staged','rejected','validating','validated','commit_pending',
-         'committed','commit_failed','expired','discarded')),
+         'committed','commit_failed','validation_failed','expired','discarded')),
     version bigint NOT NULL DEFAULT 1,
     source_sha256 text CHECK (source_sha256 ~ '^[a-f0-9]{64}$$'),
     job_id uuid,
@@ -42,6 +42,9 @@ CREATE TABLE "import".import_batch (
     FOREIGN KEY (tenant_id,reimport_of) REFERENCES "import".import_batch(tenant_id,id),
     rows_read integer,
     trailing_blanks integer,
+    destination jsonb,
+    destination_digest text CHECK (destination_digest ~ '^[a-f0-9]{64}$'),
+    CHECK ((destination IS NULL) = (destination_digest IS NULL)),
     PRIMARY KEY (tenant_id,id),
     UNIQUE (tenant_id,creator,replay_key),
     FOREIGN KEY (tenant_id,program_id,cohort_id) REFERENCES core.cohort(tenant_id,program_id,id),
@@ -95,7 +98,7 @@ GRANT EXECUTE ON FUNCTION app.import_actor() TO qisha_app;
 CREATE POLICY creator_insert ON "import".import_batch AS RESTRICTIVE FOR INSERT TO qisha_app
     WITH CHECK (creator=app.import_actor() AND state='awaiting_upload');
 CREATE POLICY creator_stage ON "import".import_batch AS RESTRICTIVE FOR UPDATE TO qisha_app
-    USING (creator=app.import_actor() AND state IN ('awaiting_upload','staged','validating','validated','commit_failed'))
+    USING (creator=app.import_actor() AND state IN ('awaiting_upload','staged','validating','validated','commit_failed','validation_failed'))
     WITH CHECK (creator=app.import_actor() AND (
                 (state IN ('validating','commit_pending') AND job_id IS NOT NULL) OR
                 state='discarded' OR (version=2 AND (
@@ -121,7 +124,7 @@ BEGIN
 END $$;
 CREATE TRIGGER template_serial BEFORE UPDATE OR DELETE ON defs.import_template_version
     FOR EACH ROW EXECUTE FUNCTION defs.serialize_import_template();
-GRANT INSERT (tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,replay_key,request_digest)
+GRANT INSERT (tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,replay_key,request_digest,destination,destination_digest)
     ON "import".import_batch TO qisha_app;
 GRANT INSERT ON "import".source_record TO qisha_app;
 GRANT UPDATE (state,version,job_id,requested_by,rejection,reimport_of,source_sha256,rows_read,trailing_blanks) ON "import".import_batch TO qisha_app;
@@ -146,6 +149,7 @@ GRANT USAGE ON SCHEMA "import" TO qisha_worker;
 GRANT SELECT ON "import".import_batch,"import".source_record TO qisha_worker;
 GRANT UPDATE (state,version,validation) ON "import".import_batch TO qisha_worker;
 GRANT INSERT ON "import".record_status_event,"import".row_diagnostic TO qisha_worker;
+GRANT SELECT,DELETE ON "import".row_diagnostic TO qisha_worker;
 CREATE POLICY leased_batch ON "import".import_batch TO qisha_worker USING (
     (tenant_id,job_id,cohort_id) IN (SELECT * FROM app.current_worker_target())
 );
@@ -158,17 +162,23 @@ CREATE POLICY leased_events ON "import".record_status_event FOR INSERT TO qisha_
 CREATE POLICY leased_diagnostics ON "import".row_diagnostic FOR INSERT TO qisha_worker WITH CHECK (
     (tenant_id,batch_id) IN (SELECT tenant_id,id FROM "import".import_batch WHERE state='validating')
 );
+CREATE POLICY leased_diagnostics_read ON "import".row_diagnostic FOR SELECT TO qisha_worker USING (
+    (tenant_id,batch_id) IN (SELECT tenant_id,id FROM "import".import_batch)
+);
+CREATE POLICY leased_diagnostics_delete ON "import".row_diagnostic FOR DELETE TO qisha_worker USING (
+    (tenant_id,batch_id) IN (SELECT tenant_id,id FROM "import".import_batch WHERE state='validating')
+);
 CREATE FUNCTION "import".guard_change() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
     IF NEW.version<>OLD.version+1 OR NOT (
         (session_user='qisha_app' AND (
             (OLD.state='awaiting_upload' AND NEW.state IN ('staged','rejected')) OR
-            (OLD.state IN ('awaiting_upload','staged','validating','validated','commit_failed')
+            (OLD.state IN ('awaiting_upload','staged','validating','validated','commit_failed','validation_failed')
                 AND NEW.state='discarded') OR
-            (OLD.state IN ('staged','validated','commit_failed') AND NEW.state='validating') OR
+            (OLD.state IN ('staged','validated','commit_failed','validation_failed') AND NEW.state='validating') OR
             (OLD.state='validated' AND NEW.state='commit_pending')))
         OR (session_user='qisha_worker' AND (
-            (OLD.state='validating' AND NEW.state='validated') OR
+            (OLD.state='validating' AND NEW.state IN ('validated','validation_failed')) OR
             (OLD.state='commit_pending' AND NEW.state IN ('committed','commit_failed'))))
     ) THEN RAISE EXCEPTION 'Invalid import transition' USING ERRCODE='42501'; END IF;
     RETURN NEW;
@@ -180,7 +190,7 @@ DECLARE j core.job := f05_03_private.bound_job();
 BEGIN
     IF (current_query() COLLATE "C") !~* '^[[:space:]]*COMMIT[[:space:]]*;?[[:space:]]*$'
         OR j.state IS DISTINCT FROM 'succeeded' OR j.completed_xid IS DISTINCT FROM pg_current_xact_id()
-        OR j.tenant_id IS DISTINCT FROM NEW.tenant_id THEN
+        OR j.tenant_id IS DISTINCT FROM COALESCE(NEW.tenant_id, OLD.tenant_id) THEN
         RAISE EXCEPTION 'Import lease lost' USING ERRCODE='42501';
     END IF;
     RETURN NULL;
@@ -191,6 +201,8 @@ CREATE CONSTRAINT TRIGGER fence_batch AFTER UPDATE ON "import".import_batch
 CREATE CONSTRAINT TRIGGER fence_status AFTER INSERT ON "import".record_status_event
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "import".fence();
 CREATE CONSTRAINT TRIGGER fence_diagnostic AFTER INSERT ON "import".row_diagnostic
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "import".fence();
+CREATE CONSTRAINT TRIGGER fence_diagnostic_delete AFTER DELETE ON "import".row_diagnostic
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "import".fence();
 RESET ROLE;
 SET ROLE qisha_f05_03_owner;
@@ -204,9 +216,21 @@ RESET ROLE;
 CREATE SCHEMA measurement AUTHORIZATION qisha_f05_03_owner;
 SET ROLE qisha_f05_03_owner;
 GRANT USAGE ON SCHEMA measurement,audit TO qisha_worker;
+ALTER TABLE audit.audit_event ADD COLUMN prev_hash text CHECK (prev_hash ~ '^[a-f0-9]{64}$');
+ALTER TABLE audit.audit_event ADD COLUMN event_hash text CHECK (event_hash ~ '^[a-f0-9]{64}$');
+ALTER TABLE audit.audit_event ADD COLUMN chain_seq bigint GENERATED ALWAYS AS IDENTITY;
+CREATE INDEX audit_event_chain_idx ON audit.audit_event (tenant_id, chain_seq DESC);
 GRANT INSERT ON audit.audit_event TO qisha_worker;
+CREATE FUNCTION app.import_audit_head() RETURNS text LANGUAGE sql SECURITY DEFINER
+SET search_path=pg_catalog AS $$
+    SELECT event_hash FROM audit.audit_event
+    WHERE tenant_id IN (SELECT tenant_id FROM app.current_worker_target())
+      AND event_hash IS NOT NULL ORDER BY chain_seq DESC LIMIT 1
+$$;
+REVOKE ALL ON FUNCTION app.import_audit_head() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.import_audit_head() TO qisha_worker;
 CREATE POLICY import_audit ON audit.audit_event FOR INSERT TO qisha_worker WITH CHECK (
-    resource_type='R10' AND event_type IN ('import.validated','import.committed','import.commit_failed')
+    resource_type='R10' AND event_type IN ('import.validated','import.committed','import.commit_failed','import.validation_failed')
     AND (tenant_id,resource_id) IN (SELECT tenant_id,id::text FROM "import".import_batch)
 );
 CREATE CONSTRAINT TRIGGER fence_import_audit AFTER INSERT ON audit.audit_event

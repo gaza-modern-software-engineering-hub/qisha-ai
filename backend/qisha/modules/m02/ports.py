@@ -93,6 +93,15 @@ def create_postgres_teach_results_handler(**bindings):
     return PostgresTeachResultsHandler(**bindings)
 
 
+def import_access(headers, sessions, assignments, clock, record_event,
+                  resolve_principal, resolve_review):
+    """Construct the M01/M02 R10 policy adapter for S1-BL-025 imports."""
+    from .import_access import import_access as _import_access
+
+    return _import_access(headers, sessions, assignments, clock, record_event,
+                          resolve_principal, resolve_review)
+
+
 def create_canonical_roster_access(**bindings):
     from .roster_canonical_adapter import CanonicalRosterAccess
 

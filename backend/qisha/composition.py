@@ -11,6 +11,7 @@ from qisha.modules.m02.ports import (
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
+from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -64,3 +65,8 @@ def create_postgres_roster_profile(*, application_dsn, resolve_db_proof, open_ap
                                             session_policy=session_policy, record_event=record_event)
     return create_postgres_roster_routes(access=access, application_dsn=application_dsn,
         resolve_db_proof=resolve_db_proof, assignment_guard=None, replay_secret=replay_secret, **options)
+
+
+def create_postgres_import_profile(**bindings):
+    """Compose S1-BL-025 secure import (store, HTTP app, worker runner)."""
+    return create_import_profile(**bindings)
