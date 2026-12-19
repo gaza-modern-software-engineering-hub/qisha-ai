@@ -180,3 +180,35 @@ class ReviewTests(unittest.TestCase):
             ME, draft["id"], {"reason_code": "reviewer_disagreement"},
             idempotency_key="e12")
         self.assertEqual(len(reviews.list_escalations(REVIEWER)), 1)
+
+    def test_delegation_expiry_and_audit_failure_block(self):
+        recs, reviews, store, events, draft = make()
+        reviews.assign(
+            {"tenant_id": "t1", "user_id": "tm9",
+             "role": "TrainingManager"}, draft["id"],
+            {"reviewer_id": "tm1", "reviewer_role": "TrainingManager",
+             "cohort_trainer_id": "tr1"}, if_match='"1"')
+        # Expired/absent delegated-review grant blocks TM decision.
+        with self.assertRaises(ReviewError) as ctx:
+            reviews.decide(
+                {**TM, "step_up": True}, draft["id"],
+                {"decision": "accept", "reason": "ok",
+                 "draft_sha256": draft["draft_sha256"]},
+                if_match='"2"')
+        self.assertEqual(ctx.exception.status, 403)
+        # Audit failure rolls the decision back with 503.
+        def failing(event):
+            raise RuntimeError("audit down")
+        reviews._record = failing
+        with self.assertRaises(ReviewError) as ctx:
+            reviews.decide(
+                {**TM, "step_up": True,
+                 "grants": ["DELEGATED_REVIEW"]}, draft["id"],
+                {"decision": "accept", "reason": "ok",
+                 "draft_sha256": draft["draft_sha256"]},
+                if_match='"2"')
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(
+            store.recommendations[draft["id"]].state,
+            "pending_review")
+        self.assertEqual(store.reviews, {})

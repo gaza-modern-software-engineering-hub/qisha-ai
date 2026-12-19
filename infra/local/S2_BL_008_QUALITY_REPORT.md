@@ -13,7 +13,7 @@ needs_re_review while preserving the prior human decision. No AI
 approval and no self-approval through multiple roles. Per W04-03
 P10 every mutation commits atomically with its M12 event; audit
 failure rolls back with 503. PostgreSQL mirrors COI with row
-CHECKs on decision.review and forced RLS; direct app-role
-state writes without a review row remain a documented
-binder-trust defense-in-depth item. Actual expert grants
+CHECKs on decision.review and forced RLS; decision transitions require a
+matching human review row in the database trigger; direct
+app-role approval without one is refused. Actual expert grants
 remain pending per OD-17; the binder supplies eligible reviewers.

@@ -92,6 +92,11 @@ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = decision, pg_temp AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
+        IF NEW.state NOT IN ('draft', 'abstained',
+                             'evidence_request') THEN
+            RAISE EXCEPTION 'insert state not permitted'
+                USING ERRCODE = '42501';
+        END IF;
         IF NOT EXISTS (SELECT 1
                        FROM decision.recommendation_rule_version r
                        WHERE r.tenant_id = NEW.tenant_id
@@ -133,6 +138,21 @@ BEGIN
         OR (OLD.state = 'needs_re_review'
             AND NEW.state = 'pending_review')) THEN
         RAISE EXCEPTION 'state transition not permitted'
+            USING ERRCODE = '42501';
+    END IF;
+    IF NEW.state IN ('accepted', 'modified', 'rejected')
+       AND OLD.state = 'pending_review'
+       AND NOT EXISTS (SELECT 1 FROM decision.review r
+                       WHERE r.tenant_id = NEW.tenant_id
+                         AND r.recommendation_id = NEW.id
+                         AND r.reviewer_id =
+                             NEW.assigned_reviewer_id
+                         AND r.draft_sha256 = NEW.draft_sha256
+                         AND r.decision = CASE NEW.state
+                             WHEN 'accepted' THEN 'accept'
+                             WHEN 'modified' THEN 'modify'
+                             ELSE 'reject' END) THEN
+        RAISE EXCEPTION 'decision requires human review row'
             USING ERRCODE = '42501';
     END IF;
     IF NEW.feedback_evidence = 'linked'

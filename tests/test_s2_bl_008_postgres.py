@@ -99,3 +99,59 @@ class Bl008PostgresTests(unittest.TestCase):
             (TENANT, digest[:32], APPROVER))
         conn.commit()
         conn.close()
+
+    def test_no_approval_without_review_row(self):
+        conn = psycopg.connect(dsn("qisha_app"))
+        conn.execute("SELECT app.bind_session('bl008-session-a')")
+        rule_id = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO decision.recommendation_rule_version "
+            "(tenant_id,id,rule_code,version,content,drafter_id) "
+            "VALUES (%s,%s,'R1',9,%s,%s)",
+            (TENANT, rule_id, json.dumps(CONTENT), DRAFTER))
+        conn.execute(
+            "UPDATE decision.recommendation_rule_version "
+            "SET state='approved',approver_id=%s,content_sha256=%s "
+            "WHERE id=%s", (APPROVER, "e" * 64, rule_id))
+        digest = hashlib.sha256(b"draft9").hexdigest()
+        rec_id = digest[:32]
+        conn.execute(
+            "INSERT INTO decision.recommendation "
+            "(tenant_id,id,cohort_id,rule_id,run_id,draft_sha256,"
+            "evidence) VALUES (%s,%s,'c1',%s,'run1',%s,%s)",
+            (TENANT, rec_id, rule_id, digest, EVIDENCE))
+        conn.commit()
+        conn.execute("SELECT app.bind_session('bl008-session-a')")
+        # Direct approval without a human review row must fail.
+        with self.assertRaises(psycopg.Error):
+            conn.execute(
+                "UPDATE decision.recommendation SET "
+                "state='accepted' WHERE id=%s", (rec_id,))
+        conn.rollback()
+        conn.execute("SELECT app.bind_session('bl008-session-a')")
+        conn.execute(
+            "UPDATE decision.recommendation SET "
+            "state='pending_review',assigned_reviewer_id=%s "
+            "WHERE id=%s", (REVIEWER, rec_id))
+        conn.commit()
+        conn.execute("SELECT app.bind_session('bl008-session-a')")
+        with self.assertRaises(psycopg.Error):
+            conn.execute(
+                "UPDATE decision.recommendation SET "
+                "state='accepted' WHERE id=%s", (rec_id,))
+        conn.rollback()
+        conn.execute("SELECT app.bind_session('bl008-session-a')")
+        # With a valid review row the transition succeeds.
+        conn.execute(
+            "INSERT INTO decision.review "
+            "(tenant_id,recommendation_id,reviewer_id,"
+            "rule_drafted_by,generation_requested_by,decision,"
+            "reason_ref,draft_sha256,coi_result) VALUES "
+            "(%s,%s,%s,%s,%s,'accept',%s,%s,'clear')",
+            (TENANT, rec_id, REVIEWER, DRAFTER, APPROVER,
+             "a" * 64, digest))
+        conn.execute(
+            "UPDATE decision.recommendation SET "
+            "state='accepted' WHERE id=%s", (rec_id,))
+        conn.commit()
+        conn.close()
