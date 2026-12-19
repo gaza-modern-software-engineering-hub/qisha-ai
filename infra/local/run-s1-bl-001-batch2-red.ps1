@@ -194,7 +194,7 @@ try {
     }
     if ($AuthorityFoundation -or $Roster) { $schema += @('-f', 'infra/local/007_qisha_int001_authority.sql',
         '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
-        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
+        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql', '-f', 'infra/local/013_s08_revoke_others.sql') }
     if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null

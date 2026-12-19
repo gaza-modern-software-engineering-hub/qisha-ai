@@ -29,3 +29,4 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION app.int001_revoke_others(text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.int001_revoke_others(text,text) TO qisha_app;
