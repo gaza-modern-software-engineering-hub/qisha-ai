@@ -1044,3 +1044,69 @@ class AuthorityFoundationTests(unittest.TestCase):
                 finally:
                     writer.commit()
                 self.assertIsNone(pending.result(timeout=5))
+
+    def test_http_pg_session_journey_s03_s05_s08(self):
+        """Real HTTP over PostgreSQL-backed sessions as qisha_app."""
+        import http.client, json, threading
+        from wsgiref.simple_server import make_server
+        from qisha.composition import create_app
+        factory, proof, identity = self.m01_runtime()
+        with self.connect() as sql:
+            sql.execute("""
+                INSERT INTO gov.role_assignment (tenant_id, id, user_id, role, program_id,
+                    cohort_id, group_id, validity, requested_by, approved_by, audit_ref)
+                VALUES (%s, %s, %s, 'Trainer', %s, %s, %s,
+                    tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
+            """, (self.tenant, uuid4(), self.user, self.program, self.cohort,
+                  self.group, self.requester, self.reviewer, uuid4()))
+        server = make_server("127.0.0.1", 0, create_app(sessions=factory()))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        def call(method, path, body=None, cookie=None, csrf=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Origin": "https://qisha.example.test",
+                       "Content-Type": "application/json"}
+            if cookie: headers["Cookie"] = cookie
+            if csrf: headers["X-CSRF-Token"] = csrf
+            conn.request(method, path,
+                         json.dumps(body) if body is not None else None,
+                         headers)
+            r = conn.getresponse()
+            raw = r.read()
+            return r.status, dict(r.getheaders()), json.loads(raw or b"{}")
+
+        def login():
+            s, h, p = call("GET", "/api/v1/session/csrf")
+            self.assertEqual(s, 200)
+            s, h, p = call("POST", "/api/v1/session",
+                           {"handle": "l2-user",
+                            "password": SYNTHETIC_LOGIN_PROOF},
+                           h["Set-Cookie"].split(";")[0], p["csrf_token"])
+            self.assertEqual((s, p["status"]), (200, "mfa_pending"), p)
+            cookie = h["Set-Cookie"].split(";")[0]
+            s, h, p = call("POST", "/api/v1/session/mfa",
+                           {"factor_proof": "l2-factor"}, cookie,
+                           p["csrf_token"])
+            self.assertEqual((s, p["status"]), (200, "active"), p)
+            return h["Set-Cookie"].split(";")[0], p["csrf_token"]
+
+        cookie, csrf = login()
+        s, h, p = call("POST", "/api/v1/session/role-switch",
+                       {"role": "Trainer"}, cookie, csrf)
+        self.assertEqual(s, 200, p)
+        cookie, csrf = h["Set-Cookie"].split(";")[0], p["csrf_token"]
+        other_cookie, _ = login()
+        s, h, p = call("POST", "/api/v1/session/reauth",
+                       {"password": SYNTHETIC_LOGIN_PROOF,
+                        "factor_proof": "l2-factor"}, cookie, csrf)
+        self.assertEqual(s, 200, p)
+        cookie, csrf = h["Set-Cookie"].split(";")[0], p["csrf_token"]
+        s, _, _ = call("POST", "/api/v1/session/revoke-others", {},
+                       cookie, csrf)
+        self.assertEqual(s, 204)
+        s, _, _ = call("GET", "/api/v1/session", cookie=cookie)
+        self.assertEqual(s, 200)
+        s, _, _ = call("GET", "/api/v1/session", cookie=other_cookie)
+        self.assertEqual(s, 401)

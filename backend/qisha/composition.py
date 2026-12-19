@@ -219,7 +219,7 @@ def create_app(*, sessions, import_app=None, allowed_origins=()):
                                            data.get("factor_proof"),
                                            proof(env)))
             if (method, path) == ("GET", "/api/v1/session"):
-                identity = sessions.current(identifier)
+                identity = sessions.current(identifier, allow_scoped=True)
                 if identity is None:
                     return error(start_response, env, 401, "unauthenticated")
                 return respond(start_response, env, 200,
@@ -246,7 +246,7 @@ def create_app(*, sessions, import_app=None, allowed_origins=()):
                                            factor_proof=data.get(
                                                "factor_proof")))
             if (method, path) == ("POST", "/api/v1/session/logout"):
-                problem = sessions.check_unsafe(identifier, proof(env))
+                problem = sessions.check_unsafe(identifier, proof(env), allow_scoped=True)
                 if problem.value != "allowed":
                     return error(start_response, env, 403, "csrf_rejected")
                 sessions.revoke_session(identifier)
@@ -255,10 +255,10 @@ def create_app(*, sessions, import_app=None, allowed_origins=()):
                                  "__Host-qisha_session=; Path=/; HttpOnly; "
                                  "Secure; SameSite=Lax; Max-Age=0")])
             if (method, path) == ("POST", "/api/v1/session/revoke-others"):
-                identity = sessions.current(identifier)
+                identity = sessions.current(identifier, allow_scoped=True)
                 if identity is None:
                     return error(start_response, env, 401, "unauthenticated")
-                problem = sessions.check_unsafe(identifier, proof(env))
+                problem = sessions.check_unsafe(identifier, proof(env), allow_scoped=True)
                 if problem.value != "allowed":
                     return error(start_response, env, 403, "csrf_rejected")
                 revoked = sessions.revoke_others(identifier, proof(env))
