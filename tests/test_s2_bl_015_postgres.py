@@ -201,3 +201,62 @@ class Bl015PostgresTests(unittest.TestCase):
                 "WHERE response_id=%s", (rid,)).fetchone()[0]
         self.assertEqual(labels, 4 - len(errors))
         self.assertEqual(version, 1 + labels)
+
+    def audit(self, conn, label_id, rid, event_id=None):
+        conn.execute(
+            "INSERT INTO decision.triage_audit_event "
+            "(tenant_id,id,action,actor_id,response_id,label_id,"
+            "outcome) VALUES (%s,%s,'triage.labelled',%s,%s,%s,"
+            "'succeeded')",
+            (TENANT_A, event_id or str(uuid.uuid4()), CLASSIFIER,
+             rid, label_id))
+
+    def test_label_command_audit_commit_atomically(self):
+        rid = self.responses[4]
+        with self.app() as conn:
+            label_id = self.label(conn, rid, key="pg-atomic")
+            self.audit(conn, label_id, rid)
+            conn.commit()
+            self.rebind(conn)
+            count = self.admin.execute(
+                "SELECT count(*) FROM decision.triage_audit_event "
+                "WHERE label_id=%s", (label_id,)).fetchone()[0]
+            self.assertEqual(count, 1)
+
+    def test_audit_failure_rolls_back_label(self):
+        rid = self.responses[5]
+        event_id = str(uuid.uuid4())
+        with self.app() as conn:
+            label_id = self.label(conn, rid, key="pg-audit-1")
+            self.audit(conn, label_id, rid, event_id)
+            conn.commit()
+        with self.app() as conn:
+            label2 = self.label(conn, rid, key="pg-audit-2")
+            with self.assertRaises(psycopg.errors.UniqueViolation):
+                self.audit(conn, label2, rid, event_id)
+            conn.rollback()
+            self.rebind(conn)
+            count = conn.execute(
+                "SELECT count(*) FROM decision.triage_label "
+                "WHERE id=%s", (label2,)).fetchone()[0]
+            self.assertEqual(count, 0)
+
+    def test_label_failure_leaves_no_success_event(self):
+        rid = self.responses[6]
+        event_id = str(uuid.uuid4())
+        with self.app() as conn:
+            # Audit row staged first (bound to an existing label),
+            # then the label write fails: rollback must leave no
+            # success event for an unsaved operation.
+            existing = self.admin.execute(
+                "SELECT id FROM decision.triage_label LIMIT 1"
+            ).fetchone()[0]
+            self.audit(conn, str(existing), rid, event_id)
+            with self.assertRaises(psycopg.Error):
+                self.label(conn, rid, theme="unknown_theme",
+                           key="pg-audit-3")
+            conn.rollback()
+            count = self.admin.execute(
+                "SELECT count(*) FROM decision.triage_audit_event "
+                "WHERE id=%s", (event_id,)).fetchone()[0]
+            self.assertEqual(count, 0)

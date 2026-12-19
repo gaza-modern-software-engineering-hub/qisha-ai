@@ -157,3 +157,30 @@ GRANT SELECT ON decision.theme_taxonomy_version,
 -- Append-only labels: INSERT only, never UPDATE/DELETE for the app.
 GRANT INSERT ON decision.triage_label, decision.triage_command
     TO qisha_app;
+-- P10: the M12 success event lives in the same transaction as the
+-- label and idempotency command; any failure rolls back all three.
+CREATE TABLE decision.triage_audit_event (
+    tenant_id uuid NOT NULL,
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    action text NOT NULL CHECK (action IN
+        ('triage.labelled', 'nlp.activation_refused',
+         'feedback.text_viewed')),
+    actor_id uuid NOT NULL,
+    response_id uuid,
+    label_id uuid,
+    outcome text NOT NULL CHECK (outcome IN ('succeeded', 'denied')),
+    occurred_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    FOREIGN KEY (tenant_id, label_id)
+        REFERENCES decision.triage_label,
+    CHECK (action <> 'triage.labelled' OR outcome <> 'succeeded'
+           OR (label_id IS NOT NULL AND response_id IS NOT NULL))
+);
+ALTER TABLE decision.triage_audit_event ENABLE ROW LEVEL SECURITY;
+ALTER TABLE decision.triage_audit_event FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON decision.triage_audit_event TO qisha_app
+    USING (tenant_id = app.current_tenant())
+    WITH CHECK (tenant_id = app.current_tenant());
+CREATE POLICY owner_read ON decision.triage_audit_event
+    TO qisha_f05_03_owner USING (true);
+GRANT INSERT ON decision.triage_audit_event TO qisha_app;

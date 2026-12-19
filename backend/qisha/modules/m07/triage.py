@@ -91,11 +91,17 @@ def _cell(n):
 
 
 class TriageService:
-    def __init__(self, store, *, permit, record_event, clock):
+    def __init__(self, store, *, permit, record_event, clock,
+                 history_proof=None):
         self._store = store
         self._permit = permit
         self._record = record_event
         self._clock = clock
+        # C-SUP-09: person-derived aggregate fields release only
+        # under an affirmative M11 history-aware proof. Without a
+        # proof callable returning True, every cell is held as a
+        # fixed withheld slot.
+        self._history_proof = history_proof
 
     @staticmethod
     def _principal(principal):
@@ -223,19 +229,30 @@ class TriageService:
                 taxonomy_version=taxonomy.version_id,
                 classifier_id=principal["user_id"],
                 labelled_at=self._clock().isoformat())
-            # Audit first: failure leaves no label and no version bump.
-            self._record({"action": "triage.labelled",
-                          "label_id": label.id,
-                          "actor_id": principal["user_id"],
-                          "response_id": response.id,
-                          "theme_code": theme,
-                          "taxonomy_version": taxonomy.version_id})
+            # P10: label, idempotency record and the M12 success
+            # event commit atomically. Audit failure rolls the whole
+            # operation back and surfaces 503; a mutation failure
+            # before the event leaves no success event behind.
             self._store.labels.append(label)
             response.version += 1
             self._store.idempotency[
                 (principal["tenant_id"], principal["user_id"],
                  idempotency_key)] = (
                     (response_id, theme, taxonomy.version_id), label)
+            try:
+                self._record({"action": "triage.labelled",
+                              "label_id": label.id,
+                              "actor_id": principal["user_id"],
+                              "response_id": response.id,
+                              "theme_code": theme,
+                              "taxonomy_version": taxonomy.version_id})
+            except Exception:
+                self._store.labels.remove(label)
+                response.version -= 1
+                del self._store.idempotency[
+                    (principal["tenant_id"], principal["user_id"],
+                     idempotency_key)]
+                raise TriageError(503, "audit_unavailable") from None
             return self._label_project(label)
 
     @staticmethod
@@ -270,6 +287,22 @@ class TriageService:
             if label and label.taxonomy_version == taxonomy_version:
                 counts[label.theme_code] = \
                     counts.get(label.theme_code, 0) + 1
+        proved = False
+        if self._history_proof is not None:
+            try:
+                proved = self._history_proof(
+                    principal, cohort_id, taxonomy_version) is True
+            except Exception:
+                proved = False
+        if not proved:
+            held = {"state": "withheld"}
+            return {"cohort_id": cohort_id,
+                    "taxonomy_version": taxonomy_version,
+                    "respondents": dict(held),
+                    "no_response": dict(held),
+                    "not_applicable": dict(held),
+                    "themes": {theme: dict(held)
+                               for theme in sorted(counts)}}
         themes = {theme: _cell(n)
                   for theme, n in sorted(counts.items())}
         released_sum = sum(n for n in counts.values() if n >= FLOOR)

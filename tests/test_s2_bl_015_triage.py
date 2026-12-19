@@ -54,7 +54,8 @@ def make_service(audit=None):
     events = audit if audit is not None else []
     service = TriageService(store, permit=permit,
                             record_event=events.append,
-                            clock=lambda: NOW)
+                            clock=lambda: NOW,
+                            history_proof=lambda *a: True)
     return service, store, events
 
 
@@ -137,10 +138,11 @@ class TriageTests(unittest.TestCase):
                 raise RuntimeError("audit down")
         service, store, _ = make_service(audit=[])
         service._record = boom
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(TriageError) as ctx:
             service.label(ME, "r0", {"theme_code": "assessment",
                                      "taxonomy_version": "tax-v1"},
                           idempotency_key="k1", if_match='"1"')
+        self.assertEqual(ctx.exception.status, 503)
         self.assertEqual(store.labels_for("r0"), ())
 
     def test_real_http_journey(self):
@@ -242,3 +244,31 @@ class PrincipalValidationTests(unittest.TestCase):
                                "model": "auto"},
                               idempotency_key="p1", if_match='"1"')
             self.assertEqual(ctx.exception.status, 403)
+
+
+class P10AndSup09Tests(unittest.TestCase):
+    def test_failed_mutation_leaves_no_success_event(self):
+        service, store, events = make_service()
+        with self.assertRaises(TriageError):
+            service.label(ME, "r0", {"theme_code": "unknown",
+                                     "taxonomy_version": "tax-v1"},
+                          idempotency_key="f1", if_match='"1"')
+        self.assertNotIn("triage.labelled",
+                         [e["action"] for e in events])
+        self.assertEqual(store.labels_for("r0"), ())
+
+    def test_aggregates_held_without_history_proof(self):
+        service, store, events = make_service()
+        for i in range(6):
+            service.label(ME, f"r{i}", {"theme_code": "assessment",
+                                        "taxonomy_version": "tax-v1"},
+                          idempotency_key=f"h{i}", if_match='"1"')
+        unproved = TriageService(store, permit=permit,
+                                 record_event=events.append,
+                                 clock=lambda: NOW)
+        out = unproved.aggregates(TRAINER, cohort_id="c1",
+                                  taxonomy_version="tax-v1")
+        cells = [out["respondents"], out["no_response"],
+                  out["not_applicable"], *out["themes"].values()]
+        self.assertTrue(all(c == {"state": "withheld"}
+                            for c in cells))

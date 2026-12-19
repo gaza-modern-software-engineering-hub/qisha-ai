@@ -16,6 +16,7 @@ _MESSAGES = {
     "field_not_permitted": ("Field not permitted", "حقل غير مسموح"),
     "invalid_request": ("Invalid request", "طلب غير صالح"),
     "unauthenticated": ("Unauthenticated", "غير مصادق"),
+    "audit_unavailable": ("Audit unavailable", "التدقيق غير متاح"),
 }
 
 
