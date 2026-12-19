@@ -119,3 +119,53 @@ END $$;
 CREATE TRIGGER guard_quarantine_decision
     BEFORE INSERT ON "import".quarantine_decision
     FOR EACH ROW EXECUTE FUNCTION "import".guard_quarantine_decision();
+
+SET ROLE qisha_f05_03_owner;
+CREATE OR REPLACE FUNCTION "import".quarantine_reenter()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = "import", measurement, pg_temp AS $$
+DECLARE d "import".quarantine_decision%ROWTYPE;
+BEGIN
+    IF NEW.state = 'resolved' AND OLD.state <> 'resolved' THEN
+        SELECT * INTO d FROM "import".quarantine_decision
+         WHERE tenant_id = NEW.tenant_id AND case_id = NEW.id
+           AND decision IN ('accept_record', 'reject_all');
+        IF d.decision = 'accept_record' THEN
+            INSERT INTO measurement.observation
+                (tenant_id, batch_id, row_locator, status)
+            SELECT q.tenant_id, q.batch_id, q.row_locator, 'accepted'
+              FROM "import".quarantine_case_record q
+              JOIN "import".source_record sr
+                ON (sr.tenant_id, sr.batch_id, sr.row_locator)
+                 = (q.tenant_id, q.batch_id, q.row_locator)
+             WHERE q.tenant_id = NEW.tenant_id
+               AND q.case_id = NEW.id
+               AND sr.id = d.accepted_record_id
+            ON CONFLICT (tenant_id, batch_id, row_locator)
+            DO NOTHING;
+        END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER quarantine_reenter
+    AFTER UPDATE ON "import".quarantine_case
+    FOR EACH ROW EXECUTE FUNCTION "import".quarantine_reenter();
+RESET ROLE;
+SET ROLE qisha_f05_03_owner;
+CREATE POLICY owner_reenter ON measurement.observation
+    TO qisha_f05_03_owner USING (true) WITH CHECK (true);
+RESET ROLE;
+SET ROLE qisha_f05_03_owner;
+CREATE POLICY owner_read ON "import".quarantine_case_record
+    TO qisha_f05_03_owner USING (true);
+CREATE POLICY owner_read ON "import".source_record
+    TO qisha_f05_03_owner USING (true);
+RESET ROLE;
+SET ROLE qisha_f05_03_owner;
+DROP TRIGGER fence_observation ON measurement.observation;
+CREATE CONSTRAINT TRIGGER fence_observation
+    AFTER INSERT ON measurement.observation
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (session_user = 'qisha_worker')
+    EXECUTE FUNCTION "import".fence();
+RESET ROLE;

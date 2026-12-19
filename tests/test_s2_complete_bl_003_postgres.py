@@ -93,3 +93,79 @@ class Bl003CompletePostgresTests(unittest.TestCase):
         conn.commit()
         conn.close()
         admin.close()
+
+    def test_accepted_record_reenters_measurement_once(self):
+        admin = psycopg.connect(dsn("postgres"), autocommit=True)
+        batch_id = str(uuid.uuid4())
+        case_id = str(uuid.uuid4())
+        record_id = str(uuid.uuid4())
+        with admin.cursor() as cur:
+            cur.execute("SELECT f05_03_test.reset_fixture()")
+            digest = hashlib.sha256(b"bl003c-session").digest()
+            cur.execute(
+                "INSERT INTO f05_03_private.session_grant "
+                "(digest,tenant_id,login_role,expires_at) VALUES "
+                "(%s,%s,'qisha_app',now()+interval '1 hour') "
+                "ON CONFLICT (digest) DO UPDATE SET revoked_at=NULL,"
+                "expires_at=EXCLUDED.expires_at", (digest, TENANT))
+            template_id = str(uuid.uuid4())
+            cur.execute(
+                "INSERT INTO defs.import_template_version VALUES "
+                "(%s,%s,'T-003','{}',%s,'approved')",
+                (TENANT, template_id, "c" * 64))
+            cur.execute(
+                "INSERT INTO \"import\".import_batch "
+                "(tenant_id,id,program_id,cohort_id,template_id,"
+                "template_digest,creator,replay_key,request_digest,"
+                "state) VALUES (%s,%s,"
+                "'f0503000-0000-4000-8000-000000000011',"
+                "'f0503000-0000-4000-8000-000000000010',%s,%s,%s,"
+                "'k2',%s,'committed')",
+                (TENANT, batch_id, template_id, "c" * 64, UPLOADER,
+                 "d" * 64))
+            cur.execute("SET session_replication_role = replica")
+            cur.execute(
+                "INSERT INTO \"import\".source_record "
+                "(tenant_id,batch_id,row_locator,id,cells) VALUES "
+                "(%s,%s,1,%s,%s)",
+                (TENANT, batch_id, record_id,
+                 '{"trainee_pseudo_id":"p1","occasion":"post",'
+                 '"raw_score":"80","skill_code":"S1",'
+                 '"grain":"total"}'))
+            cur.execute(
+                "INSERT INTO \"import\".quarantine_case "
+                "(tenant_id,batch_id,id,conceptual_key_sha256,"
+                "created_version,requester_id) VALUES "
+                "(%s,%s,%s,%s,1,%s)",
+                (TENANT, batch_id, case_id, "e" * 64, REQUESTER))
+            cur.execute(
+                "INSERT INTO \"import\".quarantine_case_record "
+                "VALUES (%s,%s,%s,1)",
+                (TENANT, case_id, batch_id))
+            cur.execute("SET session_replication_role = origin")
+            before = cur.execute(
+                "SELECT count(*) FROM measurement.observation "
+                "WHERE batch_id=%s", (batch_id,)).fetchone()[0]
+            self.assertEqual(before, 0)
+        conn = psycopg.connect(dsn("qisha_app"))
+        conn.execute("SELECT app.bind_session('bl003c-session')")
+        conn.execute(
+            "INSERT INTO \"import\".quarantine_decision "
+            "(tenant_id,case_id,decision,decided_by,uploader_id,"
+            "requester_id,reason_ref,accepted_record_id) VALUES "
+            "(%s,%s,'accept_record',%s,%s,%s,%s,%s)",
+            (TENANT, case_id, RESOLVER, UPLOADER, REQUESTER,
+             "b" * 64, record_id))
+        conn.execute(
+            "UPDATE \"import\".quarantine_case SET "
+            "state='resolved',decision='accept_record',version=2 "
+            "WHERE id=%s", (case_id,))
+        conn.commit()
+        with admin.cursor() as cur:
+            count = cur.execute(
+                "SELECT count(*) FROM measurement.observation "
+                "WHERE batch_id=%s AND status='accepted'",
+                (batch_id,)).fetchone()[0]
+            self.assertEqual(count, 1)
+        conn.close()
+        admin.close()

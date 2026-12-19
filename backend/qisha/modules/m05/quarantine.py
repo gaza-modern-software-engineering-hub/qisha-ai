@@ -17,7 +17,8 @@ class QuarantineError(Exception):
 
 
 class QuarantineService:
-    def __init__(self, cases, *, permit, record_event, clock):
+    def __init__(self, cases, *, permit, record_event, clock,
+                 dependent_runs=None, dependents=None, mark_stale=None):
         self._cases = cases
         self._permit = permit
         self._record = record_event
@@ -25,6 +26,9 @@ class QuarantineService:
         self.lock = threading.RLock()
         self.decisions = []
         self.status_events = []
+        self._dependent_runs = dependent_runs or []
+        self._dependents = dependents or []
+        self._mark_stale = mark_stale
 
     def _principal(self, principal):
         if not isinstance(principal, dict) or not all(
@@ -120,6 +124,39 @@ class QuarantineService:
                     previous
                 self.decisions.pop()
                 del self.status_events[-len(events):]
+            run_snapshot = [(r, r.state,
+                             getattr(r, "stale_reason", None))
+                            for r in self._dependent_runs]
+            dep_snapshot = [dict(d) for d in self._dependents]
+            if case.get("batch_state") == "committed":
+                if self._mark_stale is None:
+                    rollback()
+                    raise QuarantineError(503, "audit_unavailable")
+                try:
+                    self._mark_stale(
+                        self._dependent_runs, self._dependents,
+                        reason="quarantine_resolved")
+                except Exception:
+                    for run, state, reason in run_snapshot:
+                        run.state = state
+                        run.stale_reason = reason
+                    for dep, saved in zip(self._dependents,
+                                          dep_snapshot):
+                        dep.clear()
+                        dep.update(saved)
+                    rollback()
+                    raise QuarantineError(
+                        503, "audit_unavailable") from None
+            base_rollback = rollback
+            def rollback():
+                base_rollback()
+                for run, state, reason in run_snapshot:
+                    run.state = state
+                    run.stale_reason = reason
+                for dep, saved in zip(self._dependents,
+                                      dep_snapshot):
+                    dep.clear()
+                    dep.update(saved)
             self._audit(
                 {"action": "quarantine.resolved",
                  "actor_id": principal["user_id"],

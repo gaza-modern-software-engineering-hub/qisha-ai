@@ -42,7 +42,7 @@ def create_quarantine_app(service, *, resolve_principal,
                 "code": "unauthenticated",
                 "message_en": "Unauthenticated",
                 "message_ar": "غير مصادق"}})
-        if check_unsafe and not check_unsafe(environ, principal):
+        if not check_unsafe or not check_unsafe(environ, principal):
             return send("403 Forbidden", {"error": {
                 "code": "forbidden", "message_en": "Forbidden",
                 "message_ar": "ممنوع"}})

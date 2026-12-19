@@ -88,7 +88,8 @@ class QuarantineTests(unittest.TestCase):
         import json as jsonlib
         service, cases, _ = make()
         app = create_quarantine_app(
-            service, resolve_principal=lambda env: ME)
+            service, resolve_principal=lambda env: ME,
+            check_unsafe=lambda env, p: True)
         body = jsonlib.dumps(
             {"decision": "reject_all", "reason": "x"}).encode()
         status = []
@@ -101,6 +102,45 @@ class QuarantineTests(unittest.TestCase):
             lambda s, h: status.append(s))
         self.assertTrue(status[0].startswith("200"))
         self.assertEqual(cases["case1"]["state"], "resolved")
+
+
+    def test_csrf_required(self):
+        from qisha.modules.m05.quarantine_http import (
+            create_quarantine_app)
+        import io
+        import json as jsonlib
+        service, cases, _ = make()
+        app = create_quarantine_app(
+            service, resolve_principal=lambda env: ME)
+        body = jsonlib.dumps(
+            {"decision": "reject_all", "reason": "x"}).encode()
+        status = []
+        app({"PATH_INFO": "/api/v1/quarantine-cases/case1/resolve",
+             "REQUEST_METHOD": "POST",
+             "CONTENT_LENGTH": str(len(body)),
+             "HTTP_IF_MATCH": '"1"',
+             "wsgi.input": io.BytesIO(body)},
+            lambda s, h: status.append(s))
+        self.assertTrue(status[0].startswith("403"))
+        self.assertEqual(cases["case1"]["state"], "open")
+
+
+    def test_committed_resolution_marks_runs_stale(self):
+        from types import SimpleNamespace
+        service, cases, events = make()
+        cases["case1"]["batch_state"] = "committed"
+        run = SimpleNamespace(id="run1", state="current",
+                              stale_reason=None)
+        from qisha.modules.m06.provenance import mark_stale
+        service._mark_stale = mark_stale
+        service._dependent_runs = [run]
+        service._dependents = [{"run_id": "run1"}]
+        service.resolve(
+            ME, "case1",
+            {"decision": "reject_all", "reason": "x"},
+            if_match='"1"')
+        self.assertEqual(run.state, "stale")
+        self.assertTrue(service._dependents[0]["stale"])
 
 
 if __name__ == "__main__":
