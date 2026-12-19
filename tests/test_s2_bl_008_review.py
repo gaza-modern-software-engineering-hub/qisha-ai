@@ -212,3 +212,26 @@ class ReviewTests(unittest.TestCase):
             store.recommendations[draft["id"]].state,
             "pending_review")
         self.assertEqual(store.reviews, {})
+
+    def test_mark_re_review_audit_failure_rolls_back(self):
+        _, reviews, store, _, draft = make()
+        reviews.assign(
+            TM, draft["id"],
+            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
+             "cohort_trainer_id": "tr1"}, if_match='"1"')
+        reviews.decide(
+            REVIEWER, draft["id"],
+            {"decision": "accept", "reason": "ok",
+             "draft_sha256": draft["draft_sha256"]}, if_match='"2"')
+        rec = store.recommendations[draft["id"]]
+        before = (rec.state, rec.version, rec.review_cycle,
+                  len(store.status_events))
+        reviews._record = lambda event: (_ for _ in ()).throw(
+            RuntimeError("audit down"))
+        with self.assertRaises(ReviewError) as ctx:
+            reviews.mark_needs_re_review(
+                ME, draft["id"], {"correction_ref": "corr-1"})
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(
+            (rec.state, rec.version, rec.review_cycle,
+             len(store.status_events)), before)

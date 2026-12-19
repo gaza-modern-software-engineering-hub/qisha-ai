@@ -217,6 +217,7 @@ class ReviewService:
                 "reason_ref": reason_ref,
                 "draft_sha256": rec.draft_sha256,
                 "coi_result": "clear",
+                "review_cycle": rec.review_cycle,
                 "reason_text": body["reason"],
                 "modified_text": body.get("modified_text"),
                 "decided_at": self._clock().isoformat()}
@@ -385,8 +386,9 @@ class ReviewService:
             if rec.state not in ("accepted", "modified",
                                  "rejected"):
                 raise ReviewError(409, "state_conflict")
-            previous = (rec.state, rec.version)
+            previous = (rec.state, rec.version, rec.review_cycle)
             rec.state = "needs_re_review"
+            rec.review_cycle += 1
             rec.version += 1
             self._store.status_events.append(
                 {"recommendation_id": rec.id,
@@ -395,7 +397,7 @@ class ReviewService:
                  "reason_code": None})
 
             def rollback():
-                rec.state, rec.version = previous
+                rec.state, rec.version, rec.review_cycle = previous
                 self._store.status_events.pop()
             self._audit({"action": "review.needs_re_review",
                          "actor_id": principal["user_id"],

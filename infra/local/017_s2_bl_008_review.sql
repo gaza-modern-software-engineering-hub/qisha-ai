@@ -29,6 +29,7 @@ CREATE TABLE decision.review (
     draft_sha256 text NOT NULL CHECK (draft_sha256 ~ '^[a-f0-9]{64}$'),
     coi_result text NOT NULL CHECK (coi_result = 'clear'),
     decided_at timestamptz NOT NULL DEFAULT now(),
+    review_cycle integer NOT NULL DEFAULT 1 CHECK (review_cycle >= 1),
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, recommendation_id)
         REFERENCES decision.recommendation,
@@ -86,7 +87,9 @@ CREATE POLICY owner_read ON decision.review_reason
 GRANT SELECT, INSERT ON decision.review_reason TO qisha_app;
 ALTER TABLE decision.recommendation
     ADD COLUMN assigned_reviewer_id uuid,
-    ADD COLUMN generated_by uuid;
+    ADD COLUMN generated_by uuid,
+    ADD COLUMN review_cycle integer NOT NULL DEFAULT 1
+        CHECK (review_cycle >= 1);
 CREATE OR REPLACE FUNCTION decision.guard_recommendation()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = decision, pg_temp AS $$
@@ -140,6 +143,13 @@ BEGIN
         RAISE EXCEPTION 'state transition not permitted'
             USING ERRCODE = '42501';
     END IF;
+    IF NEW.review_cycle < OLD.review_cycle
+       OR (NEW.state = 'needs_re_review'
+           AND OLD.state <> 'needs_re_review'
+           AND NEW.review_cycle <> OLD.review_cycle + 1) THEN
+        RAISE EXCEPTION 'review cycle must advance on re-review'
+            USING ERRCODE = '42501';
+    END IF;
     IF NEW.state IN ('accepted', 'modified', 'rejected')
        AND OLD.state = 'pending_review'
        AND NOT EXISTS (SELECT 1 FROM decision.review r
@@ -148,6 +158,7 @@ BEGIN
                          AND r.reviewer_id =
                              NEW.assigned_reviewer_id
                          AND r.draft_sha256 = NEW.draft_sha256
+                         AND r.review_cycle = NEW.review_cycle
                          AND r.decision = CASE NEW.state
                              WHEN 'accepted' THEN 'accept'
                              WHEN 'modified' THEN 'modify'

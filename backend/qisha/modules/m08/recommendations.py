@@ -83,6 +83,7 @@ class Recommendation:
     reason_code: str | None = None
     generated_by: str | None = None
     assigned_reviewer_id: str | None = None
+    review_cycle: int = 1
 
 
 class InMemoryRecommendationStore:
