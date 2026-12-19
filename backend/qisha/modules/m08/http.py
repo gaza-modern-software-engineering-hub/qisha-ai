@@ -105,7 +105,8 @@ def create_recommendation_app(service, *, resolve_principal,
             if method == "GET" and path == "/api/v1/recommendations":
                 items = service.list_recommendations(
                     principal, cohort_id=query.get("cohort_id"),
-                    state=query.get("state"))
+                    state=query.get("state"),
+                    assigned_to=query.get("assigned_to"))
                 return respond(start_response, "200 OK",
                                {"items": items})
             prefix = "/api/v1/recommendations/"

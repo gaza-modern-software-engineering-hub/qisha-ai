@@ -38,7 +38,9 @@ def permit(principal, resource, action, scope):
         return False
     roles = {"R09": {"C": {"MEOfficer"}, "A": {"ExpertApprover"}},
              "R16": {"R": {"TrainingManager", "Trainer", "MEOfficer",
-                           "ExpertApprover"}}}
+                           "ExpertApprover"}},
+             "R17": {"A": {"TrainingManager", "MEOfficer",
+                           "ExpertApprover", "OrgAdmin"}}}
     return principal["role"] in roles.get(resource, {}).get(action, set())
 
 

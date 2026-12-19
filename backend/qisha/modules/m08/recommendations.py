@@ -81,6 +81,8 @@ class Recommendation:
     version: int = 1
     state: str = "draft"
     reason_code: str | None = None
+    generated_by: str | None = None
+    assigned_reviewer_id: str | None = None
 
 
 class InMemoryRecommendationStore:
@@ -91,6 +93,8 @@ class InMemoryRecommendationStore:
         self.recommendations = {}
         self.idempotency = {}
         self.status_events = []
+        self.reviews = {}
+        self.escalations = {}
         self.lock = threading.RLock()
 
 
@@ -397,7 +401,8 @@ class RecommendationService:
                         id=draft_id, tenant_id=principal["tenant_id"],
                         cohort_id=run["cohort_id"], rule_id=rule.id,
                         run_id=run["run_id"], draft_sha256=digest,
-                        evidence=evidence)
+                        evidence=evidence,
+                        generated_by=principal["user_id"])
                     self._store.recommendations[draft_id] = existing
                     created.append(draft_id)
                 drafts.append(self._project(existing))
@@ -449,7 +454,7 @@ class RecommendationService:
                  "reason_code": reason})
 
     def list_recommendations(self, principal, *, cohort_id=None,
-                             state=None):
+                             state=None, assigned_to=None):
         principal = self._principal(principal)
         self._require(principal, "R16", "R")
         own = principal.get("cohort_ids")
@@ -460,7 +465,11 @@ class RecommendationService:
                      or (isinstance(own, (list, tuple))
                          and rec.cohort_id in own))
                 and (cohort_id is None or rec.cohort_id == cohort_id)
-                and (state is None or rec.state == state)]
+                and (state is None or rec.state == state)
+                and (assigned_to is None
+                     or (assigned_to == "me"
+                         and rec.assigned_reviewer_id
+                         == principal["user_id"]))]
 
     def get(self, principal, recommendation_id):
         principal = self._principal(principal)
@@ -495,7 +504,8 @@ class RecommendationService:
                 "period": evidence["period"],
                 "limitations": evidence["limitations"],
                 "claim_type": evidence["claim_type"],
-                "feedback_evidence": rec.feedback_evidence}
+                "feedback_evidence": rec.feedback_evidence,
+                "assigned_reviewer_id": rec.assigned_reviewer_id}
 
     # -- feedback evidence (API-C-04) -------------------------------
     def link_feedback(self, principal, recommendation_id, body, *,
