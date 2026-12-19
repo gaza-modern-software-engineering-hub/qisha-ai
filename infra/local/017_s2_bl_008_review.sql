@@ -95,6 +95,10 @@ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = decision, pg_temp AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
+        IF NEW.review_cycle <> 1 THEN
+            RAISE EXCEPTION 'initial review cycle must be 1'
+                USING ERRCODE = '42501';
+        END IF;
         IF NEW.state NOT IN ('draft', 'abstained',
                              'evidence_request') THEN
             RAISE EXCEPTION 'insert state not permitted'
@@ -143,10 +147,12 @@ BEGIN
         RAISE EXCEPTION 'state transition not permitted'
             USING ERRCODE = '42501';
     END IF;
-    IF NEW.review_cycle < OLD.review_cycle
-       OR (NEW.state = 'needs_re_review'
-           AND OLD.state <> 'needs_re_review'
-           AND NEW.review_cycle <> OLD.review_cycle + 1) THEN
+    IF (NEW.state = 'needs_re_review'
+        AND OLD.state <> 'needs_re_review'
+        AND NEW.review_cycle <> OLD.review_cycle + 1)
+       OR (NOT (NEW.state = 'needs_re_review'
+                AND OLD.state <> 'needs_re_review')
+           AND NEW.review_cycle <> OLD.review_cycle) THEN
         RAISE EXCEPTION 'review cycle must advance on re-review'
             USING ERRCODE = '42501';
     END IF;
@@ -178,3 +184,29 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+
+CREATE OR REPLACE FUNCTION decision.guard_review_insert()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = decision, pg_temp AS $$
+DECLARE rec decision.recommendation%ROWTYPE;
+BEGIN
+    SELECT * INTO rec FROM decision.recommendation
+     WHERE tenant_id = NEW.tenant_id
+       AND id = NEW.recommendation_id;
+    IF NOT FOUND OR rec.state <> 'pending_review'
+       OR NEW.review_cycle <> rec.review_cycle
+       OR NEW.reviewer_id IS DISTINCT FROM
+          rec.assigned_reviewer_id
+       OR NEW.draft_sha256 <> rec.draft_sha256 THEN
+        RAISE EXCEPTION
+            'review must belong to the current pending cycle'
+            USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER guard_review_insert
+    BEFORE INSERT ON decision.review
+    FOR EACH ROW EXECUTE FUNCTION decision.guard_review_insert();
+
+CREATE UNIQUE INDEX review_one_decision_per_cycle
+    ON decision.review (tenant_id, recommendation_id, review_cycle);
