@@ -62,3 +62,44 @@ class ProvenanceTests(unittest.TestCase):
         outcome = reproduce(run, snapshot(score="95"))
         self.assertFalse(outcome["match"])
         self.assertEqual(outcome["state"], "mismatch")
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Permanent regressions for the five external review findings."""
+
+    def setUp(self):
+        self.helper = ProvenanceTests()
+        self.snap = snapshot()
+        self.run_record = self.helper.make_run(self.snap)
+
+    def test_equal_metrics_preserve_approval(self):
+        corrected = snapshot()
+        corrected["versions"]["roster"] = "r2"
+        new = self.helper.make_run(corrected)
+        dep = {"run_id": self.run_record.id, "state": "approved"}
+        mark_stale([self.run_record], [dep], reason="source_corrected")
+        reconcile(self.run_record, new, [dep])
+        self.assertEqual(dep["state"], "approved")
+        self.assertEqual(dep["run_id"], new.id)
+
+    def test_reproducing_history_not_current(self):
+        mark_stale([self.run_record], [], reason="source_corrected")
+        outcome = reproduce(self.run_record, self.snap)
+        self.assertTrue(outcome["match"])
+        self.assertEqual(outcome["state"], "stale")
+
+    def test_failed_audit_preserves_current(self):
+        def fail(event):
+            raise RuntimeError("synthetic")
+        with self.assertRaises(RuntimeError):
+            mark_stale([self.run_record], [], reason="x", record_event=fail)
+        self.assertEqual(self.run_record.state, "current")
+
+    def test_missing_versions_rejected(self):
+        del self.snap["versions"]
+        with self.assertRaises(ValueError):
+            self.helper.make_run(self.snap)
+
+    def test_result_protected(self):
+        with self.assertRaises(TypeError):
+            self.run_record.result["E"] = 100
