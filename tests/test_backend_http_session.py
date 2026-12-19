@@ -1,0 +1,94 @@
+"""Batch 1: real HTTP network tests over the unified runtime (S-01..S-08)."""
+import http.client
+import json
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from wsgiref.simple_server import make_server
+
+from qisha.modules.m01 import session
+from qisha.modules.m01.contracts import Role
+from qisha.composition import create_app
+
+NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
+ORIGIN = "https://qisha.example.test"
+IDENTITY = session.Identity(tenant_id="synthetic-tenant",
+                            user_id="synthetic-user",
+                            role=Role.TRAINER, auth_epoch=1)
+
+
+class HttpSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.audit = []
+        service = session.SessionService(
+            policy=session.SessionPolicy(
+                idle_lifetime=timedelta(minutes=10),
+                absolute_lifetime=timedelta(hours=1),
+                pre_session_lifetime=timedelta(minutes=2),
+                reauthentication_window=timedelta(minutes=3),
+                mfa_option=session.MfaOption.TOTP, http_only=True,
+                secure=True, same_site="Strict", same_site_exception=None,
+                allowed_origins=frozenset({ORIGIN}),
+                allow_referer_fallback=False,
+                referer_fallback_reference=None),
+            clock=lambda: NOW,
+            current_identity=lambda t, u: IDENTITY
+            if (t, u) == (IDENTITY.tenant_id, IDENTITY.user_id) else None,
+            authenticate=lambda h, p: IDENTITY
+            if (h, p) == ("synthetic-user", "synthetic-password") else None,
+            reauthenticate_identity=lambda i, p: p == "synthetic-password",
+            verify_factor=lambda i, o, proof: proof == "synthetic-factor",
+            record_event=self.audit.append)
+        self.server = make_server("127.0.0.1", 0, create_app(sessions=service))
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+
+    def call(self, method, path, body=None, cookie=None, csrf=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        conn.request(method, path,
+                     json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        payload = json.loads(response.read() or b"{}")
+        return response.status, dict(response.getheaders()), payload
+
+    def login(self):
+        status, headers, payload = self.call("GET", "/api/v1/session/csrf")
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";")[0]
+        status, headers, payload = self.call(
+            "POST", "/api/v1/session",
+            {"handle": "synthetic-user", "password": "synthetic-password"},
+            cookie, payload["csrf_token"])
+        self.assertEqual(status, 200, payload)
+        return headers["Set-Cookie"].split(";")[0], payload["csrf_token"]
+
+    def test_full_session_journey_over_real_http(self):
+        cookie, csrf = self.login()
+        status, _, payload = self.call("GET", "/api/v1/session", cookie=cookie)
+        self.assertEqual((status, payload["identity"]["role"]),
+                         (200, "Trainer"))
+        status, _, _ = self.call("POST", "/api/v1/session/logout", {},
+                                 cookie, csrf)
+        self.assertEqual(status, 200)
+        status, _, _ = self.call("GET", "/api/v1/session", cookie=cookie)
+        self.assertEqual(status, 401)
+
+    def test_wrong_password_and_missing_csrf_rejected(self):
+        status, headers, payload = self.call("GET", "/api/v1/session/csrf")
+        cookie = headers["Set-Cookie"].split(";")[0]
+        status, _, _ = self.call(
+            "POST", "/api/v1/session",
+            {"handle": "synthetic-user", "password": "wrong"},
+            cookie, payload["csrf_token"])
+        self.assertEqual(status, 401)
+        cookie, csrf = self.login()
+        status, _, _ = self.call("POST", "/api/v1/session/logout", {}, cookie)
+        self.assertEqual(status, 403)
