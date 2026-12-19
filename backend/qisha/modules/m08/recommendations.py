@@ -39,9 +39,14 @@ RUN_KEYS = frozenset({"run_id", "cohort_id", "temporal_status",
 BANNED_WORDING = ("caus", "because", "certif", "qualif", "predict",
                   "guarantee",
                   "will improve", "will achieve", "female", "male",
-                  "gender", "age group", "nationality",
+                  "gender", "age group", "nationality", "blame",
+                  "fault", "negligen", "lazy", "failed the",
+                  "trainer failed", "trainee failed", "punish",
+                  "responsible for", "due to", "incompeten", "hurt",
+                  "led to", "discipline",
                   "بسبب", "يسبب", "يتنبأ", "سيتحسن", "مؤهل", "معتمد",
-                  "إناث", "ذكور", "جنس")
+                  "إناث", "ذكور", "جنس", "لوم", "تقصير", "إهمال",
+                  "عقاب", "مسؤول", "ضعف", "أدى إلى", "نتيجة ل")
 
 
 class RecommendationError(Exception):
@@ -75,6 +80,7 @@ class Recommendation:
     feedback_evidence: str | None = None
     version: int = 1
     state: str = "draft"
+    reason_code: str | None = None
 
 
 class InMemoryRecommendationStore:
@@ -84,6 +90,7 @@ class InMemoryRecommendationStore:
         self.rules = {}
         self.recommendations = {}
         self.idempotency = {}
+        self.status_events = []
         self.lock = threading.RLock()
 
 
@@ -269,7 +276,10 @@ class RecommendationService:
         if self._run_loader is None:
             raise RecommendationError(503, "run_unavailable")
         run = self._run_loader(principal, request["run_id"])
-        if not isinstance(run, dict) or set(run) != RUN_KEYS \
+        if not isinstance(run, dict) \
+                or not RUN_KEYS <= set(run) <= RUN_KEYS | {
+                    "target_status", "evidence_conflict",
+                    "instrument_equivalent"} \
                 or run.get("run_id") != request["run_id"]:
             raise RecommendationError(404, "not_found")
         if run["temporal_status"] != "current":
@@ -287,6 +297,14 @@ class RecommendationService:
             raise RecommendationError(422, "evidence_incomplete")
         self._require(principal, "R16", "R",
                       cohort_id=run["cohort_id"])
+        if run.get("target_status") not in (None, "approved",
+                                            "none") \
+                or not (run.get("evidence_conflict") is None
+                        or type(run.get("evidence_conflict")) is bool) \
+                or not (run.get("instrument_equivalent") is None
+                        or type(run.get("instrument_equivalent"))
+                        is bool):
+            raise RecommendationError(422, "evidence_incomplete")
         coverage = _exact(run["coverage_pct"])
         if not 0 <= coverage <= 100:
             raise RecommendationError(422, "evidence_incomplete")
@@ -302,6 +320,7 @@ class RecommendationService:
             if value is not None:
                 _exact(value)
         drafts, abstentions, created = [], [], []
+        abstention_rules = []
         with self._store.lock:
             replay = self._store.idempotency.get(key)
             if replay is not None:
@@ -311,16 +330,26 @@ class RecommendationService:
                 return copy.deepcopy(replay[1])
             for rule in rules:
                 content = rule.content
+                forced = None
+                if run.get("target_status") == "none" and \
+                        content["metric"] in ("attainment_pct",
+                                              "mean_gap_pp"):
+                    forced = "no_approved_target"
+                elif run.get("evidence_conflict") is True:
+                    forced = "conflicting_evidence"
+                elif run.get("instrument_equivalent") is False:
+                    forced = "non_equivalent_instrument"
+                if forced is not None:
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": forced}); abstention_rules.append(rule)
+                    self._persist_abstention(
+                        principal, run, rule, forced, created)
+                    continue
                 if coverage < _exact(content["coverage_threshold"]):
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "insufficient_coverage"})
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": "insufficient_coverage"}); abstention_rules.append(rule)
                     continue
                 value = run["metrics"].get(content["metric"])
                 if value is None:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "evidence_unavailable"})
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": "evidence_unavailable"}); abstention_rules.append(rule)
                     continue
                 observed, threshold = _exact(value), _exact(
                     content["threshold"])
@@ -330,22 +359,16 @@ class RecommendationService:
                            "gte": observed >= threshold}[
                                content["operator"]]
                 if not matched:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "no_match"})
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": "no_match"}); abstention_rules.append(rule)
                     continue
                 if f"exclude_cohort:{run['cohort_id']}" in \
                         content["exceptions"]:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "exception_applies"})
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": "exception_applies"}); abstention_rules.append(rule)
                     continue
                 if content["output_type"] != "training_action":
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "rule_abstain"
+                    abstentions.append({"rule_code": content["rule_code"], "reason_code": "rule_abstain"
                          if content["output_type"] == "abstain"
-                         else "evidence_requested"})
+                         else "evidence_requested"}); abstention_rules.append(rule)
                     continue
                 evidence = {
                     "metric": content["metric"],
@@ -378,6 +401,9 @@ class RecommendationService:
                     self._store.recommendations[draft_id] = existing
                     created.append(draft_id)
                 drafts.append(self._project(existing))
+            for item, rule in zip(abstentions, abstention_rules):
+                self._persist_abstention(
+                    principal, run, rule, item["reason_code"], created)
             result = {"drafts": drafts, "abstentions": abstentions}
             self._store.idempotency[key] = (dict(request),
                                         copy.deepcopy(result))
@@ -385,6 +411,9 @@ class RecommendationService:
             def rollback():
                 for draft_id in created:
                     del self._store.recommendations[draft_id]
+                self._store.status_events = [
+                    event for event in self._store.status_events
+                    if event["recommendation_id"] not in created]
                 del self._store.idempotency[key]
             self._audit(
                 {"action": "rec.generated" if drafts
@@ -394,6 +423,30 @@ class RecommendationService:
                  "draft_ids": [d["id"] for d in drafts],
                  "abstentions": abstentions}, rollback)
             return result
+
+    def _persist_abstention(self, principal, run, rule, reason,
+                            created):
+        digest = _sha({"tenant": principal["tenant_id"],
+                       "cohort": run["cohort_id"],
+                       "run_id": run["run_id"],
+                       "rule_id": rule.id, "reason": reason})
+        abstention_id = digest[:32]
+        if abstention_id not in self._store.recommendations:
+            self._store.recommendations[abstention_id] = \
+                Recommendation(
+                    id=abstention_id,
+                    tenant_id=principal["tenant_id"],
+                    cohort_id=run["cohort_id"], rule_id=rule.id,
+                    run_id=run["run_id"], draft_sha256=digest,
+                    evidence={"claim_type": "descriptive",
+                              "run_id": run["run_id"],
+                              "rule_version": rule.version},
+                    state="abstained", reason_code=reason)
+            created.append(abstention_id)
+            self._store.status_events.append(
+                {"recommendation_id": abstention_id,
+                 "from_state": None, "to_state": "abstained",
+                 "reason_code": reason})
 
     def list_recommendations(self, principal, *, cohort_id=None,
                              state=None):
@@ -423,6 +476,13 @@ class RecommendationService:
 
     @staticmethod
     def _project(rec):
+        if rec.state == "abstained":
+            return {"id": rec.id, "cohort_id": rec.cohort_id,
+                    "state": "abstained", "version": rec.version,
+                    "draft_sha256": rec.draft_sha256,
+                    "reason_code": rec.reason_code,
+                    "claim_type": "descriptive",
+                    "feedback_evidence": rec.feedback_evidence}
         evidence = rec.evidence
         return {"id": rec.id, "cohort_id": rec.cohort_id,
                 "state": rec.state, "version": rec.version,
@@ -455,7 +515,7 @@ class RecommendationService:
         if if_match.strip('"') not in (str(rec.version),
                                        rec.draft_sha256):
             raise RecommendationError(412, "version_conflict")
-        if rec.feedback_evidence is not None:
+        if rec.feedback_evidence is not None or rec.state != "draft":
             raise RecommendationError(409, "state_conflict")
         if not isinstance(body, dict):
             raise RecommendationError(422, "invalid_request")
