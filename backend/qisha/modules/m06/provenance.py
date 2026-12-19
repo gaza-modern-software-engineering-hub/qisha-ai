@@ -122,6 +122,7 @@ def reconcile(old_run, new_run, dependents):
     for dependent in dependents:
         if dependent.get("run_id") == old_run.id:
             dependent["run_id"] = new_run.id
+            dependent["stale"] = False
             if differ:
                 dependent["state"] = "needs_re_review"
     return {"metrics_differ": differ}

@@ -81,6 +81,7 @@ class ReviewRegressionTests(unittest.TestCase):
         reconcile(self.run_record, new, [dep])
         self.assertEqual(dep["state"], "approved")
         self.assertEqual(dep["run_id"], new.id)
+        self.assertFalse(dep["stale"])
 
     def test_reproducing_history_not_current(self):
         mark_stale([self.run_record], [], reason="source_corrected")
