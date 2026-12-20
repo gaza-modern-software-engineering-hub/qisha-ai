@@ -13,6 +13,7 @@ from qisha.modules.m03.ports import (
 )
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m06.ports import create_metrics_app
+from qisha.modules.m10.ports import create_passport_app
 from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 
@@ -129,3 +130,17 @@ def create_report_profile(*, source, resolve_principal, permit,
         commit_report=commit_report,
         commit_reproduction=commit_reproduction,
         check_unsafe=check_unsafe)
+
+
+def create_passport_profile(*, source, resolve_principal, permit,
+                            record_event):
+    """Compose API-PP-01/02 + API-M-09 + API-AU-03 from complete bindings.
+
+    No download, share, public-link, or certificate route is composed.
+    """
+    if source is None or not callable(resolve_principal) \
+            or not callable(permit) or not callable(record_event):
+        raise ValueError("passport_bindings_required")
+    return create_passport_app(
+        source, resolve_principal=resolve_principal, permit=permit,
+        record_event=record_event)
