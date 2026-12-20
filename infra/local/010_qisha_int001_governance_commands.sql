@@ -13,6 +13,12 @@ SET ROLE qisha_f05_03_owner;
 ALTER TABLE gov.scoped_grant ADD COLUMN grantee_role text CHECK (grantee_role IN
     ('OrgAdmin', 'TrainingManager', 'Trainer', 'MEOfficer', 'Trainee', 'ExpertApprover'));
 
+CREATE FUNCTION int001_private.definition_review_purpose(purpose text) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+    SELECT purpose COLLATE "C" ~ '^m04:(skills:(reject|retire)|(skill-maps|targets):(detail|approve|reject|retire)|attempt-policies:approve)$';
+$$;
+REVOKE ALL ON FUNCTION int001_private.definition_review_purpose(text) FROM PUBLIC;
+
 -- Installed independent institutional delegations. A role, staff duty or
 -- ordinary grant cannot provision one. There is no application DML grant.
 CREATE TABLE gov.independent_delegation (
@@ -34,15 +40,17 @@ CREATE TABLE gov.independent_delegation (
     covers_descendants boolean NOT NULL DEFAULT false,
     institutional_evidence bytea CHECK(octet_length(institutional_evidence)=32),
     purpose text NOT NULL DEFAULT 'r02_authority_review'
-        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')),
+        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')
+            OR int001_private.definition_review_purpose(purpose)),
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, expert_id) REFERENCES core.user_account (tenant_id, id),
     FOREIGN KEY (tenant_id, delegated_by) REFERENCES core.user_account (tenant_id, id),
     CHECK (expert_id <> delegated_by),
     CHECK (may_approve OR may_revoke OR may_decide_account),
-    CHECK (purpose <> 'r07_skill_group_review' OR (
-        program_id IS NOT NULL AND cohort_id IS NOT NULL AND group_id IS NOT NULL
-        AND scope_ref IS NOT DISTINCT FROM group_id AND NOT covers_descendants
+    CHECK (purpose = 'r02_authority_review' OR (
+        program_id IS NOT NULL AND cohort_id IS NOT NULL
+        AND (group_id IS NOT NULL OR purpose = 'm04:attempt-policies:approve')
+        AND scope_ref IS NOT DISTINCT FROM coalesce(group_id,cohort_id) AND NOT covers_descendants
         AND institutional_evidence IS NOT NULL AND may_approve AND NOT may_revoke AND NOT may_decide_account
     ))
 );

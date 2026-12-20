@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
+from json import loads
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
@@ -29,8 +30,9 @@ _DSN_KEYS = {"host", "port", "dbname", "user", "connect_timeout"}
 def _skill(row):
     if row is None:
         return None
-    content = canonical(row["content"]).decode("utf-8")
-    if content != row["content_canonical"]:
+    content = row["content_canonical"]
+    parsed = loads(content)
+    if canonical(parsed).decode("utf-8") != content or parsed != row["content"]:
         raise _StoreUnavailable
     return Skill(
         id=str(row["id"]),
@@ -38,6 +40,8 @@ def _skill(row):
         scope=(str(row["program_id"]),
                str(row["cohort_id"]) if row["cohort_id"] is not None else None,
                str(row["group_id"]) if row["group_id"] is not None else None),
+        kind=row["kind"],
+        supersedes_id=str(row["supersedes_id"]) if row["supersedes_id"] else None,
         code=row["code"],
         namespace=row["namespace"],
         def_version=row["def_version"],
@@ -102,6 +106,9 @@ class _PostgresDefinitionStore:
                            AND NOT has_table_privilege(actor.oid, relation.oid, 'UPDATE, DELETE, TRUNCATE')
                            AND (namespace.nspname = 'audit'
                                 OR NOT has_table_privilege(actor.oid, relation.oid, 'INSERT'))
+                           AND NOT has_any_column_privilege(actor.oid, relation.oid, 'UPDATE')
+                           AND (namespace.nspname = 'audit' OR NOT
+                                has_any_column_privilege(actor.oid, relation.oid, 'INSERT'))
                            AND (relation.relname <> 'definition_justification'
                                 OR NOT has_table_privilege(actor.oid, relation.oid, 'SELECT'))
                        )
@@ -183,6 +190,7 @@ class _PostgresDefinitionStore:
     def request(self, actor):
         connection = self._active()
         self._verify_binding(connection, actor)
+        connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))", (actor.tenant_id,))
         yield
         if not self._access.current(actor):
             raise _StoreForbidden
@@ -196,19 +204,27 @@ class _PostgresDefinitionStore:
             return True
         return append_postgres_event(connection, event)
 
-    def reason_allowed(self, status, code):
+    def reason_allowed(self, status, code, *, kind="skills"):
         row = self._active().execute("""
-            SELECT count(*) AS entries, coalesce(bool_or(code = %s AND active), false) AS allowed
-            FROM defs.definition_reason_code WHERE status = %s
-        """, (code, status)).fetchone()
+            SELECT count(*) AS entries,
+                   coalesce(bool_or(active AND code = %s), false) AS allowed
+            FROM defs.definition_reason_code WHERE kind = %s AND status = %s
+        """, (code, kind, status)).fetchone()
         if row is None or row["entries"] == 0:
             raise _StoreUnavailable
         return row["allowed"]
 
+    def rows(self, tenant_id, kind):
+        rows = self._active().execute(
+            "SELECT * FROM defs.skill_version WHERE tenant_id = %s AND kind = %s",
+            (tenant_id, kind),
+        )
+        return [_skill(row) for row in rows]
+
     def get(self, tenant_id, skill_id):
         row = self._active().execute("""
             SELECT tenant_id, id, program_id, cohort_id, group_id, namespace,
-                   code, def_version, status, content, content_canonical,
+                   code, def_version, status, content, content_canonical, kind, supersedes_id,
                    content_sha256, drafted_by, approved_by, version
             FROM defs.skill_version
             WHERE tenant_id = %s AND id = %s
@@ -234,16 +250,16 @@ class _PostgresDefinitionStore:
         return row["request_digest"].hex(), str(row["resource_id"]), row["expired"]
 
     def has_natural_key(self, key):
-        tenant_id, scope, namespace, code, def_version = key
+        tenant_id, kind, scope, namespace, code, def_version = key
         program_id, cohort_id, group_id = scope
         return self._active().execute("""
             SELECT 1 FROM defs.skill_version
             WHERE tenant_id = %s AND program_id = %s
               AND cohort_id IS NOT DISTINCT FROM %s::uuid
               AND group_id IS NOT DISTINCT FROM %s::uuid
-              AND namespace = %s AND code = %s AND def_version = %s
+              AND kind = %s AND namespace = %s AND code = %s AND def_version = %s
         """, (
-            tenant_id, program_id, cohort_id, group_id, namespace, code, def_version,
+            tenant_id, program_id, cohort_id, group_id, kind, namespace, code, def_version,
         )).fetchone() is not None
 
     def _command_result(self, statement, parameters):
@@ -260,13 +276,14 @@ class _PostgresDefinitionStore:
         idempotency_key = replay_key[-1]
         return self._command_result("""
             SELECT app.m04_create_skill(
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
             ) AS result
         """, (
             *self._proofs(), skill.id, program_id, cohort_id, group_id,
             skill.namespace, skill.code, skill.def_version, skill.content,
             sha256(idempotency_key.encode("ascii")).digest(),
             bytes.fromhex(request_digest), self._replay_ttl, event.event_id, event.reference,
+            skill.kind, skill.supersedes_id,
         ))
 
     def update(self, previous, updated, event, _append_audit, *, reason_note):

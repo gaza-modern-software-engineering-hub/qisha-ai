@@ -316,16 +316,19 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(replay["id"], draft["id"])
 
         revised = {**DRAFT["content"], "outcome_en": "Explain the revised synthetic indicator."}
-        status, revised_headers, _ = self.request(
+        status, _, _ = self.request(
             "PATCH", path, actor=self.trainer, body={"content": revised}, etag=etag,
         )
         self.assertEqual(status, 200)
         status, headers, replay = self.request("POST", SKILLS, actor=self.trainer, body=DRAFT, key=key)
         self.assertEqual(status, 201, replay)
         self.assertEqual(headers["idempotent-replayed"], "true")
-        self.assertEqual(headers["etag"], revised_headers["etag"])
-        self.assertEqual(replay["content"], revised)
-        self.assertEqual(self.audit[-1].event_type, "definition.replayed")
+        self.assertEqual(headers["etag"], etag)
+        self.assertEqual(replay["content"], draft["content"])
+        self.assertEqual(replay["version"], 1)
+        events = [event for event in self.audit
+                  if event.event_type == "definition.replayed" and event.reference == replay["meta"]["request_id"]]
+        self.assertEqual(len(events), 1)
 
         # Same key + different payload -> 409 idempotency_key_reused.
         other_body = {**DRAFT, "code": "L2-SKILL-02"}

@@ -976,6 +976,11 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
     """Use the narrower W04-03 endpoint cells without changing R03/R04 callers."""
     role = principal.active_role
     cell = bundle.cell(role, resource.resource_type, action)
+    # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
+    if resource.resource_type == "R08" and purpose == "attempt-policies":
+        if role is Role.ME_OFFICER and action is Action.CREATE:
+            update = bundle.cell(role, "R08", Action.UPDATE)
+            return replace(update, action=action, allowed_states=frozenset({"draft"})) if update else None
     if (purpose, resource.resource_type, action) == ("P-10", "R03", Action.READ):
         return cell if cell is not None and cell.scope is Scope.ASSIGNED else None
     if (purpose, resource.resource_type, action) == ("P-11", "R03", Action.CREATE):
@@ -1043,17 +1048,20 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.INVALID_REQUEST, recorder=record_event,
                      matched_rule_id=cell.rule_id)
-    if purpose == "skill_definition_group_review":
+    if purpose in ("skill_definition_group_review", "skill_definition_group_retire", "attempt_policy_review"):
+        attempt_policy = purpose == "attempt_policy_review"
+        retire = purpose == "skill_definition_group_retire"
         if not (
-            resource.resource_type == "R07"
-            and action in (Action.READ, Action.APPROVE)
+            resource.tenant_id == principal.tenant_id
+            and resource.resource_type == ("R08" if attempt_policy else "R07")
+            and action in ((Action.APPROVE,) if attempt_policy or retire else (Action.READ, Action.APPROVE))
             and principal.active_role is Role.EXPERT_APPROVER
             and cell.scope is Scope.ASSIGNED
-            and resource.state == "submitted"
+            and resource.state == ("approved" if retire else "submitted")
             and all(_identified(value) for value in (
-                resource.resource_id, resource.program_id, resource.cohort_id,
-                resource.group_id, resource.created_by,
+                resource.resource_id, resource.program_id, resource.cohort_id, resource.created_by,
             ))
+            and (_identified(resource.group_id) or (attempt_policy and resource.group_id is None))
             and resource.created_by != principal.user_id
             and callable(authority_current)
             and authority_current(principal, resource, as_of) is True

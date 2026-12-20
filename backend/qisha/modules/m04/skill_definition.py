@@ -83,7 +83,7 @@ def token(value, limit):
     )
 
 
-def validate_create_payload(body):
+def validate_create_payload(body, serialize=content_text):
     if type(body) is not dict:
         raise Rejected("validation_failed", [{"pointer": "", "code": "invalid_type"}])
     unknown = body.keys() - _CREATE_ALLOWED
@@ -111,7 +111,7 @@ def validate_create_payload(body):
     if errors:
         raise Rejected("validation_failed", errors)
     scope = scope_tuple(body["scope"]) if "scope" in body else None
-    serialized = content_text(body["content"])
+    serialized = serialize(body["content"])
     return {
         "code": code,
         "namespace": namespace,
@@ -121,7 +121,7 @@ def validate_create_payload(body):
     }
 
 
-def validate_patch_payload(body):
+def validate_patch_payload(body, serialize=content_text):
     if type(body) is not dict:
         raise Rejected("validation_failed", [{"pointer": "", "code": "invalid_type"}])
     unknown = body.keys() - _PATCH_ALLOWED
@@ -132,7 +132,7 @@ def validate_patch_payload(body):
         )
     if "content" not in body:
         raise Rejected("validation_failed", [{"pointer": "/content", "code": "required"}])
-    return content_text(body["content"])
+    return serialize(body["content"])
 
 
 def validate_decision_payload(body):
@@ -175,6 +175,8 @@ class Skill:
     def_version: str
     content: str
     drafted_by: str
+    kind: str = "skills"
+    supersedes_id: str | None = None
     version: int = 1
     status: str = "draft"
     content_sha256: str | None = None
@@ -187,7 +189,7 @@ class Skill:
     def projection(self, request_id):
         return {
             "id": self.id,
-            "kind": "skills",
+            "kind": self.kind,
             "scope": scope_json(self.scope),
             "code": self.code,
             "namespace": self.namespace,
@@ -197,7 +199,7 @@ class Skill:
             "content_sha256": self.content_sha256,
             "drafted_by": self.drafted_by,
             "approved_by": self.approved_by,
-            "supersedes_id": None,
+            "supersedes_id": self.supersedes_id,
             "version": self.version,
             "meta": {
                 "privacy_level": "L2",

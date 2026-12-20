@@ -94,6 +94,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
             for name, role in (
                 ("trainer", Role.TRAINER), ("reviewer", Role.EXPERT_APPROVER),
                 ("other-reviewer", Role.EXPERT_APPROVER), ("manager", Role.TRAINING_MANAGER),
+                ("me", Role.ME_OFFICER),
             )
         }
         accounts = {(row.tenant_id, row.user_id): row for row in self.identities.values()}
@@ -134,7 +135,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
                 ("trainer", self.group_id, "trainer"), ("trainer", self.group_id, "reviewer"),
                 ("reviewer", self.group_id, "reviewer"),
                 ("other-reviewer", self.other_group_id, "reviewer"),
-                ("manager", self.group_id, "manager"),
+                ("manager", self.group_id, "manager"), ("me", self.group_id, "me"),
             )
         )
         self.trainer = self.sign_in("trainer")
@@ -426,6 +427,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             for name, role in (
                 ("trainer", Role.TRAINER), ("reviewer", Role.EXPERT_APPROVER),
                 ("other-reviewer", Role.EXPERT_APPROVER), ("manager", Role.TRAINING_MANAGER),
+                ("me", Role.ME_OFFICER),
             )
         }
         self.seed_canonical_duties()
@@ -450,6 +452,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             ("reviewer", Role.EXPERT_APPROVER, "reviewer", self.cohort_id),
             ("other-reviewer", Role.EXPERT_APPROVER, "reviewer", self.other_cohort_id),
             ("manager", Role.TRAINING_MANAGER, "manager", self.cohort_id),
+            ("me", Role.ME_OFFICER, "me", self.cohort_id),
         )
         self.role_assignments = {}
         with fixture.connect() as sql:
@@ -565,7 +568,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             self.assertEqual(sql.execute("""
                 SELECT catalogue_id, catalogue_version, status, code, label_en, label_ar,
                        decision_reference, active
-                FROM defs.definition_reason_code ORDER BY status
+                FROM defs.definition_reason_code WHERE catalogue_version = '1.0.0' ORDER BY status
             """).fetchall(), [
                 ("m15.skill_definition_decision", "1.0.0", "approved", approved_code,
                  "Meets the review requirements", "يستوفي متطلبات المراجعة",
@@ -660,7 +663,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         self.assertEqual(submitted["status"], "submitted")
         return headers["etag"]
 
-    def institutional_reviewer(self, purpose):
+    def institutional_reviewer(self, purpose, *, cohort_only=False):
         fixture = self.fixture
         capability = token_urlsafe(32)
         with fixture.connect() as sql:
@@ -672,7 +675,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                         tstzrange(clock_timestamp() - interval '2 minutes',
                                   clock_timestamp() + interval '20 minutes'), %s)
             """, (fixture.tenant, sha256(capability.encode()).digest(), fixture.requester,
-                  fixture.program, fixture.cohort, fixture.group, uuid4(), uuid4(),
+                  fixture.program, fixture.cohort, None if cohort_only else fixture.group, uuid4(), uuid4(),
                   sha256(b"Synthetic two-person institutional review evidence").digest(), purpose))
         return InstitutionalDelegationService(self.sessions.open_credential, capability)
 
@@ -740,6 +743,10 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         self.assertEqual((read_tag, detail["status"]), (etag, "submitted"))
         self.problem(403, "reauth_required", self.approve(path, reviewer, etag))
         reviewer = self.step_up(reviewer)
+        self.problem(404, "not_found", self.request(
+            "POST", path + "/reject", actor=reviewer, etag=etag, body=APPROVE_REASON,
+        ))
+        self.assertEqual(self.read(path, reviewer)[0], etag)
         sibling = self.create_group_draft(fixture.other_group, "L2-SIBLING-REVIEW")
         sibling_etag = self.submit_group_draft(sibling)
         self.problem(404, "not_found", self.request("GET", sibling, actor=reviewer))

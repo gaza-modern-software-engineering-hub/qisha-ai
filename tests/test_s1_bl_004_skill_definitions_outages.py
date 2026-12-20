@@ -82,6 +82,16 @@ class SkillDefinitionOutageTests(TestCase):
                         sql.commit.assert_not_called()
                         self.assertEqual(transaction.__exit__.call_args.args[0], error)
 
+    def test_proof_resolution_failure_is_sanitized_before_opening_the_database(self):
+        open_application = Mock()
+        with patch("qisha.modules.m02.postgres_authority.request_context",
+                   side_effect=OSError("Synthetic proof resolution diagnostic")):
+            status, _, problem = self.request(self.make_handler(open_application), "POST", "en")
+        self.assertEqual(status, 503)
+        self.assertEqual(problem["code"], "unavailable")
+        self.assertNotIn("Synthetic proof resolution diagnostic", repr(problem))
+        open_application.assert_not_called()
+
     def test_cancellation_and_unrelated_errors_propagate(self):
         for error in (CancelledError, AsyncCancelledError, RuntimeError):
             with self.subTest(error=error):
