@@ -1,6 +1,7 @@
 """WSGI API-AU-01/02/04 read-only."""
 import json
 import re
+from urllib.parse import parse_qs
 
 from .audit_read import ReviewError
 
@@ -23,8 +24,8 @@ def create_audit_app(service, *, resolve_principal):
                                {"error": {"code": "method_not_allowed"}})
             if path == "/api/v1/audit-events":
                 qs = environ.get("QUERY_STRING", "")
-                params = dict(p.split("=", 1) for p in qs.split("&")
-                              if "=" in p)
+                params = {k: v[0] for k, v in
+                          parse_qs(qs, keep_blank_values=True).items()}
                 return respond(sr, "200 OK", {"items":
                     service.list_events(
                         principal,

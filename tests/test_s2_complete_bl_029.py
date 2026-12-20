@@ -92,6 +92,32 @@ class AuditReadTests(unittest.TestCase):
         self.assertEqual(items[0]["resource_ref"], "batch-1")
         self.assertTrue(svc.chain_status(OA)["valid"])
 
+    def test_http_encoded_time_filter(self):
+        from qisha.modules.m12.audit_http import create_audit_app
+        events = [dict(EVENTS[0],
+                       occurred_at="2026-12-20T12:30:00Z")]
+        svc = AuditReadService(events,
+                               permit=lambda p, r, a, s: True)
+        app = create_audit_app(svc,
+                               resolve_principal=lambda e: OA)
+        captured = {}
+        body = app({"REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/api/v1/audit-events",
+                    "QUERY_STRING":
+                    "from=2026-12-20T12%3A00%3A00Z&"
+                    "to=2026-12-20T12%3A59%3A00Z"},
+                   lambda s, h: captured.update(status=s))
+        import json as _j
+        items = _j.loads(b"".join(body))["items"]
+        self.assertEqual(len(items), 1)
+        for qs in ("to=garbage", "to="):
+            body = app({"REQUEST_METHOD": "GET",
+                        "PATH_INFO": "/api/v1/audit-events",
+                        "QUERY_STRING": qs},
+                       lambda s, h: captured.update(status=s))
+            self.assertTrue(
+                captured["status"].startswith("422"), qs)
+
     def test_chain_status_oa_only(self):
         svc = make()
         status = svc.chain_status(OA)

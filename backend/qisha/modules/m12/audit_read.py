@@ -17,6 +17,32 @@ SAFE_FIELDS = ("id", "tenant_id", "cohort_id", "action",
                "occurred_at", "chain_seq", "event_hash")
 
 
+def _parse_time(value):
+    from datetime import datetime, timezone
+    try:
+        parsed = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _time_at_least(value, bound):
+    parsed, limit = _parse_time(value), _parse_time(bound)
+    if limit is None:
+        raise ReviewError(422, "validation_failed")
+    return parsed is not None and parsed >= limit
+
+
+def _time_at_most(value, bound):
+    parsed, limit = _parse_time(value), _parse_time(bound)
+    if limit is None:
+        raise ReviewError(422, "validation_failed")
+    return parsed is not None and parsed <= limit
+
+
 class AuditReadService:
     def __init__(self, events, *, permit):
         self._events = events
@@ -51,6 +77,9 @@ class AuditReadService:
                     resource_ref=None, action=None,
                     from_time=None, to_time=None):
         self._check(principal)
+        for bound in (from_time, to_time):
+            if bound is not None and _parse_time(bound) is None:
+                raise ReviewError(422, "validation_failed")
         out = []
         for event in sorted(
                 self._events,
@@ -65,9 +94,11 @@ class AuditReadService:
             if resource_ref and (event.get("resource_ref")
                     or event.get("resource_id")) != resource_ref:
                 continue
-            if from_time and str(event.get("occurred_at")) < from_time:
+            if from_time and not _time_at_least(
+                    event.get("occurred_at"), from_time):
                 continue
-            if to_time and str(event.get("occurred_at")) > to_time:
+            if to_time and not _time_at_most(
+                    event.get("occurred_at"), to_time):
                 continue
             row = {k: event.get(k) for k in SAFE_FIELDS}
             row["resource_ref"] = row["resource_ref"] or \
