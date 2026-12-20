@@ -59,13 +59,13 @@ class Bl009PostgresTests(unittest.TestCase):
                 "INSERT INTO decision.recommendation "
                 "(tenant_id,id,cohort_id,rule_id,run_id,draft_sha256,"
                 "evidence,state,review_cycle) VALUES "
-                "(%s,'rec-accept','c1',%s,'run1',%s,'{}',"
+                "(%s,'rec-accept','b0900000-0000-4000-8000-000000000099',%s,'run1',%s,'{}',"
                 "'accepted',1)",
                 (TENANT, rule_id, "b" * 64))
             cur.execute("SET session_replication_role = origin")
         conn = psycopg.connect(dsn("qisha_app"))
         conn.execute("SELECT app.bind_session('bl009-session')")
-        cohort = str(uuid.uuid4())
+        cohort = "b0900000-0000-4000-8000-000000000099"
         insert = (
             "INSERT INTO decision.corrective_action "
             "(tenant_id,cohort_id,review_id,review_decision,owner_id,"
@@ -94,6 +94,11 @@ class Bl009PostgresTests(unittest.TestCase):
             "SET state='in_progress',version=2 WHERE id=%s",
             (action_id,))
         conn.commit()
+        conn.execute("SELECT app.bind_session('bl009-session')")
+        with self.assertRaises(psycopg.Error):
+            conn.execute(insert, (TENANT, str(uuid.uuid4()),
+                                  accept_id, "accept", OWNER))
+        conn.rollback()
         # Historical accept superseded by cycle-2 rejection.
         with admin.cursor() as cur:
             cur.execute("SET session_replication_role = replica")

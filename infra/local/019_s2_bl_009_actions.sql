@@ -107,6 +107,7 @@ BEGIN
            AND r.decision = NEW.review_decision
            AND r.decision IN ('accept', 'modify')
            AND r.review_cycle = rec.review_cycle
+           AND rec.cohort_id = NEW.cohort_id::text
            AND ((r.decision = 'accept' AND rec.state = 'accepted')
                 OR (r.decision = 'modify'
                     AND rec.state = 'modified'))) THEN
