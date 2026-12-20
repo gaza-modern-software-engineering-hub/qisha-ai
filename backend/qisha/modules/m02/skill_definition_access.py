@@ -75,7 +75,7 @@ class SkillDefinitionAccess:
         )
 
     def fault(self, actor, *, scope, definition_id, state, drafter, action, now,
-              after_approval=False, kind="skills"):
+              after_approval=False, kind="skills", review_operation="detail"):
         if not self.current(actor):
             return "unauthenticated"
         if not isinstance(scope, tuple) or len(scope) != 3 or not scope[0]:
@@ -85,7 +85,7 @@ class SkillDefinitionAccess:
             author = policy.Role.ME_OFFICER if kind == "attempt-policies" else policy.Role.TRAINER
             if actor.active_role is not author:
                 return "forbidden"
-        if action is policy.Action.APPROVE and (not drafter or kind == "attempt-policies"):
+        if action is policy.Action.APPROVE and not drafter:
             return "forbidden"
         # Trainee name-only reads require their own program and projection binding.
         staff_access = _STAFF_ACCESS.get(actor.active_role)
@@ -93,35 +93,36 @@ class SkillDefinitionAccess:
             return "not_found" if action is policy.Action.READ else "forbidden"
         duty, definition_projection = staff_access
         resource = self._resource(actor, scope, definition_id, state, drafter, kind)
-        if (
-            resource.resource_type == "R07"
-            and actor.active_role is policy.Role.EXPERT_APPROVER
-            and resource.group_id is not None
-            and kind != "skills"
-            and action in (policy.Action.READ, policy.Action.APPROVE)
-        ):
-            return "not_found"
         group_review = (
-            self._group_review_authority is not None
-            and resource.resource_type == "R07"
+            resource.resource_type == "R07"
             and actor.active_role is policy.Role.EXPERT_APPROVER
             and resource.group_id is not None
             and action in (policy.Action.READ, policy.Action.APPROVE)
         )
+        attempt_review = kind == "attempt-policies" and action is policy.Action.APPROVE
+        institutional_review = attempt_review or (group_review and self._group_review_authority is not None)
         authority_current = None
-        if group_review:
-            def authority_current(principal, target, _as_of):
-                return self._group_review_authority(principal, target, after_approval)
-
         purpose = kind if resource.resource_type == "R08" else "skill_definition"
+        if institutional_review:
+            if (self._group_review_authority is None
+                    or (action is policy.Action.READ and review_operation != "detail")
+                    or (action is policy.Action.APPROVE and review_operation not in ("approve", "reject", "retire"))):
+                return "not_found"
+
+            def authority_current(principal, target, _as_of):
+                return self._group_review_authority(principal, target, kind, review_operation, after_approval)
+
+            purpose = ("attempt_policy_review" if attempt_review else
+                       "skill_definition_group_retire" if review_operation == "retire"
+                       else "skill_definition_group_review")
         result = policy.authorize(
             principal=actor,
             resource=resource,
             action=action,
-            purpose="skill_definition_group_review" if group_review else purpose,
+            purpose=purpose,
             as_of=now,
             features=_FEATURES,
-            assignments=(self._assignments if not group_review
+            assignments=(self._assignments if not institutional_review
                          and self._sessions.role_covers(actor, scope) else None),
             assignment_duty=duty,
             grant=None,
@@ -172,11 +173,11 @@ class SkillDefinitionAccess:
         return "forbidden"
 
     def publication_failure(self, actor, *, scope, definition_id, state, drafter, action, now,
-                            after_approval=False, kind="skills"):
+                            after_approval=False, kind="skills", review_operation="detail"):
         """Revalidate session, role scope, assignment, drafter, and step-up before publishing."""
         return self.fault(
             actor, scope=scope, definition_id=definition_id, state=state,
-            drafter=drafter, action=action, now=now, after_approval=after_approval, kind=kind,
+            drafter=drafter, action=action, now=now, after_approval=after_approval, kind=kind, review_operation=review_operation,
         )
 
 
@@ -191,7 +192,7 @@ class CanonicalSkillDefinitionAccess(SkillDefinitionAccess):
         )
         super().__init__(self._authority, self._authority, record_event)
 
-    def _group_review_authority(self, actor, resource, after_approval):
+    def _group_review_authority(self, actor, resource, kind, operation, after_approval):
         from psycopg.rows import tuple_row
 
         with self._authority.sql(actor.session_id) as sql:
@@ -199,9 +200,9 @@ class CanonicalSkillDefinitionAccess(SkillDefinitionAccess):
                 return False
             with sql.cursor(row_factory=tuple_row) as cursor:
                 row = cursor.execute(
-                    "SELECT app.m04_group_review_current(%s, %s, %s, %s, %s, %s)",
+                    "SELECT app.m04_definition_review_current(%s, %s, %s, %s, %s, %s, %s, %s)",
                     (actor.session_id, resource.program_id, resource.cohort_id,
-                     resource.group_id, resource.resource_id, after_approval),
+                     resource.group_id, resource.resource_id, kind, operation, after_approval),
                 ).fetchone()
         return row == (True,)
 

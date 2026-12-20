@@ -234,17 +234,17 @@ class _DefinitionsHandler:
     def _append_audit(self, event):
         return self._record_audit(event) is not False
 
-    def _record_write(self, event, actor, skill, action):
+    def _record_write(self, event, actor, skill, action, *, review_operation="detail"):
         if not self._append_audit(event):
             return False
-        self._check_publication(actor, skill, action)
+        self._check_publication(actor, skill, action, review_operation=review_operation)
         return True
 
-    def _check_publication(self, actor, skill, action, *, after_approval=False):
+    def _check_publication(self, actor, skill, action, *, after_approval=False, review_operation="detail"):
         fault = self._access.publication_failure(
             actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=action, now=self._clock(),
-            after_approval=after_approval,
+            after_approval=after_approval, review_operation=review_operation,
         )
         if fault == "unavailable":
             raise _StoreUnavailable
@@ -306,6 +306,7 @@ class _DefinitionsHandler:
                         fault = self._access.fault(
                             actor, kind=row.kind, scope=row.scope, definition_id=row.id,
                             state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
+                            review_operation="snapshot",
                         )
                         if fault:
                             raise Rejected("unavailable" if fault == "unavailable" else "not_found")
@@ -365,7 +366,7 @@ class _DefinitionsHandler:
                 continue
             fault = self._access.fault(
                 actor, kind=kind, scope=row.scope, definition_id=row.id, state=row.status,
-                drafter=row.drafted_by, action="R", now=self._clock(),
+                drafter=row.drafted_by, action="R", now=self._clock(), review_operation="list",
             )
             if fault == "unavailable":
                 return _problem(fault, headers, request_id)
@@ -520,10 +521,6 @@ class _DefinitionsHandler:
         if skill is None or skill.kind != kind or (actor.tenant_id, *skill.scope) not in self._scopes:
             return _problem("not_found", headers, request_id)
 
-        if (skill.scope[2] is not None and self._access.resource_type(kind) == "R07"
-                and subpath in ("reject", "retire")):
-            return _problem("not_found", headers, request_id)
-
         if subpath == "new-version" and method == "POST":
             if body is not None or query:
                 return _problem("malformed_request", headers, request_id)
@@ -542,13 +539,20 @@ class _DefinitionsHandler:
             return self._handle_collection(method, query, headers, successor, actor, request_id, kind, skill)
 
         now = self._clock()
+        decision = method == "POST" and subpath in ("approve", "reject", "retire")
+        # Skill D-06 preserves the D-03 visibility check under its shared legacy grant.
+        decision_visibility = decision and (
+            kind in ("instruments", "attempt-policies")
+            or (skill.scope[2] is not None and (kind != "skills" or subpath != "approve"))
+        )
+        visibility_operation = subpath if decision_visibility or not decision else "detail"
         visibility = self._access.fault(
             actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=(
-                "A" if kind in ("instruments", "attempt-policies") and subpath in ("approve", "reject", "retire")
+                "A" if decision_visibility
                 else "U" if kind == "instruments" and (subpath == "submit" or method == "PATCH")
                 else "R"
-            ), now=now,
+            ), now=now, review_operation=visibility_operation or "detail",
         )
         if visibility:
             if visibility in ("reauth_required", "separation_of_duties", "definition_immutable",
@@ -598,7 +602,7 @@ class _DefinitionsHandler:
             now = self._clock()
             fault = self._access.fault(
                 actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=now,
+                drafter=skill.drafted_by, action=action, now=now, review_operation=subpath,
             )
             if action == "U" and fault in ("definition_immutable", "state_conflict"):
                 # Authorize role/scope/drafter before exposing precondition or state errors.
@@ -670,7 +674,7 @@ class _DefinitionsHandler:
 
             pub_fault = self._access.publication_failure(
                 actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=self._clock(),
+                drafter=skill.drafted_by, action=action, now=self._clock(), review_operation=subpath,
             )
             if pub_fault:
                 return _problem(pub_fault, headers, request_id)
@@ -697,13 +701,13 @@ class _DefinitionsHandler:
             )
             post_fault = self._access.publication_failure(
                 actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=self._clock(),
+                drafter=skill.drafted_by, action=action, now=self._clock(), review_operation=subpath,
             )
             if post_fault:
                 return self._deny(post_fault, actor, self._clock(), action, headers, request_id, skill=skill)
             result = self._store.update(
                 skill, updated, event,
-                lambda item: self._record_write(item, actor, skill, action),
+                lambda item: self._record_write(item, actor, skill, action, review_operation=subpath),
                 reason_note=reason_note,
             )
             if result == "unavailable":
@@ -712,7 +716,7 @@ class _DefinitionsHandler:
                 return self._deny(
                     "precondition_failed", actor, now, action, headers, request_id, skill=skill,
                 )
-            self._check_publication(actor, skill, action, after_approval=updated.status == "approved")
+            self._check_publication(actor, skill, action, after_approval=action == "A", review_operation=subpath)
             return _json(200, updated.projection(request_id), etag=updated.etag)
 
 

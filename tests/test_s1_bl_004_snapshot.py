@@ -1,7 +1,7 @@
 """SYNTHETIC L2 definition lifecycle, approved snapshot and catalogue boundaries."""
 
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from os import getenv
 import unittest
 from uuid import uuid4
@@ -91,6 +91,7 @@ class SnapshotTests(unittest.TestCase):
 
 class LifecycleTests(unittest.TestCase):
     fixture = contracts.SkillDefinitionHTTPContracts
+    wrong_catalogue = (503, "unavailable")
 
     def setUp(self):
         self.client = self.fixture()
@@ -141,7 +142,7 @@ class LifecycleTests(unittest.TestCase):
                 ))
                 self.assertEqual(row["kind"], kind)
                 self.assertEqual(row["content"], content)
-                client.problem(503, "unavailable", client.request(
+                client.problem(*self.wrong_catalogue, client.request(
                     "POST", path + "/" + row["id"] + "/submit", actor=author,
                     etag=headers["etag"], body=contracts.SUBMIT_REASON,
                 ))
@@ -153,7 +154,7 @@ class LifecycleTests(unittest.TestCase):
             "POST", path, actor=client.trainer, key=str(uuid4()),
             body=dict(client.draft_body, code=str(uuid4()), content=instrument()),
         ))
-        client.problem(503, "unavailable", client.request(
+        client.problem(*self.wrong_catalogue, client.request(
             "POST", path + "/" + row["id"] + "/submit", actor=client.trainer,
             etag=headers["etag"], body=contracts.SUBMIT_REASON,
         ))
@@ -162,7 +163,135 @@ class LifecycleTests(unittest.TestCase):
 @unittest.skipUnless(getenv("QISHA_BL004_POSTGRES") == "1", "requires Skills PostgreSQL")
 class DatabaseLifecycleTests(LifecycleTests):
     fixture = contracts.PostgresSkillDefinitionHTTPContracts
+    wrong_catalogue = (422, "validation_failed")
 
     @classmethod
     def setUpClass(cls):
         cls.fixture.setUpClass()
+
+    def draft_and_submit(self, kind, content, author=None, scope=None):
+        client = self.client
+        author = author or client.trainer
+        path = support.SKILLS.replace("skills", kind)
+        body = dict(client.draft_body, code=str(uuid4()), content=content)
+        if scope is not None:
+            body["scope"] = scope
+        headers, draft = client.expect(201, client.request(
+            "POST", path, actor=author, key=str(uuid4()), body=body,
+        ))
+        path += "/" + draft["id"]
+        reason = contracts.SUBMIT_REASON if kind == "skills" else {
+            "reason": {"code": "definition_ready_for_review"},
+        }
+        headers, _ = client.expect(200, client.request(
+            "POST", path + "/submit", actor=author, etag=headers["etag"], body=reason,
+        ))
+        return path, headers["etag"], draft["id"]
+
+    def decide(self, path, operation, actor, tag, code="definition_meets_review_requirements", **reason):
+        return self.client.request(
+            "POST", path + "/" + operation, actor=actor, etag=tag, body={"reason": {"code": code, **reason}},
+        )
+
+    def grant(self, kind, operation, *, group):
+        client = self.client
+        now = datetime.now(UTC)
+        authority = client.institutional_reviewer(f"m04:{kind}:{operation}", cohort_only=group is None)
+        arguments = {
+            "issuance_key": uuid4(), "expert": client.identities["reviewer"].user_id,
+            "program": client.program_id, "cohort": client.cohort_id, "group": group,
+            "valid_from": now - timedelta(seconds=10), "valid_until": now + timedelta(minutes=4),
+        }
+        self.assertIsNone(authority.issue_definition_review(kind=kind, operation="unlisted", **arguments))
+        delegation = authority.issue_definition_review(kind=kind, operation=operation, **arguments)
+        self.assertIsNotNone(delegation)
+        return authority, delegation
+
+    def test_approved_import_snapshot_and_attempt_reviewer_fence(self):
+        client = self.client
+        expert = client.step_up(client.reviewer)
+        me = client.sign_in("me")
+        tool = instrument()
+        skill_path, tag, skill = self.draft_and_submit("skills", support.DRAFT["content"])
+        client.expect(200, client.approve(skill_path, expert, tag))
+        tool_path, tag, instrument_id = self.draft_and_submit("instruments", tool)
+        client.expect(200, self.decide(tool_path, "approve", expert, tag))
+        refs = {"skill_version_id": skill, "instrument_version_id": instrument_id}
+        map_path, tag, mapping = self.draft_and_submit("skill-maps", dict(
+            refs, coverage_threshold=100, items=[{
+                "item_version_id": tool["items"][0]["item_version_id"], "weight": "1.25",
+            }],
+        ))
+        client.expect(200, self.decide(map_path, "approve", expert, tag))
+        target_body = dict(refs, map_version_id=mapping, value=80,
+                           valid_from="2030-01-01", valid_until="2030-02-01")
+        target_path, tag, target = self.draft_and_submit("targets", target_body)
+        client.expect(200, self.decide(target_path, "approve", expert, tag))
+
+        attempt_path, tag, policy = self.draft_and_submit(
+            "attempt-policies", {"instrument_version_id": instrument_id, "selection_rule": "first_valid"}, me,
+        )
+        request = lambda actor: self.decide(attempt_path, "approve", actor, tag, note="Independent review recorded.")
+        client.problem(404, "not_found", request(expert))
+        authority, delegation = self.grant("attempt-policies", "approve", group=None)
+        self.assertTrue(authority.withdraw_definition_review(
+            delegation, kind="attempt-policies", operation="approve",
+        ))
+        client.problem(404, "not_found", request(expert))
+        _, delegation = self.grant("attempt-policies", "approve", group=None)
+        # Step-up rotates the proof. Exercise a current, unstepped session separately.
+        client.problem(401, "unauthenticated", request(client.reviewer))
+        unstepped = client.sign_in("reviewer")
+        client.problem(403, "reauth_required", request(unstepped))
+        expert = client.step_up(unstepped)
+        client.problem(422, "validation_failed", self.decide(
+            attempt_path, "approve", expert, tag, code="definition_ready_for_review",
+        ))
+        _, approved = client.expect(200, request(expert))
+        handler = client.make_handler()
+        headers = {"Cookie": f"__Host-qisha_session={me.identifier}"}
+        result = handler.import_snapshot(headers, target, policy, date(2030, 1, 10))
+        self.assertEqual({kind: row["id"] for kind, row in result.items()}, {
+            "skills": skill, "instruments": instrument_id, "skill-maps": mapping,
+            "targets": target, "attempt-policies": policy,
+        })
+        self.assertEqual(result["attempt-policies"]["sha256"], approved["content_sha256"])
+        with self.assertRaises(Rejected):
+            handler.import_snapshot(headers, target, policy, date(2030, 2, 1))
+        with client.fixture.connect() as sql:
+            audit = sql.execute("""
+                SELECT event.versions, event.resource_type, note.note
+                FROM defs.definition_approval AS approval JOIN audit.audit_event AS event
+                    ON (approval.tenant_id, approval.audit_ref) = (event.tenant_id, event.id)
+                JOIN defs.definition_justification AS note
+                    ON (event.tenant_id, event.id) = (note.tenant_id, note.audit_ref)
+                WHERE (approval.tenant_id, approval.artifact_id) = (%s, %s)
+            """, (client.tenant_id, policy)).fetchall()
+        self.assertEqual(audit, [([
+            f"m04:attempt-policies:approve:{delegation}", "m15.skill_definition_decision:1.1.0",
+        ], "R08", "Independent review recorded.")])
+
+    def test_group_reason_and_operation_remain_purpose_bound(self):
+        client = self.client
+        group = client.fixture.group
+        client.add_group_role("trainer", contracts.Role.TRAINER, group)
+        client.trainer = client.sign_in("trainer")
+        client.add_group_role("reviewer", contracts.Role.EXPERT_APPROVER, group)
+        expert = client.step_up(client.sign_in("reviewer"))
+        scope = dict(client.scope, group_id=str(group))
+        path, tag, definition = self.draft_and_submit("skills", support.DRAFT["content"], scope=scope)
+        reject = "definition_requires_revision"
+        client.problem(404, "not_found", self.decide(path, "reject", expert, tag, code=reject))
+        _, delegation = self.grant("skills", "reject", group=group)
+        client.problem(404, "not_found", client.request("GET", path, actor=expert))
+        client.problem(404, "not_found", client.approve(path, expert, tag))
+        _, rejected = client.expect(200, self.decide(path, "reject", expert, tag, code=reject))
+        self.assertEqual(rejected["status"], "rejected")
+        with client.fixture.connect() as sql:
+            events = sql.execute("""
+                SELECT versions, reason_code FROM audit.audit_event
+                WHERE tenant_id = %s AND resource_id = %s AND event_type = 'definition.rejected'
+            """, (client.tenant_id, definition)).fetchall()
+        self.assertEqual(events, [([
+            f"m04:skills:reject:{delegation}", "m15.skill_definition_decision:1.1.0",
+        ], reject)])

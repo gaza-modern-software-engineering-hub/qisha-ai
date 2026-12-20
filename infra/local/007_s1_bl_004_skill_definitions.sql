@@ -83,7 +83,7 @@ CREATE TABLE defs.definition_justification (
 -- Deployment-wide M15 catalogue released by the Product Owner for S1-BL-004 Batch 1.
 CREATE TABLE defs.definition_reason_code (
     catalogue_id text NOT NULL CHECK (catalogue_id = 'm15.skill_definition_decision'),
-    catalogue_version text NOT NULL CHECK (catalogue_version = '1.0.0'),
+    catalogue_version text NOT NULL CHECK (catalogue_version IN ('1.0.0', '1.1.0')),
     kind text NOT NULL DEFAULT 'skills' CHECK (kind IN ('skills', 'instruments', 'skill-maps', 'targets', 'attempt-policies')),
     status text NOT NULL CHECK (status IN ('submitted', 'approved', 'rejected', 'retired')),
     code text NOT NULL CHECK (code COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'),
@@ -101,6 +101,24 @@ INSERT INTO defs.definition_reason_code (
      'Ready for review', 'جاهز للمراجعة', 'PR29-PO-functional-approval', true),
     ('m15.skill_definition_decision', '1.0.0', 'approved', 'skill_meets_review_requirements',
      'Meets the review requirements', 'يستوفي متطلبات المراجعة', 'PR29-PO-functional-approval', true);
+
+-- Release 1.1.0 is the approved PR #30 slice of the consolidated catalogue.
+INSERT INTO defs.definition_reason_code (
+    catalogue_id, catalogue_version, kind, status, code, label_en, label_ar, decision_reference, active
+)
+SELECT 'm15.skill_definition_decision', '1.1.0', kind, status, code, label_en, label_ar,
+       'PR30-PO-functional-approval', true
+FROM (VALUES
+    ('submitted', 'definition_ready_for_review', 'Ready for review', 'جاهز للمراجعة',
+        ARRAY['instruments','skill-maps','targets','attempt-policies']),
+    ('approved', 'definition_meets_review_requirements', 'Meets review requirements', 'يستوفي متطلبات المراجعة',
+        ARRAY['instruments','skill-maps','targets','attempt-policies']),
+    ('rejected', 'definition_requires_revision', 'Requires revision', 'يتطلب المراجعة والتعديل',
+        ARRAY['skills','instruments','skill-maps','targets']),
+    ('retired', 'definition_no_longer_in_use', 'No longer in use', 'لم يعد قيد الاستخدام',
+        ARRAY['skills','instruments','skill-maps','targets'])
+) AS entries(status, code, label_en, label_ar, kinds)
+CROSS JOIN LATERAL unnest(kinds) AS names(kind);
 
 CREATE TABLE defs.definition_approval (
     tenant_id uuid NOT NULL,
@@ -189,6 +207,17 @@ CREATE TRIGGER skill_definition_version_guard
     BEFORE INSERT OR UPDATE OR DELETE ON defs.skill_version
     FOR EACH ROW EXECUTE FUNCTION app.guard_skill_definition_version();
 
+CREATE FUNCTION defs.review_purpose(kind text, operation text, exact_group uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT CASE
+        WHEN exact_group IS NOT NULL AND kind = 'skills' AND operation IN ('detail','approve')
+            THEN 'r07_skill_group_review'
+        WHEN (exact_group IS NOT NULL OR kind = 'attempt-policies')
+             AND int001_private.definition_review_purpose('m04:' || kind || ':' || operation)
+            THEN 'm04:' || kind || ':' || operation
+    END;
+$$;
+
 CREATE FUNCTION app.require_skill_definition_approval() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
 AS $$
@@ -212,12 +241,11 @@ BEGIN
           AND event.before_reference = NEW.id::text || ':' || (NEW.version - 1)::text
           AND event.after_reference = NEW.id::text || ':' || NEW.version::text
           AND event.coi_result = 'independent'
-          AND CASE WHEN NEW.group_id IS NULL OR NEW.kind IN ('instruments', 'attempt-policies')
-              THEN cardinality(event.versions) = 0
-              ELSE int001_private.r07_group_review_matches(
+          AND (defs.review_purpose(NEW.kind, 'approve', NEW.group_id) IS NULL
+              OR int001_private.definition_review_matches(
                   NEW.tenant_id,NEW.program_id,NEW.cohort_id,NEW.group_id,NEW.approved_by,
-                  NEW.drafted_by,event.occurred_at,event.versions
-              ) END
+                  NEW.drafted_by,event.occurred_at,event.versions,defs.review_purpose(NEW.kind, 'approve', NEW.group_id)
+              ))
     ) THEN
         RAISE EXCEPTION 'Approved skill version requires its immutable approval record'
             USING ERRCODE = '23514';
@@ -292,55 +320,62 @@ GRANT SELECT ON defs.skill_version, defs.definition_approval, defs.definition_re
 GRANT SELECT ON defs.definition_reason_code TO qisha_app;
 GRANT SELECT, INSERT ON audit.audit_event TO qisha_app;
 
-CREATE FUNCTION app.m04_group_review_current(
+CREATE FUNCTION app.m04_definition_review_current(
     p_session_proof text, p_program uuid, p_cohort uuid, p_group uuid,
-    p_skill_id uuid, p_after_approval boolean DEFAULT false
+    p_definition_id uuid, p_kind text, p_operation text, p_published boolean
 ) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record;
-DECLARE skill defs.skill_version;
+DECLARE definition defs.skill_version;
+DECLARE purpose text := defs.review_purpose(p_kind, p_operation, p_group);
 DECLARE grant_ref uuid;
+DECLARE result_status text := CASE p_operation WHEN 'approve' THEN 'approved'
+    WHEN 'reject' THEN 'rejected' WHEN 'retire' THEN 'retired' END;
+DECLARE audit_prefix text := CASE WHEN purpose = 'r07_skill_group_review' THEN 'r07_group_review'
+    ELSE purpose END;
 BEGIN
     SELECT * INTO actor FROM app.lock_int001_session(p_session_proof);
-    IF NOT FOUND OR actor.active_role <> 'ExpertApprover' OR p_after_approval IS NULL THEN
+    IF NOT FOUND OR actor.active_role <> 'ExpertApprover' OR p_published IS NULL OR purpose IS NULL THEN
         RETURN false;
     END IF;
-    SELECT * INTO skill FROM defs.skill_version AS s
-    WHERE (s.tenant_id,s.id,s.program_id,s.cohort_id,s.group_id)
-        = (actor.tenant_id,p_skill_id,p_program,p_cohort,p_group)
-      AND s.kind = 'skills';
+    SELECT * INTO definition FROM defs.skill_version AS s
+    WHERE (s.tenant_id,s.id,s.program_id,s.cohort_id,s.kind)
+        = (actor.tenant_id,p_definition_id,p_program,p_cohort,p_kind)
+      AND s.group_id IS NOT DISTINCT FROM p_group;
     IF NOT FOUND THEN RETURN false; END IF;
-    grant_ref := int001_private.r07_group_review_ref(actor.tenant_id,actor.user_id,actor.auth_epoch,actor.session_id,
-        p_program,p_cohort,p_group,skill.drafted_by);
+    grant_ref := int001_private.definition_review_ref(actor.tenant_id,actor.user_id,actor.auth_epoch,actor.session_id,
+        p_program,p_cohort,p_group,definition.drafted_by,purpose);
     IF grant_ref IS NULL THEN RETURN false; END IF;
-    IF NOT p_after_approval THEN RETURN skill.status = 'submitted'; END IF;
-    RETURN skill.status = 'approved' AND skill.approved_by = actor.user_id AND actor.fresh_step_up
-        AND EXISTS (
-            SELECT 1 FROM defs.definition_approval AS approval
-            JOIN audit.audit_event AS event ON (event.tenant_id,event.id)=(approval.tenant_id,approval.audit_ref)
-            WHERE (approval.tenant_id,approval.artifact_type,approval.artifact_id)=(actor.tenant_id,skill.kind,p_skill_id)
-              AND event.versions = ARRAY['r07_group_review:' || grant_ref::text]
-        );
+    IF NOT p_published THEN
+        RETURN definition.status = CASE WHEN p_operation = 'retire' THEN 'approved' ELSE 'submitted' END;
+    END IF;
+    RETURN definition.status = result_status AND actor.fresh_step_up AND EXISTS (
+        SELECT 1 FROM audit.audit_event AS event
+        WHERE event.tenant_id = actor.tenant_id AND event.resource_id = definition.id::text
+          AND event.event_type = 'definition.' || result_status AND event.action = 'A'
+          AND event.outcome = 'succeeded' AND event.actor_id = actor.user_id::text
+          AND event.after_reference = definition.id::text || ':' || definition.version::text
+          AND event.versions[1] = audit_prefix || ':' || grant_ref::text
+    );
 END;
 $$;
-REVOKE ALL ON FUNCTION app.m04_group_review_current(text,uuid,uuid,uuid,uuid,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.m04_group_review_current(text,uuid,uuid,uuid,uuid,boolean) TO qisha_app;
+REVOKE ALL ON FUNCTION app.m04_definition_review_current(text,uuid,uuid,uuid,uuid,text,text,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.m04_definition_review_current(text,uuid,uuid,uuid,uuid,text,text,boolean) TO qisha_app;
 
 CREATE FUNCTION defs.require_skill_authority(
     p_session_proof text, p_csrf_proof text, p_program_id uuid, p_cohort_id uuid,
-    p_group_id uuid, p_approve boolean, p_drafter uuid DEFAULT NULL, p_kind text DEFAULT 'skills'
+    p_group_id uuid, p_approve boolean, p_drafter uuid DEFAULT NULL, p_kind text DEFAULT 'skills', p_operation text DEFAULT NULL
 ) RETURNS TABLE (tenant_id uuid, user_id uuid, auth_epoch bigint, active_role text, grant_ref uuid)
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE actor record;
 DECLARE group_ref uuid;
-DECLARE exact_r07_review boolean := p_approve AND p_group_id IS NOT NULL
-    AND p_kind IN ('skills', 'skill-maps', 'targets');
+DECLARE review_purpose text := CASE WHEN p_approve THEN defs.review_purpose(p_kind,p_operation,p_group_id) END;
 BEGIN
     -- The canonical session lock shares the authority fence with revocation.
     SELECT * INTO actor FROM app.lock_int001_session(p_session_proof);
     IF NOT FOUND
         OR app.int001_csrf_valid(p_session_proof, p_csrf_proof) IS NOT TRUE
-        OR (p_approve AND p_kind = 'attempt-policies')
+        OR (p_approve AND p_kind = 'attempt-policies' AND review_purpose IS NULL)
         OR actor.active_role <> (CASE WHEN p_approve THEN 'ExpertApprover'
             WHEN p_kind = 'attempt-policies' THEN 'MEOfficer' ELSE 'Trainer' END)
         OR (p_approve AND actor.fresh_step_up IS NOT TRUE)
@@ -349,7 +384,7 @@ BEGIN
                 actor.tenant_id, actor.session_id, p_program_id, p_cohort_id, p_group_id
             )
         )
-        OR (NOT exact_r07_review AND NOT EXISTS (
+        OR (review_purpose IS NULL AND NOT EXISTS (
             SELECT 1 FROM app.int001_staff_assignments(p_session_proof) AS staff
             WHERE (staff.tenant_id, staff.user_id, staff.program_id)
                     = (actor.tenant_id, actor.user_id, p_program_id)
@@ -359,9 +394,9 @@ BEGIN
         )) THEN
         RAISE EXCEPTION 'Current skill definition authority is required' USING ERRCODE = '42501';
     END IF;
-    IF exact_r07_review THEN
-        group_ref := int001_private.r07_group_review_ref(actor.tenant_id,actor.user_id,actor.auth_epoch,actor.session_id,
-            p_program_id,p_cohort_id,p_group_id,p_drafter);
+    IF review_purpose IS NOT NULL THEN
+        group_ref := int001_private.definition_review_ref(actor.tenant_id,actor.user_id,actor.auth_epoch,actor.session_id,
+            p_program_id,p_cohort_id,p_group_id,p_drafter,review_purpose);
         IF group_ref IS NULL THEN
             RAISE EXCEPTION 'Current skill definition authority is required' USING ERRCODE = '42501';
         END IF;
@@ -553,7 +588,7 @@ CREATE FUNCTION audit.append_skill_transition(
     p_tenant_id uuid, p_actor_id uuid, p_actor_role text, p_skill_id uuid,
     p_previous_version integer, p_target_status text, p_reason_code text,
     p_justification_ref uuid, p_event_id text, p_request_id text, p_grant_ref uuid DEFAULT NULL,
-    p_kind text DEFAULT 'skills'
+    p_kind text DEFAULT 'skills', p_review_purpose text DEFAULT NULL, p_catalogue_version text DEFAULT NULL
 ) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -587,9 +622,12 @@ BEGIN
         'succeeded', p_reason_code, 'qisha-access-matrix-1.0.0', p_request_id,
         p_skill_id::text || ':' || p_previous_version::text,
         p_skill_id::text || ':' || (coalesce(p_previous_version, 0) + 1)::text,
-        CASE WHEN p_target_status = 'approved' THEN 'independent' END, p_justification_ref,
-        CASE WHEN p_grant_ref IS NULL THEN ARRAY[]::text[]
-             ELSE ARRAY['r07_group_review:' || p_grant_ref::text] END
+        CASE WHEN p_target_status IN ('approved','rejected','retired') THEN 'independent' END, p_justification_ref,
+        (CASE WHEN p_grant_ref IS NULL THEN ARRAY[]::text[]
+            ELSE ARRAY[(CASE WHEN p_review_purpose = 'r07_skill_group_review' THEN 'r07_group_review'
+                ELSE p_review_purpose END) || ':' || p_grant_ref::text] END)
+        || (CASE WHEN p_catalogue_version IS NULL OR p_catalogue_version = '1.0.0' THEN ARRAY[]::text[]
+            ELSE ARRAY['m15.skill_definition_decision:' || p_catalogue_version] END)
     );
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Skill transition audit was not persisted' USING ERRCODE = '23514';
@@ -688,6 +726,9 @@ DECLARE approval_hash text;
 DECLARE approver uuid;
 DECLARE justification_ref uuid;
 DECLARE reviewer boolean := p_target_status IN ('approved', 'rejected', 'retired');
+DECLARE operation text := CASE p_target_status WHEN 'approved' THEN 'approve'
+    WHEN 'rejected' THEN 'reject' WHEN 'retired' THEN 'retire' END;
+DECLARE catalogue_version text;
 BEGIN
     IF p_target_status IS NULL OR p_target_status NOT IN ('draft', 'submitted', 'approved', 'rejected', 'retired')
         OR (p_target_status = 'draft' AND p_reason_note IS NOT NULL) THEN
@@ -705,15 +746,9 @@ BEGIN
     IF NOT FOUND THEN
         RETURN 'conflict';
     END IF;
-    -- The recorded R07 delegation covers only D-06 on Batch 1 skills.
-    IF reviewer AND previous.group_id IS NOT NULL
-        AND previous.kind IN ('skills', 'skill-maps', 'targets')
-        AND (previous.kind <> 'skills' OR p_target_status <> 'approved') THEN
-        RAISE EXCEPTION 'Current skill definition authority is required' USING ERRCODE = '42501';
-    END IF;
     SELECT * INTO actor FROM defs.require_skill_authority(
         p_session_proof, p_csrf_proof, previous.program_id, previous.cohort_id,
-        previous.group_id, reviewer, previous.drafted_by, previous.kind
+        previous.group_id, reviewer, previous.drafted_by, previous.kind, operation
     );
     IF reviewer = (actor.user_id = previous.drafted_by) THEN
         RAISE EXCEPTION 'Invalid skill definition actor' USING ERRCODE = '42501';
@@ -725,7 +760,7 @@ BEGIN
     END IF;
 
     IF p_target_status <> 'draft' THEN
-        PERFORM 1 FROM defs.definition_reason_code AS entry
+        SELECT entry.catalogue_version INTO catalogue_version FROM defs.definition_reason_code AS entry
         WHERE (entry.kind, entry.status, entry.code) = (previous.kind, p_target_status, p_reason_code)
           AND entry.active
         FOR SHARE;
@@ -771,7 +806,8 @@ BEGIN
     END IF;
     PERFORM audit.append_skill_transition(
         actor.tenant_id, actor.user_id, actor.active_role, p_skill_id,
-        previous.version, p_target_status, p_reason_code, justification_ref, p_event_id, p_request_id, actor.grant_ref, previous.kind
+        previous.version, p_target_status, p_reason_code, justification_ref, p_event_id, p_request_id, actor.grant_ref, previous.kind,
+        defs.review_purpose(previous.kind, operation, previous.group_id), catalogue_version
     );
     IF p_target_status = 'approved' THEN
         INSERT INTO defs.definition_approval (
@@ -782,15 +818,16 @@ BEGIN
     END IF;
     PERFORM 1 FROM defs.require_skill_authority(
         p_session_proof, p_csrf_proof, previous.program_id, previous.cohort_id,
-        previous.group_id, reviewer, previous.drafted_by, previous.kind
+        previous.group_id, reviewer, previous.drafted_by, previous.kind, operation
     );
     RETURN 'saved';
 END;
 $$;
 
-REVOKE ALL ON FUNCTION defs.require_skill_authority(text, text, uuid, uuid, uuid, boolean, uuid, text),
+REVOKE ALL ON FUNCTION defs.require_skill_authority(text, text, uuid, uuid, uuid, boolean, uuid, text, text),
+    defs.review_purpose(text, text, uuid),
     defs.checked_skill_content(text),
-    audit.append_skill_transition(uuid, uuid, text, uuid, integer, text, text, uuid, text, text, uuid, text),
+    audit.append_skill_transition(uuid, uuid, text, uuid, integer, text, text, uuid, text, text, uuid, text, text, text),
     defs.checked_definition_content(text, text), defs.batch2_links_current(defs.skill_version)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION

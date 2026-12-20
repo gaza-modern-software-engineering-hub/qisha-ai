@@ -25,13 +25,14 @@ CREATE TABLE int001_private.institutional_capability (
                                       AND isfinite(lower(validity)) AND isfinite(upper(validity))),
     revoked_at timestamptz,
     purpose text NOT NULL DEFAULT 'r02_authority_review'
-        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')),
+        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')
+            OR int001_private.definition_review_purpose(purpose)),
     PRIMARY KEY (tenant_id,token_sha256),
     FOREIGN KEY (tenant_id,issuer_id) REFERENCES core.user_account(tenant_id,id),
     FOREIGN KEY (tenant_id,program_id,cohort_id) REFERENCES core.cohort(tenant_id,program_id,id),
     FOREIGN KEY (tenant_id,program_id,cohort_id,group_id) REFERENCES core.cohort_group(tenant_id,program_id,cohort_id,id),
     CHECK (operator_one<>operator_two AND issuer_id NOT IN (operator_one,operator_two)),
-    CHECK (purpose <> 'r07_skill_group_review' OR group_id IS NOT NULL)
+    CHECK (purpose IN ('r02_authority_review','m04:attempt-policies:approve') OR group_id IS NOT NULL)
 );
 ALTER TABLE int001_private.institutional_capability ENABLE ROW LEVEL SECURITY;
 ALTER TABLE int001_private.institutional_capability FORCE ROW LEVEL SECURITY;
@@ -44,7 +45,7 @@ ALTER TABLE gov.independent_delegation
     ADD COLUMN institutional_capability_sha256 bytea,
     ADD FOREIGN KEY (tenant_id, institutional_capability_sha256)
         REFERENCES int001_private.institutional_capability(tenant_id, token_sha256),
-    ADD CHECK (purpose <> 'r07_skill_group_review' OR institutional_capability_sha256 IS NOT NULL),
+    ADD CHECK (purpose = 'r02_authority_review' OR institutional_capability_sha256 IS NOT NULL),
     ADD FOREIGN KEY (tenant_id,program_id,cohort_id) REFERENCES core.cohort(tenant_id,program_id,id),
     ADD FOREIGN KEY (tenant_id,program_id,cohort_id,group_id) REFERENCES core.cohort_group(tenant_id,program_id,cohort_id,id),
     ADD CHECK (NOT covers_descendants OR (cohort_id IS NOT NULL AND group_id IS NULL AND institutional_evidence IS NOT NULL)),
@@ -58,7 +59,8 @@ CREATE TABLE int001_private.institutional_issuance_receipt (
     payload_sha256 bytea NOT NULL CHECK (octet_length(payload_sha256)=32),
     delegation_id uuid NOT NULL,
     purpose text NOT NULL DEFAULT 'r02_authority_review'
-        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')),
+        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')
+            OR int001_private.definition_review_purpose(purpose)),
     PRIMARY KEY (tenant_id,issuer_id,issuance_key,purpose),
     UNIQUE (tenant_id,delegation_id),
     FOREIGN KEY (tenant_id,issuer_id) REFERENCES core.user_account(tenant_id,id),
@@ -95,6 +97,7 @@ LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE tenant uuid := int001_private.lock_m01_tenant();
 DECLARE authority int001_private.institutional_capability;
 DECLARE checked_at timestamptz := clock_timestamp();
+DECLARE exact_scope boolean := grant_purpose <> 'r02_authority_review';
 DECLARE epoch bigint;
 DECLARE delegation gov.independent_delegation;
 DECLARE event_id uuid := gen_random_uuid();
@@ -116,15 +119,15 @@ BEGIN
         IF NOT FOUND OR delegation.purpose IS DISTINCT FROM grant_purpose
             OR delegation.institutional_evidence IS NULL OR delegation.revoked_at IS NOT NULL
             OR (delegation.program_id,delegation.cohort_id) IS DISTINCT FROM (authority.program_id,authority.cohort_id)
-            OR (authority.group_id IS NOT NULL AND authority.group_id IS DISTINCT FROM delegation.group_id)
-            OR (grant_purpose = 'r07_skill_group_review'
+            OR ((exact_scope OR authority.group_id IS NOT NULL) AND authority.group_id IS DISTINCT FROM delegation.group_id)
+            OR (exact_scope
                 AND delegation.expert_id IN (authority.issuer_id,authority.operator_one,authority.operator_two))
             THEN RETURN NULL; END IF;
         UPDATE gov.independent_delegation SET revoked_at=checked_at WHERE (tenant_id,id)=(tenant,target);
     ELSE
         IF expert IS NULL OR expert IN (authority.issuer_id,authority.operator_one,authority.operator_two)
             OR (program,cohort) IS DISTINCT FROM (authority.program_id,authority.cohort_id)
-            OR (authority.group_id IS NOT NULL AND authority.group_id IS DISTINCT FROM exact_group)
+            OR ((exact_scope OR authority.group_id IS NOT NULL) AND authority.group_id IS DISTINCT FROM exact_group)
             OR begins IS NULL OR ends IS NULL OR NOT isfinite(begins) OR NOT isfinite(ends)
             OR begins>checked_at OR ends<=checked_at OR ends<=begins
             OR NOT tstzrange(begins,ends) <@ authority.validity
@@ -152,15 +155,16 @@ BEGIN
             SELECT * INTO delegation FROM gov.independent_delegation AS d
                 WHERE (d.tenant_id,d.id)=(tenant,prior.delegation_id)
                   AND d.purpose=grant_purpose AND d.revoked_at IS NULL AND d.validity @> checked_at AND d.auth_epoch=epoch
-                  AND (grant_purpose <> 'r07_skill_group_review'
+                  AND (NOT exact_scope
                        OR d.institutional_capability_sha256 = authority.token_sha256);
             IF NOT FOUND THEN RETURN NULL; END IF;
             RETURN delegation.id;
         END IF;
-        IF grant_purpose = 'r07_skill_group_review' AND EXISTS (
+        IF exact_scope AND EXISTS (
             SELECT 1 FROM gov.independent_delegation AS d
-            WHERE (d.tenant_id,d.expert_id,d.program_id,d.cohort_id,d.group_id,d.auth_epoch,d.purpose)
-                  =(tenant,expert,program,cohort,exact_group,epoch,grant_purpose)
+            WHERE (d.tenant_id,d.expert_id,d.program_id,d.cohort_id,d.auth_epoch,d.purpose)
+                  =(tenant,expert,program,cohort,epoch,grant_purpose)
+              AND d.group_id IS NOT DISTINCT FROM exact_group
               AND d.revoked_at IS NULL AND d.validity && tstzrange(begins,ends)
         ) THEN RETURN NULL; END IF;
         target := gen_random_uuid();
@@ -168,8 +172,8 @@ BEGIN
             approval_ref,may_approve,may_revoke,program_id,cohort_id,group_id,covers_descendants,institutional_evidence,
             purpose,institutional_capability_sha256)
             VALUES(tenant,target,expert,authority.issuer_id,coalesce(exact_group,cohort),epoch,tstzrange(begins,ends),
-                event_id,approve,revoke,program,cohort,exact_group,exact_group IS NULL,authority.evidence_sha256,
-                grant_purpose,CASE WHEN grant_purpose = 'r07_skill_group_review' THEN authority.token_sha256 END);
+                event_id,approve,revoke,program,cohort,exact_group,NOT exact_scope AND exact_group IS NULL,authority.evidence_sha256,
+                grant_purpose,CASE WHEN exact_scope THEN authority.token_sha256 END);
         INSERT INTO int001_private.institutional_issuance_receipt
             VALUES(tenant,authority.issuer_id,operation_ref,payload_digest,target,grant_purpose);
     END IF;
@@ -200,22 +204,35 @@ GRANT EXECUTE ON FUNCTION app.int001_institutional_delegation(text,uuid,uuid,uui
 REVOKE ALL ON FUNCTION app.int001_r07_group_review(text,uuid,uuid,uuid,uuid,uuid,timestamptz,timestamptz,boolean,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.int001_r07_group_review(text,uuid,uuid,uuid,uuid,uuid,timestamptz,timestamptz,boolean,text) TO qisha_int001_m01;
 
+CREATE FUNCTION app.int001_definition_review(capability text, operation_ref uuid, expert uuid, program uuid,
+    cohort uuid, exact_group uuid, begins timestamptz, ends timestamptz, withdraw boolean,
+    reason text, purpose text) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT int001_private.institutional_delegation(capability,operation_ref,expert,program,cohort,exact_group,
+        begins,ends,true,false,withdraw,reason,purpose)
+    WHERE int001_private.definition_review_purpose(purpose);
+$$;
+REVOKE ALL ON FUNCTION app.int001_definition_review(text,uuid,uuid,uuid,uuid,uuid,timestamptz,timestamptz,boolean,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.int001_definition_review(text,uuid,uuid,uuid,uuid,uuid,timestamptz,timestamptz,boolean,text,text) TO qisha_int001_m01;
+
 -- Callers hold the same transaction fence used to authenticate the session.
-CREATE FUNCTION int001_private.r07_group_review_ref(
+CREATE FUNCTION int001_private.definition_review_ref(
     p_tenant uuid, p_reviewer uuid, p_epoch bigint, p_session uuid,
-    p_program uuid, p_cohort uuid, p_group uuid, p_drafter uuid
+    p_program uuid, p_cohort uuid, p_group uuid, p_drafter uuid, p_purpose text
 ) RETURNS uuid
 LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
     SELECT d.id FROM gov.independent_delegation AS d
     JOIN int001_private.institutional_capability AS c
         ON (c.tenant_id,c.token_sha256)=(d.tenant_id,d.institutional_capability_sha256)
     JOIN core.user_account AS issuer ON (issuer.tenant_id,issuer.id)=(d.tenant_id,d.delegated_by)
-    WHERE (d.tenant_id,d.expert_id,d.auth_epoch,d.program_id,d.cohort_id,d.group_id)
-        =(p_tenant,p_reviewer,p_epoch,p_program,p_cohort,p_group)
+    WHERE (d.tenant_id,d.expert_id,d.auth_epoch,d.program_id,d.cohort_id)
+        =(p_tenant,p_reviewer,p_epoch,p_program,p_cohort)
+      AND d.group_id IS NOT DISTINCT FROM p_group
       AND p_tenant = app.current_tenant()
-      AND d.purpose = 'r07_skill_group_review' AND d.revoked_at IS NULL AND d.validity @> clock_timestamp()
+      AND d.purpose = p_purpose AND d.revoked_at IS NULL AND d.validity @> clock_timestamp()
       AND c.purpose = d.purpose AND c.revoked_at IS NULL AND c.validity @> clock_timestamp()
-      AND (c.issuer_id,c.program_id,c.cohort_id,c.group_id)=(d.delegated_by,d.program_id,d.cohort_id,d.group_id)
+      AND (c.issuer_id,c.program_id,c.cohort_id)=(d.delegated_by,d.program_id,d.cohort_id)
+      AND c.group_id IS NOT DISTINCT FROM d.group_id
       AND c.evidence_sha256 = d.institutional_evidence AND issuer.active
       AND p_drafter NOT IN (d.expert_id,d.delegated_by)
       AND EXISTS (
@@ -230,23 +247,25 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
     ORDER BY d.id LIMIT 1;
 $$;
 
-CREATE FUNCTION int001_private.r07_group_review_matches(
+CREATE FUNCTION int001_private.definition_review_matches(
     p_tenant uuid, p_program uuid, p_cohort uuid, p_group uuid, p_reviewer uuid,
-    p_drafter uuid, p_occurred_at timestamptz, p_versions text[]
+    p_drafter uuid, p_occurred_at timestamptz, p_versions text[], p_purpose text
 ) RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT EXISTS (
         SELECT 1 FROM gov.independent_delegation AS d
-        WHERE (d.tenant_id,d.program_id,d.cohort_id,d.group_id,d.expert_id)
-            = (p_tenant,p_program,p_cohort,p_group,p_reviewer)
+        WHERE (d.tenant_id,d.program_id,d.cohort_id,d.expert_id)
+            = (p_tenant,p_program,p_cohort,p_reviewer)
+          AND d.group_id IS NOT DISTINCT FROM p_group
           AND p_tenant = app.current_tenant()
-          AND d.purpose = 'r07_skill_group_review'
+          AND d.purpose = p_purpose
           AND d.delegated_by <> p_drafter
           AND d.revoked_at IS NULL AND d.validity @> p_occurred_at
-          AND p_versions = ARRAY['r07_group_review:' || d.id::text]
+          AND p_versions[1] = (CASE WHEN p_purpose = 'r07_skill_group_review' THEN 'r07_group_review:'
+              ELSE p_purpose || ':' END) || d.id::text
     );
 $$;
-REVOKE ALL ON FUNCTION int001_private.r07_group_review_ref(uuid,uuid,bigint,uuid,uuid,uuid,uuid,uuid),
-    int001_private.r07_group_review_matches(uuid,uuid,uuid,uuid,uuid,uuid,timestamptz,text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION int001_private.definition_review_ref(uuid,uuid,bigint,uuid,uuid,uuid,uuid,uuid,text),
+    int001_private.definition_review_matches(uuid,uuid,uuid,uuid,uuid,uuid,timestamptz,text[],text) FROM PUBLIC;
 
 RESET ROLE;

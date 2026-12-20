@@ -568,7 +568,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             self.assertEqual(sql.execute("""
                 SELECT catalogue_id, catalogue_version, status, code, label_en, label_ar,
                        decision_reference, active
-                FROM defs.definition_reason_code ORDER BY status
+                FROM defs.definition_reason_code WHERE catalogue_version = '1.0.0' ORDER BY status
             """).fetchall(), [
                 ("m15.skill_definition_decision", "1.0.0", "approved", approved_code,
                  "Meets the review requirements", "يستوفي متطلبات المراجعة",
@@ -663,7 +663,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         self.assertEqual(submitted["status"], "submitted")
         return headers["etag"]
 
-    def institutional_reviewer(self, purpose):
+    def institutional_reviewer(self, purpose, *, cohort_only=False):
         fixture = self.fixture
         capability = token_urlsafe(32)
         with fixture.connect() as sql:
@@ -675,7 +675,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                         tstzrange(clock_timestamp() - interval '2 minutes',
                                   clock_timestamp() + interval '20 minutes'), %s)
             """, (fixture.tenant, sha256(capability.encode()).digest(), fixture.requester,
-                  fixture.program, fixture.cohort, fixture.group, uuid4(), uuid4(),
+                  fixture.program, fixture.cohort, None if cohort_only else fixture.group, uuid4(), uuid4(),
                   sha256(b"Synthetic two-person institutional review evidence").digest(), purpose))
         return InstitutionalDelegationService(self.sessions.open_credential, capability)
 
