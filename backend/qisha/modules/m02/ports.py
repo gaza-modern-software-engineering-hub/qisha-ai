@@ -58,6 +58,12 @@ def create_skill_definition_access(*, sessions, assignments, record_event):
     )
 
 
+def create_canonical_skill_definition_access(**bindings):
+    from .skill_definition_access import CanonicalSkillDefinitionAccess
+
+    return CanonicalSkillDefinitionAccess(**bindings)
+
+
 def postgres_current_session(sql, proof):
     """Resolve the actor for an existing PostgreSQL transaction."""
     from .postgres_authority import current_session
@@ -91,6 +97,12 @@ def create_postgres_teach_results_handler(**bindings):
     from .governance_postgres import PostgresTeachResultsHandler
 
     return PostgresTeachResultsHandler(**bindings)
+
+
+def bind_postgres_import_request(db, env, session_policy):
+    from .import_access import bind_postgres_import_request as bind
+
+    return bind(db, env, session_policy)
 
 
 def import_access(headers, sessions, assignments, clock, record_event,

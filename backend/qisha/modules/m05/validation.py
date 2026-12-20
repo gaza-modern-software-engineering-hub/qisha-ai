@@ -59,6 +59,8 @@ def validate_observation(row, *, eligible, instrument, occurrences, items, asses
     if status != "submitted":
         return reject("IMP-ROW-TYPE-INVALID")
     def rational(number):
+        if isinstance(number, str):
+            return Fraction(number)
         return Fraction(number.numerator, number.denominator)
     if not rational(bounds[0]) <= rational(score) <= rational(bounds[1]):
         return reject("EX-INVALID-RANGE")

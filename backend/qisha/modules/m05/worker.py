@@ -8,6 +8,8 @@ with Conflict and publishes nothing. A validation exception records the
 ``validation_failed`` state instead of wedging the batch in ``validating``.
 """
 from dataclasses import asdict
+from hashlib import sha256
+from json import dumps, loads
 from inspect import signature
 
 from .lifecycle import Batch, Conflict, Result, finish, reconcile
@@ -25,7 +27,7 @@ def _load(db, proof, job):
     tenant = target[0]
     item = db.execute("""
         SELECT id::text,state,version,rows_read,trailing_blanks,validation,
-               requested_by::text,destination
+               requested_by::text,destination,destination_digest
         FROM "import".import_batch WHERE tenant_id=%s AND job_id=%s
     """, (tenant, job)).fetchone()
     if not item:
@@ -33,7 +35,7 @@ def _load(db, proof, job):
     return tenant, item
 
 
-def perform(db, proof, job, current, validate, ingest_committed, audit):
+def perform(db, proof, job, current, validate, ingest_committed, audit, *, verify_destination=None):
     """Trusted ports must lock authority, template, roster and measurement versions."""
     from psycopg.types.json import Jsonb
 
@@ -41,10 +43,15 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
         raise Conflict
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination = item
+        batch, state, version, read, trailing, prior, actor, destination, digest = item
         pinned = (state, version)
-        if current(db, tenant, actor, batch, state) is not True:
+        if (not db.execute("SELECT app.import_worker_authorized(%s)", (batch,)).fetchone()[0]
+                or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
+        if verify_destination is not None:
+            encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            if not digest or sha256(encoded.encode()).hexdigest() != digest:
+                raise Conflict
         rows = [r[0] for r in db.execute("""
             SELECT cells FROM "import".source_record
             WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
@@ -60,19 +67,27 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
         findings, snapshot, failure = None, None, True
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination = item
+        batch, state, version, read, trailing, prior, actor, destination, digest = item
         locked = db.execute("""
             SELECT state,version FROM "import".import_batch
             WHERE tenant_id=%s AND id=%s AND job_id=%s FOR UPDATE
         """, (tenant, batch, job)).fetchone()
         if not locked or locked != pinned or (state, version) != pinned:
             raise Conflict
-        if current(db, tenant, actor, batch, state) is not True:
+        if (not db.execute("SELECT app.import_worker_authorized(%s)", (batch,)).fetchone()[0]
+                or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
+        if verify_destination is not None:
+            encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            try:
+                verified = verify_destination(db, tenant, actor, destination)
+            except PermissionError:
+                verified = None
+            failure = (failure or not digest or sha256(encoded.encode()).hexdigest() != digest
+                       or verified is None or verified != destination)
         if failure:
-            if state != "validating":
-                raise Conflict
-            new = finish(Batch(state, version, job=job), job, version, failed=True)
+            prior_result = Result(**prior["result"]) if state == "commit_pending" and prior else None
+            new = finish(Batch(state, version, prior_result, job), job, version, failed=True)
             evidence = prior
             result = None
         else:
@@ -98,7 +113,6 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
                             (tenant, batch, locator, code))
                 new = finish(Batch(state, version, job=job), job, version, result)
             elif state == "commit_pending" and prior:
-                from json import dumps, loads
                 stale = prior != loads(dumps(evidence, allow_nan=False))
                 new = finish(Batch(state, version, Result(**prior["result"]), job),
                              job, version, failed=stale)
@@ -125,7 +139,8 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
                              tuple((i, rows[i - 1], result.fates[i - 1])
                                    for i in new.eligible))
         audit(db, "import." + new.state, batch)
-        if current(db, tenant, actor, batch, state) is not True:
+        if (not db.execute("SELECT app.import_worker_authorized(%s)", (batch,)).fetchone()[0]
+                or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
         db.execute("SELECT app.complete_job(%s)", (job,))
-        return {"validation_failed": len(rows)} if failure else dict(result.counts)
+        return {new.state: len(rows)} if failure else dict(result.counts)

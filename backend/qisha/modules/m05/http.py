@@ -11,7 +11,9 @@ from .storage import Stale
 
 
 def page(data, view, query):
-    params = unique(parse_qsl(query, strict_parsing=True, keep_blank_values=True))
+    if len(query) > 2048:
+        raise ValueError
+    params = unique(parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8))
     limit = int(params.pop("limit", "50"))
     allowed = {"summary": {"state", "template_code", "cohort_id"},
                "diagnostics": {"reason_code", "fate", "severity"},
@@ -95,7 +97,10 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
                 return data
             result = store.upload(resolve_scope(env, batch), media_type=env.get("CONTENT_TYPE"),
                                   reader=reader, **context)
-            return result.pop("status"), result
+            status = result["status"]
+            if status in (200, 201):
+                return status, store.read(resolve_scope(env, batch), result.get("id", batch))
+            return status, {}
         if method != "POST" or action not in ("create", "validate", "commit", "cancel"):
             return 404, {}
         if action in ("commit", "cancel") and "HTTP_IF_MATCH" not in env:
@@ -125,21 +130,27 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
                 return 400, {}
             version = None
         else:
-            tag = fullmatch(r'"([1-9][0-9]*)"', env["HTTP_IF_MATCH"])
+            tag = fullmatch(r'"([1-9][0-9]{0,17})"', env["HTTP_IF_MATCH"])
             if not tag:
                 return 412, {}
             version = int(tag[1])
-            if action == "commit" and set(body) != {"expected_fate_counts"}:
-                return 400, {}
-            if action == "cancel":
-                reason = body.get("reason")
-                if (set(body) != {"reason"} or type(reason) is not dict or set(reason) != {"code"}
-                        or not isinstance(reason["code"], str)
-                        or not fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", reason["code"])):
+            if action == "commit":
+                counts = body.get("expected_fate_counts")
+                if (set(body) - {"expected_fate_counts", "reason"} or type(counts) is not dict
+                        or set(counts) != {"accepted", "rejected", "quarantined_conflict",
+                                           "missing_incomplete", "duplicate_collapsed"}
+                        or any(type(n) is not int or not 0 <= n <= 2**31-1 for n in counts.values())):
                     return 400, {}
+            elif set(body) != {"reason"}:
+                return 400, {}
+        reason_code = reason_note = None
+        if "reason" in body:
+            from .reasons import import_reason
+            reason_code, reason_note = import_reason(action, body["reason"])
         key = (identifier(env["HTTP_IDEMPOTENCY_KEY"]) if env.get("HTTP_IDEMPOTENCY_KEY")
                else str(uuid4())) if action == "cancel" else identifier(env.get("HTTP_IDEMPOTENCY_KEY"))
-        job = store.command(scope, batch, action, version, body.get("expected_fate_counts"), key)
+        job = store.command(scope, batch, action, version, body.get("expected_fate_counts"), key,
+                            reason_code=reason_code, reason_note=reason_note)
         if job:
             return 202, {"job_id": job, "state": "ready"}
         return 200, store.read(scope, batch)
@@ -157,8 +168,19 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
             status, result = 400, {}
         except Exception:
             status, result = 503, {}
+        content_type = "application/json"
+        if status >= 400:
+            code = {
+                400: "malformed_request", 401: "unauthenticated", 403: "forbidden",
+                404: "not_found", 409: "conflict", 412: "precondition_failed",
+                413: "payload_too_large", 415: "unsupported_media_type",
+                422: "import_rejected", 428: "precondition_required", 503: "unavailable",
+            }.get(status, "unexpected")
+            result = {"type": "urn:qisha:problem:" + code, "title": HTTPStatus(status).phrase,
+                      "status": status, "code": code, "request_id": str(uuid4())}
+            content_type = "application/problem+json"
         payload = dumps(result, ensure_ascii=False).encode()
-        headers = [("Content-Type", "application/json"), ("Cache-Control", "no-store"),
+        headers = [("Content-Type", content_type), ("Cache-Control", "no-store"),
                    ("Content-Length", str(len(payload)))]
         if "version" in result:
             headers.append(("ETag", '"%d"' % result["version"]))

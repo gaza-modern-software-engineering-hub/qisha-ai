@@ -20,12 +20,9 @@ class _Denied(PermissionError):
 def _public_state(state):
     """Map internal states to the approved OpenAPI vocabulary.
 
-    ``staged`` is not an approved OpenAPI batch state (recorded conflict);
-    externally a staged batch is still awaiting validation, so it is
-    reported as ``awaiting_upload`` until validation starts.
+    Validation failures use the existing recoverable public failure state.
     """
-    return {"staged": "awaiting_upload",
-            "validation_failed": "commit_failed"}.get(state, state)
+    return {"validation_failed": "commit_failed"}.get(state, state)
 
 
 class Store:
@@ -34,8 +31,9 @@ class Store:
     Both authority and the mandatory M12 audit writer use the supplied transaction.
     """
 
-    def __init__(self, connect, authority, audit, current):
+    def __init__(self, connect, authority, audit, current, *, verify_destination=None):
         self.current = current
+        self.verify_destination = verify_destination
         self.connect = connect
         self.authority = authority
         self.audit = audit
@@ -90,6 +88,8 @@ class Store:
 
     def _check(self, db, scope, action, actor):
         if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
+                or not db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
+                                  (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
                 or self.current(db, scope, action, actor) is not True):
             raise PermissionError
 
@@ -105,17 +105,25 @@ class Store:
     def _create(self, scope, template, key, destination):
         from json import dumps
         from psycopg.types.json import Jsonb
-        if destination is not None:
+        if destination is not None and self.verify_destination is None:
             spec = destination.get("validation") if isinstance(destination, dict) else None
             if not isinstance(spec, dict) or not {
                     "eligible", "instrument", "occurrences", "items",
                     "assessors", "bounds"} <= set(spec):
                 raise Conflict
-        destination_digest = (sha256(dumps(destination, sort_keys=True,
-                                           separators=(",", ":")).encode()).hexdigest()
-                              if destination is not None else None)
         with self.connect() as db, db.transaction():
             tenant, actor = self._bind(db, scope, "create", lock_key="create:" + key)
+            if self.verify_destination is not None:
+                bound = destination.get("scope") if isinstance(destination, dict) else None
+                if (not isinstance(bound, dict) or bound.get("tenant_id") != tenant
+                        or any(bound.get(field) != value for field, value in scope.items())):
+                    raise PermissionError
+                destination = self.verify_destination(db, tenant, actor, destination)
+                if not destination:
+                    raise PermissionError
+            destination_digest = (sha256(dumps(destination, sort_keys=True,
+                                               separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+                                  if destination is not None else None)
             digest = fingerprint([tenant, actor, scope, template, destination_digest], b"")
             token = sha256(key.encode()).hexdigest()
             old = db.execute('SELECT id,request_digest FROM "import".import_batch '
@@ -173,7 +181,8 @@ class Store:
                 JOIN defs.import_template_version t
                 ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
                 WHERE b.tenant_id=%s AND b.id=%s AND b.creator=%s AND t.status='approved'
-            """, (tenant, resource.resource_id, actor)).fetchone()
+                  AND b.program_id=%s AND b.cohort_id=%s
+            """, (tenant, resource.resource_id, actor, scope["program_id"], scope["cohort_id"])).fetchone()
             if not row:
                 raise PermissionError
             cap = row[0].get("max_bytes")
@@ -193,7 +202,7 @@ class Store:
                 raise PermissionError
             batch = resource.resource_id
             item = db.execute("""
-                SELECT b.state,b.source_sha256,b.template_digest,t.content,t.digest,t.id::text
+                SELECT b.state,b.source_sha256,b.template_digest,t.content,t.digest,t.id::text,b.destination_digest
                 FROM "import".import_batch b JOIN defs.import_template_version t
                 ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
                 WHERE b.tenant_id=%s AND b.id=%s AND b.creator=%s AND b.program_id=%s
@@ -201,7 +210,7 @@ class Store:
             """, (tenant, batch, actor, resource.program_id, resource.cohort_id)).fetchone()
             if not item:
                 raise PermissionError
-            state, source, pinned, template, digest, version = item
+            state, source, pinned, template, digest, version, destination_digest = item
             if (state not in ("awaiting_upload", "staged") or template.get("id") != version
                     or pinned != digest or digest != template_content_sha256(template)):
                 raise Conflict
@@ -231,13 +240,15 @@ class Store:
                             + resource.cohort_id + ":" + version + ":"
                             + data["source_sha256"],))
                 existing = db.execute("""
-                    SELECT id::text,state FROM "import".import_batch WHERE tenant_id=%s
+                    SELECT id::text,state,creator::text,destination_digest FROM "import".import_batch WHERE tenant_id=%s
                     AND program_id=%s AND cohort_id=%s AND template_id=%s AND source_sha256=%s
                     AND state NOT IN ('discarded','expired','rejected')
                 """, (tenant, resource.program_id, resource.cohort_id, version,
                       data["source_sha256"])).fetchone()
                 if existing:
-                    replay = existing
+                    if existing[2] != actor or existing[3] != destination_digest:
+                        raise Conflict
+                    replay = existing[:2]
                     return True
                 with db.cursor() as cur:
                     cur.executemany('INSERT INTO "import".source_record (tenant_id,batch_id,row_locator,cells) VALUES (%s,%s,%s,%s)',
@@ -296,22 +307,28 @@ class Store:
                 result = {**result, "state": _public_state(result["state"])}
             return result
 
-    def command(self, scope, batch, action, version, counts, key):
+    def command(self, scope, batch, action, version, counts, key, *, reason_code=None, reason_note=None):
         """Current authority must include fresh human step-up for commit."""
         try:
-            return self._command(scope, batch, action, version, counts, key)
+            return self._command(scope, batch, action, version, counts, key, reason_code, reason_note)
         except _Denied as denied:
             self._audit_denial(scope, denied, batch)
             raise PermissionError from None
 
-    def _command(self, scope, batch, action, version, counts, key):
+    def _command(self, scope, batch, action, version, counts, key, reason_code, reason_note):
         from .lifecycle import Batch, cancel, request, Result
+        from .reasons import import_reason
+        if reason_code is not None or reason_note is not None:
+            reason = {"code": reason_code}
+            if reason_note is not None:
+                reason["note"] = reason_note
+            reason_code, reason_note = import_reason(action, reason)
         if not isinstance(key, str) or not key.strip() or action not in ("validate", "commit", "cancel"):
             raise Conflict
         with self.connect() as db, db.transaction():
             tenant, actor = self._bind(db, scope, action, lock_key="batch:" + str(batch))
             token = sha256(key.encode()).hexdigest()
-            digest = fingerprint([scope, batch, action, version, counts], b"")
+            digest = fingerprint([scope, batch, action, version, counts, reason_code, reason_note], b"")
             row = db.execute("""
                 SELECT state,version,validation FROM "import".import_batch
                 WHERE tenant_id=%s AND id=%s AND program_id=%s AND cohort_id=%s AND creator=%s
@@ -345,7 +362,10 @@ class Store:
                 raise Conflict
             db.execute('INSERT INTO "import".command VALUES (%s,%s,%s,%s,%s,%s)',
                        (tenant, actor, token, digest, batch, new.job))
-            self.audit(db, "import." + new.state, batch)
+            if reason_code is not None:
+                self.audit(db, "import." + new.state, batch, reason=reason_code, note=reason_note)
+            else:
+                self.audit(db, "import." + new.state, batch)
             self._check(db, scope, action, (tenant, actor))
             return new.job
 
@@ -369,8 +389,8 @@ class Store:
                        b.job_id::text FROM "import".import_batch b
                 JOIN defs.import_template_version t ON (t.tenant_id,t.id)=(b.tenant_id,b.template_id)
                 WHERE b.tenant_id=%s AND b.program_id=%s AND b.cohort_id=%s
-                AND (%s::uuid IS NULL OR b.id=%s) ORDER BY b.id
-            """, (tenant, scope["program_id"], scope["cohort_id"], batch, batch)).fetchall()
+                AND b.creator=%s AND (%s::uuid IS NULL OR b.id=%s) ORDER BY b.id
+            """, (tenant, scope["program_id"], scope["cohort_id"], actor, batch, batch)).fetchall()
             if batch and not rows:
                 raise PermissionError
             data = []
@@ -393,7 +413,7 @@ class Store:
                 data.append(item)
             if view != "summary":
                 data = []
-                if state not in ("discarded", "expired", "rejected", "validating") and validation:
+                if state not in ("discarded", "expired", "rejected", "validating", "validation_failed") and validation:
                     fates = validation["result"]["fates"]
                     for rid, locator, cells in db.execute("""
                         SELECT id::text,row_locator,cells FROM "import".source_record
