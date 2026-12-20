@@ -1,5 +1,6 @@
 """S2-COMPLETE-BL-004 applicability, weights, independent approval."""
 from fractions import Fraction
+from uuid import UUID
 
 
 class DefinitionCompletionError(Exception):
@@ -87,10 +88,23 @@ def weighted_skill_score(items, *, coverage_threshold):
             "score_pct": 100 * weighted / valid_w}
 
 
+def _identity(value):
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return str(UUID(value.strip()))
+        except ValueError:
+            return value.strip()
+    return None
+
+
 def independent_approval(*, drafter_id, approver_id, approver_role,
                          step_up):
+    drafter = _identity(drafter_id)
+    approver = _identity(approver_id)
     if approver_role != "ExpertApprover" or step_up is not True or \
-            not drafter_id or not approver_id or drafter_id == approver_id:
+            not drafter or not approver or drafter == approver:
         raise DefinitionCompletionError(403, "forbidden")
     return True
 

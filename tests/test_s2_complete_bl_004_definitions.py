@@ -1,4 +1,5 @@
 import unittest
+from uuid import UUID
 from fractions import Fraction
 from qisha.modules.m04.completion import (
     DefinitionCompletionError, independent_approval, instrument_claim,
@@ -44,6 +45,16 @@ class CompletionTests(unittest.TestCase):
             independent_approval(
                 drafter_id="ex-1", approver_id="ex-1",
                 approver_role="ExpertApprover", step_up=True)
+        uid = "11111111-1111-4111-8111-111111111111"
+        for drafter, approver in [(UUID(uid), uid), (uid.upper(), uid), (f"  {uid}  ", uid)]:
+            with self.assertRaises(DefinitionCompletionError):
+                independent_approval(
+                    drafter_id=drafter, approver_id=approver,
+                    approver_role="ExpertApprover", step_up=True)
+        self.assertTrue(independent_approval(
+            drafter_id=UUID(uid),
+            approver_id="22222222-2222-4222-8222-222222222222",
+            approver_role="ExpertApprover", step_up=True))
         self.assertEqual(instrument_claim(
             {"measurement_type": "unclassified"})["state"], "blocked")
         self.assertEqual(instrument_claim(
