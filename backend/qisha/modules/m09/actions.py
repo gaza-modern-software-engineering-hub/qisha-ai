@@ -55,6 +55,18 @@ class ActionService:
                     {"cohort_id": review["cohort_id"]})
         if review.get("decision") not in ("accept", "modify"):
             raise RecommendationError(409, "state_conflict")
+        # Only the current-cycle decision on a currently
+        # accepted/modified recommendation authorizes an action;
+        # a superseded historical accept must not.
+        cycle, current = (review.get("review_cycle"),
+                          review.get("current_cycle"))
+        if type(cycle) is not int or type(current) is not int \
+                or cycle != current \
+                or cycle < 1 \
+                or review.get("recommendation_state") != {
+                    "accept": "accepted",
+                    "modify": "modified"}[review["decision"]]:
+            raise RecommendationError(409, "state_conflict")
         window = body["follow_up_window"]
         try:
             due = date.fromisoformat(body["due_date"])

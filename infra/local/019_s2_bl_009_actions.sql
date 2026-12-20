@@ -89,3 +89,30 @@ CREATE TRIGGER guard_action_update
     BEFORE UPDATE ON decision.corrective_action
     FOR EACH ROW EXECUTE FUNCTION decision.guard_action_update();
 RESET ROLE;
+SET ROLE qisha_f05_03_owner;
+CREATE OR REPLACE FUNCTION decision.guard_action_insert()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = decision, pg_temp AS $$
+BEGIN
+    IF NEW.state <> 'open' OR NEW.archived OR NEW.version <> 1 THEN
+        RAISE EXCEPTION 'action must start open'
+            USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM decision.review r
+        JOIN decision.recommendation rec
+          ON rec.tenant_id = r.tenant_id
+         AND rec.id = r.recommendation_id
+         WHERE r.tenant_id = NEW.tenant_id AND r.id = NEW.review_id
+           AND r.decision = NEW.review_decision
+           AND r.decision IN ('accept', 'modify')
+           AND r.review_cycle = rec.review_cycle
+           AND ((r.decision = 'accept' AND rec.state = 'accepted')
+                OR (r.decision = 'modify'
+                    AND rec.state = 'modified'))) THEN
+        RAISE EXCEPTION 'action requires current accept/modify'
+            USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END $$;
+RESET ROLE;

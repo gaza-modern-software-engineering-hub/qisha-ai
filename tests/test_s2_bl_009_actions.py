@@ -15,7 +15,9 @@ BODY = {"owner_id": "owner1", "due_date": "2026-12-01",
 
 def make(decision="accept", record=None):
     reviews = {"rev1": {"tenant_id": "t1", "cohort_id": "c1",
-                        "decision": decision}}
+                        "decision": decision, "review_cycle": 1,
+                        "current_cycle": 1,
+                        "recommendation_state": "accepted"}}
     events = []
     svc = ActionService(
         reviews, permit=lambda p, r, a, s: True,
@@ -48,6 +50,22 @@ class ActionTests(unittest.TestCase):
         self.assertFalse(a["overdue"])
         with self.assertRaises(RecommendationError):
             svc.patch(OWNER, a["id"], {"state": "overdue"}, '"3"')
+
+    def test_stale_cycle_accept_refused(self):
+        svc, _ = make()
+        svc._reviews["rev1"].update(
+            {"current_cycle": 2,
+             "recommendation_state": "rejected"})
+        with self.assertRaises(RecommendationError) as ctx:
+            svc.create(TM, "rev1", dict(BODY), "k1")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_needs_re_review_refused(self):
+        svc, _ = make()
+        svc._reviews["rev1"]["recommendation_state"] = \
+            "needs_re_review"
+        with self.assertRaises(RecommendationError):
+            svc.create(TM, "rev1", dict(BODY), "k1")
 
     def test_audit_failure_rolls_back(self):
         def fail(event):
