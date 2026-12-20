@@ -58,6 +58,18 @@ class CompletionTests(unittest.TestCase):
             aggregate_groups([{"value": Decimal("NaN"),
                                "weight": 1}])
 
+    def test_proof_mutation_cannot_change_value(self):
+        base = {"value": 80, "weight": 5, "tenant_id": "t",
+                "cohort_id": "c", "skill_version": "s",
+                "target_version": "g", "skill_code": "sk",
+                "unit": "pct", "value_kind": "raw",
+                "group_id": "g1", "instrument_version": "v1"}
+        def proof(scope):
+            base["value"] = 40
+            return True
+        result = aggregate_groups([base], disclosure_proof=proof)
+        self.assertEqual(result["value"], Fraction(80))
+
     def test_raw_only(self):
         records = [{"kind": "raw", "completed": True},
                    {"kind": "raw", "completed": False},

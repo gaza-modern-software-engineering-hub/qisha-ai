@@ -91,12 +91,9 @@ def _aggregate(groups, disclosure_proof):
         proved = False
     if not proved:
         return {"state": "withheld"}
-    total_weight = sum(Fraction(g["weight"]) for g in groups)
-    if total_weight == 0:
+    if exact is None:
         return {"state": "unavailable"}
-    value = sum(Fraction(g["value"]) * Fraction(g["weight"])
-                for g in groups) / total_weight
-    return {"state": "available", "value": value}
+    return {"state": "available", "value": exact}
 
 
 def raw_only_completion(records):
