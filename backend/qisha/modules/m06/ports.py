@@ -1,7 +1,15 @@
-"""Synthetic observation linkage, restricted to a committed import and its live job."""
+"""M06 public ports for composition roots."""
+
+
+def create_metrics_app(service, **bindings):
+    """Construct the API-M-02/03/04 surface from trusted bindings."""
+    from .metrics_http import create_metrics_app as _create
+
+    return _create(service, **bindings)
 
 
 def ingest_committed(db, batch, rows):
+    """Link synthetic observations only to a committed import/live job."""
     for locator, _, status in rows:
         if status not in ("accepted", "missing_incomplete"):
             raise PermissionError

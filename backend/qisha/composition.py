@@ -12,6 +12,7 @@ from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
 from qisha.modules.m05.ports import create_import_profile
+from qisha.modules.m06.ports import create_metrics_app
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -70,3 +71,33 @@ def create_postgres_roster_profile(*, application_dsn, resolve_db_proof, open_ap
 def create_postgres_import_profile(**bindings):
     """Compose S1-BL-025 secure import (store, HTTP app, worker runner)."""
     return create_import_profile(**bindings)
+
+
+def _utf8_encodable(value):
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def create_metrics_profile(*, service, resolve_principal, permit,
+                           proof_key, disclosure_proof):
+    """Compose API-M-02/03/04 only from complete trusted bindings.
+
+    The service must return tenant/cohort-scoped calculation runs;
+    ``permit`` is the current R13 READ decision for an explicit
+    resource/action/scope object; ``disclosure_proof`` is the M11
+    history-aware proof. Missing bindings refuse composition rather
+    than creating an unproved aggregate surface.
+    """
+    if service is None or not callable(resolve_principal) \
+            or not callable(permit) or not proof_key \
+            or not isinstance(proof_key, (str, bytes)) \
+            or (isinstance(proof_key, str)
+                and not _utf8_encodable(proof_key)) \
+            or not callable(disclosure_proof):
+        raise ValueError("metrics_bindings_required")
+    return create_metrics_app(
+        service, resolve_principal=resolve_principal, permit=permit,
+        proof_key=proof_key, disclosure_proof=disclosure_proof)
