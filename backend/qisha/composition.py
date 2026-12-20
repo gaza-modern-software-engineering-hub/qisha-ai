@@ -13,7 +13,7 @@ from qisha.modules.m03.ports import (
 )
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m06.ports import create_metrics_app
-from qisha.modules.m10.ports import create_competency_app, create_passport_app
+from qisha.modules.m10.ports import create_appeals_app, create_competency_app, create_passport_app
 from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 
@@ -156,3 +156,17 @@ def create_competency_profile(*, source, resolve_principal, permit,
     return create_competency_app(
         source, resolve_principal=resolve_principal, permit=permit,
         record_event=record_event, check_unsafe=check_unsafe)
+
+
+def create_appeals_profile(*, source, resolve_principal, permit,
+                           record_event, check_unsafe, commit_accept):
+    """Compose API-PP-05..10 + API-I-14/17/18 from complete bindings."""
+    if source is None or not callable(resolve_principal) \
+            or not callable(permit) or not callable(record_event) \
+            or not callable(check_unsafe) \
+            or not callable(commit_accept):
+        raise ValueError("appeals_bindings_required")
+    return create_appeals_app(
+        source, resolve_principal=resolve_principal, permit=permit,
+        record_event=record_event, check_unsafe=check_unsafe,
+        commit_accept=commit_accept)

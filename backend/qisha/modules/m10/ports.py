@@ -15,3 +15,8 @@ def create_competency_service(source, permit=None, record_event=None):
 def create_competency_app(source, **bindings):
     from .competency_http import create_competency_app as _create
     return _create(source, **bindings)
+
+
+def create_appeals_app(source, **bindings):
+    from .appeals_http import create_appeals_app as _create
+    return _create(source, **bindings)
