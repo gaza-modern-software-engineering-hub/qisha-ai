@@ -716,6 +716,36 @@ class PolicyTests(unittest.TestCase):
         no_step_up = {**allowed, "fresh_step_up": False}
         self.assertEqual(authorize(**no_step_up).decision, Decision.REAUTH_REQUIRED)
 
+    def test_group_skill_review_uses_only_current_submitted_definition_authority(self):
+        expert = principal(Role.EXPERT_APPROVER, REVIEWER_ID)
+        submitted = resource("R07", state="submitted", group="group-a", created_by=USER)
+        arguments = self.arguments(
+            principal=expert, purpose="skill_definition_group_review",
+            artifact_parties=frozenset({USER}), eligible_reviewers=frozenset({REVIEWER_ID}),
+            assignment_duty="reviewer",
+            authority_current=lambda actor, target, now: (actor, target, now) == (expert, submitted, NOW),
+        )
+        self.assertEqual(authorize(resource=submitted, **arguments).decision, Decision.PERMIT)
+        self.assertEqual(authorize(resource=submitted, **{**arguments, "action": "A"}).decision,
+                         Decision.REAUTH_REQUIRED)
+        approved = authorize(resource=submitted, **{**arguments, "action": "A", "fresh_step_up": True})
+        self.assertEqual(approved.decision, Decision.PERMIT)
+        self.assertEqual(approved.obligations.scope_predicate.group_ids, frozenset({"group-a"}))
+
+        self.reader.set(user=REVIEWER_ID, group="group-a", duty="reviewer")
+        denied = authorize(resource=submitted, **{**arguments, "authority_current": None})
+        self.assertEqual(denied.decision, Decision.NOT_FOUND)
+        sibling = replace(submitted, group_id="group-b")
+        self.assertEqual(authorize(resource=sibling, **arguments).decision, Decision.NOT_FOUND)
+        for target in (
+            replace(submitted, state="draft"),
+            replace(submitted, state="approved"),
+            replace(submitted, created_by=REVIEWER_ID),
+        ):
+            with self.subTest(target=target):
+                verified = {**arguments, "authority_current": lambda *_: True}
+                self.assertEqual(authorize(resource=target, **verified).decision, Decision.NOT_FOUND)
+
     def test_17_state_redaction_and_request_only_conditions_are_enforced(self):
         reviewer = principal(Role.TRAINER)
         draft = self.decide(principal=reviewer, action="U",

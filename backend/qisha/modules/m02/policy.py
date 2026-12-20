@@ -1048,7 +1048,26 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.INVALID_REQUEST, recorder=record_event,
                      matched_rule_id=cell.rule_id)
-    if cell.scope is Scope.TENANT:
+    if purpose == "skill_definition_group_review":
+        if not (
+            resource.resource_type == "R07"
+            and action in (Action.READ, Action.APPROVE)
+            and principal.active_role is Role.EXPERT_APPROVER
+            and cell.scope is Scope.ASSIGNED
+            and resource.state == "submitted"
+            and all(_identified(value) for value in (
+                resource.resource_id, resource.program_id, resource.cohort_id,
+                resource.group_id, resource.created_by,
+            ))
+            and resource.created_by != principal.user_id
+            and callable(authority_current)
+            and authority_current(principal, resource, as_of) is True
+        ):
+            return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                         action=action, decision=Decision.NOT_FOUND,
+                         reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                         matched_rule_id=cell.rule_id)
+    elif cell.scope is Scope.TENANT:
         if resource.tenant_id != principal.tenant_id:
             return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                          action=action, decision=Decision.NOT_FOUND,
