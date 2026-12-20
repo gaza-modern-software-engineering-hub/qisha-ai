@@ -32,3 +32,23 @@ class InstitutionalDelegationService:
             row = cursor.execute("SELECT app.int001_institutional_delegation(%s,%s,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,true,%s)",
                                  (self.capability,delegation,reason)).fetchone()
         return row[0] is not None
+
+    def issue_skill_group_review(self, *, issuance_key, expert, program, cohort, group,
+                                 valid_from, valid_until, reason="institutional_delegation"):
+        """Issue only through the separately provisioned exact-group R07 capability."""
+        return self._skill_group_review(
+            UUID(str(issuance_key)), expert, program, cohort, group, valid_from, valid_until, False, reason,
+        )
+
+    def withdraw_skill_group_review(self, delegation, *, reason="institutional_withdrawal"):
+        return self._skill_group_review(
+            UUID(str(delegation)), None, None, None, None, None, None, True, reason,
+        ) is not None
+
+    def _skill_group_review(self, operation, expert, program, cohort, group, begins, ends, withdraw, reason):
+        with self.open_credential() as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            (identifier,) = cursor.execute("""
+                SELECT app.int001_r07_group_review(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (self.capability, operation, expert, program, cohort, group,
+                  begins, ends, withdraw, reason)).fetchone()
+        return str(identifier) if identifier is not None else None

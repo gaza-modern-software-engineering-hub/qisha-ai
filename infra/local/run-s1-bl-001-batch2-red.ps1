@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][string]$PgBin,
     [switch]$Green,
+    [switch]$Skills,
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
@@ -17,6 +18,16 @@ $ErrorActionPreference = 'Stop'
 $IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if ($Skills) {
+    if ($ReadMigrationLast -or $IsolationProfile -eq 'original') {
+        throw 'Skills require the canonical post-006 migration order.'
+    }
+    $Green = $true
+    $LinkReads = $true
+    $Roster = $true
+    $AuthorityFoundation = $true
+    $IsolationProfile = 'post-006'
+}
 $Python = (Resolve-Path -LiteralPath $Python).Path
 $PgBin = (Resolve-Path -LiteralPath $PgBin).Path
 $version = & $Python -B -c 'import platform; print(platform.python_version())'
@@ -37,21 +48,21 @@ if ($IsolationProfile -eq 'original' -and ($Green -or $LinkReads -or $ReadMigrat
 if ($IsolationProfile -eq 'post-006' -and (-not $Green -or -not $LinkReads)) {
     throw 'The post-006 isolation profile requires Green and LinkReads.'
 }
-if ($Full -and $IsolationProfile -ne 'post-006') {
+if ($Full -and -not $Skills -and $IsolationProfile -ne 'post-006') {
     throw 'Full discovery requires the post-006 isolation profile.'
 }
 
 if ($AuthorityFoundation -and $IsolationProfile -ne 'post-006') {
     throw 'The INT-001 authority tests require the post-006 profile.'
 }
-if ($Roster -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
+if ($Roster -and -not $Skills -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
     throw 'Use both Full and AuthorityFoundation for combined roster regression, or neither for roster-only tests.'
 }
 
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$tag = if ($Skills) { 's1-bl-004-batch-1' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
 $log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
@@ -83,7 +94,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
     'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
@@ -184,6 +195,10 @@ try {
         '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
         '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
     if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
+    if ($Skills) {
+        $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
+                     '-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
+    }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -214,11 +229,13 @@ try {
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
+               elseif ($Skills) { 'test_s1_bl_004_skill_definitions*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
+    $env:QISHA_BL004_POSTGRES = if ($Skills) { '1' } else { '0' }
     $env:QISHA_BL001_POSTGRES = '1'
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
     $env:QISHA_F05_03_PSQL = $psql
@@ -236,14 +253,21 @@ try {
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
+        if ($Skills) {
+            $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
+            $expectedCounts['test_s1_bl_004_skill_definitions_outages'] = 3
+            $expectedCounts['test_s1_bl_004_skill_definitions_red'] = 26
+        }
         if ($Full -or (-not $AuthorityFoundation -and -not $Roster)) { $expectedCounts['test_f05_03_postgres'] = 11 }
-        if ($Roster) {
+        if ($Roster -and (-not $Skills -or $Full)) {
             $expectedCounts['test_s1_bl_002_roster_application_writers'] = 5
             $expectedCounts['test_s1_bl_002_roster_batch1'] = 20
             $expectedCounts['test_s1_bl_002_roster_canonical'] = 8
             $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
         }
-        if ($AuthorityFoundation) { $expectedCounts['test_qisha_int001_authority'] = 13 }
+        if ($AuthorityFoundation -and (-not $Skills -or $Full)) {
+            $expectedCounts['test_qisha_int001_authority'] = 13
+        }
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22

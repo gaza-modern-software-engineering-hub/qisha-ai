@@ -49,6 +49,21 @@ class StaffAssignmentReader(Protocol):
         ...
 
 
+def create_skill_definition_access(*, sessions, assignments, record_event):
+    """Construct the M01/M02 R07 policy adapter for M04 skill definitions."""
+    from .skill_definition_access import SkillDefinitionAccess
+
+    return SkillDefinitionAccess(
+        sessions=sessions, assignments=assignments, record_event=record_event,
+    )
+
+
+def create_canonical_skill_definition_access(**bindings):
+    from .skill_definition_access import CanonicalSkillDefinitionAccess
+
+    return CanonicalSkillDefinitionAccess(**bindings)
+
+
 def postgres_current_session(sql, proof):
     """Resolve the actor for an existing PostgreSQL transaction."""
     from .postgres_authority import current_session

@@ -33,11 +33,18 @@ CREATE TABLE gov.independent_delegation (
     group_id uuid,
     covers_descendants boolean NOT NULL DEFAULT false,
     institutional_evidence bytea CHECK(octet_length(institutional_evidence)=32),
+    purpose text NOT NULL DEFAULT 'r02_authority_review'
+        CHECK (purpose IN ('r02_authority_review', 'r07_skill_group_review')),
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, expert_id) REFERENCES core.user_account (tenant_id, id),
     FOREIGN KEY (tenant_id, delegated_by) REFERENCES core.user_account (tenant_id, id),
     CHECK (expert_id <> delegated_by),
-    CHECK (may_approve OR may_revoke OR may_decide_account)
+    CHECK (may_approve OR may_revoke OR may_decide_account),
+    CHECK (purpose <> 'r07_skill_group_review' OR (
+        program_id IS NOT NULL AND cohort_id IS NOT NULL AND group_id IS NOT NULL
+        AND scope_ref IS NOT DISTINCT FROM group_id AND NOT covers_descendants
+        AND institutional_evidence IS NOT NULL AND may_approve AND NOT may_revoke AND NOT may_decide_account
+    ))
 );
 
 -- Request state is decision history. Active and revoked evidence exists
@@ -125,7 +132,8 @@ RETURNS TABLE (expert_id uuid, delegated_by uuid) LANGUAGE sql STABLE SET search
     JOIN core.user_account AS u ON (u.tenant_id, u.id, u.auth_epoch) = (d.tenant_id, d.expert_id, d.auth_epoch)
     JOIN gov.role_assignment AS r ON (r.tenant_id, r.user_id) = (d.tenant_id, d.expert_id)
     JOIN core.staff_assignment AS a ON (a.tenant_id, a.user_id) = (d.tenant_id, d.expert_id)
-    WHERE d.tenant_id = request.tenant_id AND u.active AND request.cohort_id IS NOT NULL
+    WHERE d.tenant_id = request.tenant_id AND d.purpose = 'r02_authority_review'
+      AND u.active AND request.cohort_id IS NOT NULL
       AND (d.program_id,d.cohort_id)=(request.program_id,request.cohort_id)
       AND CASE WHEN request.group_id IS NULL THEN d.group_id IS NULL
                ELSE d.group_id = request.group_id OR (d.group_id IS NULL AND d.covers_descendants
