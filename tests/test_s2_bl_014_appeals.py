@@ -99,3 +99,81 @@ class AppealsHttpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PropagationIntegrationTests(unittest.TestCase):
+    """AC-110/BR-070/BR-072 actual propagation with existing M06."""
+
+    def _run(self, score):
+        from qisha.modules.m06.engine import compute
+        from qisha.modules.m06.provenance import CalculationRun
+        snap = self._snapshot(score)
+        run = CalculationRun.create(
+            snapshot=snap,
+            result=compute(eligible=snap["eligible"],
+                           observations=snap["observations"],
+                           target="80", universal_applicability=True))
+        run.input_observation_ids = ("rec-1",)
+        return run
+
+    def _snapshot(self, score):
+        return {"eligible": ["p1"],
+                "observations": [
+                    {"member": "p1", "occasion": "pre", "score": "70",
+                     "status": "accepted"},
+                    {"member": "p1", "occasion": "post", "score": str(score),
+                     "status": "accepted"}],
+                "target": "80", "universal_applicability": True,
+                "versions": {"roster": "r1", "definitions": "d1",
+                             "instrument": "i1"}}
+
+    def _approve(self, new_value):
+        from qisha.modules.m10.appeals import AppealService
+        from qisha.modules.m10.propagation import correction_propagation
+        observations = [{"id": "rec-1", "obs_version": 1, "value": 90,
+                         "member": "p1", "occasion": "post",
+                         "tenant_id": "tenant-a",
+                         "program_id": "program-1"}]
+        run = self._run(90)
+        runs = [run]
+        dependent = {"id": "rec-decision", "run_id": run.id,
+                     "state": "accepted"}
+        events = []
+        service = AppealService(
+            Source(), permit=lambda p, s: True,
+            record_event=events.append,
+            commit_accept=correction_propagation(
+                observations=observations, runs=runs,
+                dependents=[dependent],
+                snapshot_for=lambda obs: self._snapshot(obs["value"]),
+                record_event=events.append))
+        created = service.request_correction(
+            TR, {"record_ref": "rec-1", "field": "score",
+                 "new_value": new_value, "reason": "wrong score"},
+            idempotency_key="k1")
+        approved = service.approve_correction(
+            ME, created["id"], {"reason": "verified"},
+            if_match=1)
+        return approved, observations, runs, dependent, events
+
+    def test_differing_metrics_needs_re_review_original_preserved(self):
+        approved, observations, runs, dependent, events = \
+            self._approve(95)
+        self.assertEqual(approved["state"], "approved")
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(observations[0]["value"], 90)
+        self.assertEqual(observations[1]["supersedes_id"], "rec-1")
+        self.assertEqual(observations[1]["obs_version"], 2)
+        self.assertEqual(runs[0].state, "superseded")
+        self.assertEqual(runs[1].state, "current")
+        self.assertEqual(dependent["state"], "needs_re_review")
+        self.assertEqual(dependent["run_id"], runs[1].id)
+
+    def test_equal_metrics_preserve_prior_decision(self):
+        approved, observations, runs, dependent, events = \
+            self._approve(90)
+        self.assertEqual(approved["state"], "approved")
+        self.assertEqual(runs[0].state, "superseded")
+        self.assertEqual(runs[1].state, "current")
+        self.assertEqual(dependent["state"], "accepted")
+        self.assertEqual(dependent["run_id"], runs[1].id)

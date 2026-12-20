@@ -126,3 +126,16 @@ def reconcile(old_run, new_run, dependents):
             if differ:
                 dependent["state"] = "needs_re_review"
     return {"metrics_differ": differ}
+
+
+def recompute_run(snapshot):
+    """Recompute a new current run from a frozen corrected snapshot."""
+    result = compute(
+        eligible=snapshot["eligible"],
+        observations=snapshot["observations"],
+        target=snapshot.get("target"),
+        bounds=snapshot.get("bounds", ("0", "100")),
+        applicability=snapshot.get("applicability"),
+        universal_applicability=snapshot.get(
+            "universal_applicability", False))
+    return CalculationRun.create(snapshot=snapshot, result=result)
