@@ -50,6 +50,25 @@ class FollowUpTests(unittest.TestCase):
                          '"1"')
         self.assertEqual(fu["label"], "inconclusive")
 
+    def test_cross_tenant_outcome_refused(self):
+        svc, _ = make()
+        svc._runs["foreign"] = {**RUN, "tenant_id": "other"}
+        fu = svc.declare(ME, "act1", dict(BODY), "k1")
+        with self.assertRaises(ReviewError):
+            svc.outcome(ME, fu["id"],
+                        {"outcome_run_id": "foreign"}, '"1"')
+        self.assertIsNone(svc.follow_ups[fu["id"]]["label"])
+        self.assertEqual(svc.follow_ups[fu["id"]]["version"], 1)
+
+    def test_cross_cohort_outcome_refused(self):
+        svc, _ = make()
+        svc._runs["foreign"] = {**RUN, "cohort_id": "other"}
+        fu = svc.declare(ME, "act1", dict(BODY), "k1")
+        with self.assertRaises(ReviewError):
+            svc.outcome(ME, fu["id"],
+                        {"outcome_run_id": "foreign"}, '"1"')
+        self.assertIsNone(svc.follow_ups[fu["id"]]["label"])
+
     def test_absence_no_data(self):
         svc, _ = make()
         fu = svc.declare(ME, "act1", dict(BODY), "k1")

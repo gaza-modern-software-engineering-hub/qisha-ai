@@ -124,6 +124,40 @@ class Bl010PostgresTests(unittest.TestCase):
         with self.assertRaises(psycopg.Error):
             conn.execute(fu, (TENANT, action_id))
         conn.rollback()
+        # Loop close/reopen bound to loop events.
+        with admin.cursor() as cur:
+            cur.execute("SET session_replication_role = replica")
+            cur.execute(
+                "UPDATE decision.recommendation SET state='accepted',"
+                "review_cycle=1 WHERE id='rec-accept'")
+            cur.execute("SET session_replication_role = origin")
+        conn.execute("SELECT app.bind_session('bl010-session')")
+        with self.assertRaises(psycopg.Error):
+            conn.execute(
+                "UPDATE decision.recommendation SET state='closed' "
+                "WHERE id='rec-accept'")
+        conn.rollback()
+        conn.execute("SELECT app.bind_session('bl010-session')")
+        conn.execute(
+            "INSERT INTO decision.decision_loop_event "
+            "(tenant_id,recommendation_id,event,reason_ref,"
+            "review_cycle) VALUES (%s,'rec-accept','close',%s,1)",
+            (TENANT, "d" * 64))
+        conn.execute(
+            "UPDATE decision.recommendation SET state='closed' "
+            "WHERE id='rec-accept'")
+        conn.commit()
+        conn.execute("SELECT app.bind_session('bl010-session')")
+        conn.execute(
+            "INSERT INTO decision.decision_loop_event "
+            "(tenant_id,recommendation_id,event,reason_ref,"
+            "review_cycle) VALUES (%s,'rec-accept','reopen',%s,2)",
+            (TENANT, "e" * 64))
+        conn.execute(
+            "UPDATE decision.recommendation "
+            "SET state='needs_re_review',review_cycle=2 "
+            "WHERE id='rec-accept'")
+        conn.commit()
         conn.close()
         admin.close()
 

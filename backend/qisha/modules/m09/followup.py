@@ -167,6 +167,9 @@ class FollowUpService:
                 if run is None:
                     raise ReviewError(422, "validation_failed")
                 action = self._actions[f["action_id"]]
+                if run.get("tenant_id") != action["tenant_id"] \
+                        or run.get("cohort_id") != action["cohort_id"]:
+                    raise ReviewError(422, "validation_failed")
                 try:
                     measured = date.fromisoformat(run["measured_on"])
                 except (KeyError, TypeError, ValueError):
