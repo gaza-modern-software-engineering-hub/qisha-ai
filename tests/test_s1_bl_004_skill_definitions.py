@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from test_f05_04_session import NOW, ORIGIN, POLICY
 from test_s1_bl_004_skill_definitions_red import (
-    COHORT, DRAFT, GROUP, OTHER_GROUP, PROGRAM, REASON, REASON_ENTRIES, SCOPE, SKILLS, TENANT, fictional_id,
+    APPROVE_REASON, COHORT, DRAFT, GROUP, OTHER_GROUP, PROGRAM, REASON_ENTRIES, SCOPE, SKILLS,
+    SUBMIT_REASON, TENANT, fictional_id,
 )
 
 from qisha.modules.m01 import session
@@ -219,12 +220,12 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
     def test_definition_detail_uses_the_scoped_staff_schema(self):
         path, draft_etag, draft = self.create_draft()
         status, submitted_headers, submitted = self.request(
-            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=draft_etag,
+            "POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=draft_etag,
         )
         self.assertEqual(status, 200, submitted)
         reviewer = self.step_up(self.reviewer)
         status, headers, approved = self.request(
-            "POST", path + "/approve", actor=reviewer, body=REASON, etag=submitted_headers["etag"],
+            "POST", path + "/approve", actor=reviewer, body=APPROVE_REASON, etag=submitted_headers["etag"],
         )
         self.assertEqual(status, 200, approved)
         expected_fields = {
@@ -283,13 +284,13 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
             403, "forbidden",
         )
         self.assert_problem(
-            self.request("POST", path + "/submit", actor=self.peer_trainer, body=REASON, etag=headers["etag"]),
+            self.request("POST", path + "/submit", actor=self.peer_trainer, body=SUBMIT_REASON, etag=headers["etag"]),
             403, "forbidden",
         )
 
         # Submit with current ETag, then PATCH is blocked with 409 state_conflict (and stale ETag -> 412).
         status, sub_headers, submitted = self.request(
-            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=headers["etag"],
+            "POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=headers["etag"],
         )
         self.assertEqual(status, 200, submitted)
         self.assert_problem(
@@ -349,12 +350,12 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
     def test_decision_notes_are_referenced_without_exposing_the_text(self):
         path, etag, draft = self.create_draft()
         reviewer = self.step_up(self.reviewer)
-        for action, actor, event_type in (
-            ("submit", self.trainer, "definition.submitted"),
-            ("approve", reviewer, "definition.approved"),
+        for action, actor, event_type, payload in (
+            ("submit", self.trainer, "definition.submitted", SUBMIT_REASON),
+            ("approve", reviewer, "definition.approved", APPROVE_REASON),
         ):
             note = f"Synthetic {action} justification"
-            reason = {"reason": {**REASON["reason"], "note": f" {note} "}}
+            reason = {"reason": {**payload["reason"], "note": f" {note} "}}
             status, headers, body = self.request("POST", f"{path}/{action}", actor=actor,
                                                  body=reason, etag=etag)
             self.assertEqual(status, 200, body)
@@ -382,7 +383,7 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
             503, "unavailable",
         )
         self.assert_problem(
-            self.request("POST", path + "/submit", actor=self.trainer, body=REASON, etag=etag),
+            self.request("POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=etag),
             503, "unavailable",
         )
         self.audit_available = True
@@ -393,13 +394,13 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(detail["content"], DRAFT["content"])
 
         status, sub_headers, _ = self.request(
-            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=etag,
+            "POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=etag,
         )
         self.assertEqual(status, 200)
         reviewer = self.step_up(self.reviewer)
         self.audit_available = False
         self.assert_problem(
-            self.request("POST", path + "/approve", actor=reviewer, body=REASON, etag=sub_headers["etag"]),
+            self.request("POST", path + "/approve", actor=reviewer, body=APPROVE_REASON, etag=sub_headers["etag"]),
             503, "unavailable",
         )
         self.audit_available = True

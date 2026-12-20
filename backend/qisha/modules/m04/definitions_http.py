@@ -224,10 +224,11 @@ class _DefinitionsHandler:
         self._check_publication(actor, skill, action)
         return True
 
-    def _check_publication(self, actor, skill, action):
+    def _check_publication(self, actor, skill, action, *, after_approval=False):
         if self._access.publication_failure(
             actor, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=action, now=self._clock(),
+            after_approval=after_approval,
         ):
             raise _StoreForbidden
 
@@ -536,7 +537,7 @@ class _DefinitionsHandler:
                 return self._deny(
                     "precondition_failed", actor, now, action, headers, request_id, skill=skill,
                 )
-            self._check_publication(actor, skill, action)
+            self._check_publication(actor, skill, action, after_approval=action == "A")
             return _json(200, updated.projection(request_id), etag=updated.etag)
 
 

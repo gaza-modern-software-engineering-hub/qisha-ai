@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from importlib import import_module
 from importlib.util import find_spec
 from json import dumps, loads
@@ -26,14 +27,19 @@ from test_f05_04_session import NOW, ORIGIN, POLICY
 
 from qisha.modules.m01 import session
 from qisha.modules.m01.contracts import Role
+from qisha.modules.m02.institutional_delegation import InstitutionalDelegationService
 from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m12.contracts import AuditOutcome
 
 
 ADAPTER = "qisha.modules.m04.definitions_http"
 SKILLS = "/api/v1/definitions/skills"
-REASON = {"reason": {"code": "synthetic_definition_review"}}
-REASON_ENTRIES = tuple((status, REASON["reason"]["code"]) for status in ("submitted", "approved"))
+SUBMIT_REASON = {"reason": {"code": "skill_ready_for_review"}}
+APPROVE_REASON = {"reason": {"code": "skill_meets_review_requirements"}}
+REASON_ENTRIES = (
+    ("submitted", SUBMIT_REASON["reason"]["code"]),
+    ("approved", APPROVE_REASON["reason"]["code"]),
+)
 
 
 def fictional_id(label):
@@ -261,7 +267,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         path, _ = self.create_draft()
         original, _ = self.read(path, self.trainer)
         headers, submitted = self.expect(200, self.request(
-            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=original,
+            "POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=original,
         ))
         self.assertEqual(submitted["status"], "submitted")
         current, detail = self.read(path, self.reviewer)
@@ -271,7 +277,7 @@ class SkillDefinitionHTTPContracts(unittest.TestCase):
         return path, original, current
 
     def approve(self, path, actor, etag):
-        return self.request("POST", path + "/approve", actor=actor, body=REASON, etag=etag)
+        return self.request("POST", path + "/approve", actor=actor, body=APPROVE_REASON, etag=etag)
 
     def test_d02_and_d03_create_and_read_l2_skill_draft(self):
         path, draft = self.create_draft()
@@ -447,11 +453,6 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         )
         self.role_assignments = {}
         with fixture.connect() as sql:
-            with sql.cursor() as cursor:
-                cursor.executemany("""
-                    INSERT INTO defs.definition_reason_code (status, code) VALUES (%s, %s)
-                    ON CONFLICT DO NOTHING
-                """, REASON_ENTRIES)
             sql.execute("""
                 INSERT INTO core.cohort (tenant_id, id, program_id, cohort_code, period)
                 VALUES (%s, %s, %s, 'M04-OTHER', '[2030-01-01,2030-02-01)')
@@ -508,6 +509,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                 (self.tenant_id, self.program_id, self.cohort_id, None),
                 (self.tenant_id, self.program_id, self.other_cohort_id, None),
                 (self.tenant_id, self.program_id, self.cohort_id, str(self.fixture.group)),
+                (self.tenant_id, self.program_id, self.cohort_id, str(self.fixture.other_group)),
             },
             clock=lambda: self.now,
             replay_ttl=timedelta(minutes=5),
@@ -557,14 +559,20 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         """), ["1", "1", "definition.drafted", "definition.replayed"])
 
     def test_decision_reason_membership_is_specific_to_the_transition(self):
-        submitted_code = "synthetic_submit_only"
-        approved_code = "synthetic_approve_only"
+        submitted_code = SUBMIT_REASON["reason"]["code"]
+        approved_code = APPROVE_REASON["reason"]["code"]
         with self.fixture.connect() as sql:
-            sql.execute("""
-                INSERT INTO defs.definition_reason_code (status, code)
-                VALUES ('submitted', %s), ('approved', %s)
-                ON CONFLICT DO NOTHING
-            """, (submitted_code, approved_code))
+            self.assertEqual(sql.execute("""
+                SELECT catalogue_id, catalogue_version, status, code, label_en, label_ar,
+                       decision_reference, active
+                FROM defs.definition_reason_code ORDER BY status
+            """).fetchall(), [
+                ("m15.skill_definition_decision", "1.0.0", "approved", approved_code,
+                 "Meets the review requirements", "يستوفي متطلبات المراجعة",
+                 "PR29-PO-functional-approval", True),
+                ("m15.skill_definition_decision", "1.0.0", "submitted", submitted_code,
+                 "Ready for review", "جاهز للمراجعة", "PR29-PO-functional-approval", True),
+            ])
 
         path, _ = self.create_draft()
         original, _ = self.read(path, self.trainer)
@@ -574,6 +582,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                                 body={"reason": {"code": code}})
 
         self.problem(422, "validation_failed", decide("submit", self.trainer, original, approved_code))
+        self.problem(422, "validation_failed", decide("submit", self.trainer, original, "unlisted_reason"))
         self.assertEqual(self.read(path, self.trainer)[0], original)
         headers, _ = self.expect(200, decide("submit", self.trainer, original, submitted_code))
         submitted = headers["etag"]
@@ -581,13 +590,26 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         self.problem(422, "validation_failed", decide("approve", reviewer, submitted, submitted_code))
 
         with self.fixture.connect() as sql:
-            removed = sql.execute("""
-                DELETE FROM defs.definition_reason_code WHERE status = 'approved' RETURNING code
-            """).fetchall()
-        self.addCleanup(self.restore_approval_reasons, removed)
-        self.assertIn((approved_code,), removed)
-        self.problem(503, "unavailable", decide("approve", reviewer, submitted, approved_code))
+            sql.execute("UPDATE defs.definition_reason_code SET active = false WHERE status = 'approved'")
+        self.addCleanup(self.reactivate_approval_reason)
+        self.problem(422, "validation_failed", decide("approve", reviewer, submitted, approved_code))
         self.assertEqual(self.read(path, self.trainer)[0], submitted)
+        with self.fixture.connect() as sql:
+            entry = sql.execute("""
+                DELETE FROM defs.definition_reason_code WHERE (status, code) = ('approved', %s)
+                RETURNING catalogue_id, catalogue_version, status, code, label_en, label_ar, decision_reference
+            """, (approved_code,)).fetchone()
+        self.assertIsNotNone(entry)
+        try:
+            self.problem(503, "unavailable", decide("approve", reviewer, submitted, approved_code))
+            self.assertEqual(self.read(path, self.trainer)[0], submitted)
+        finally:
+            with self.fixture.connect() as sql:
+                sql.execute("""
+                    INSERT INTO defs.definition_reason_code
+                        (catalogue_id, catalogue_version, status, code, label_en, label_ar, decision_reference, active)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, true)
+                """, entry)
         with self.fixture.connect() as sql:
             self.assertEqual(sql.execute("""
                 SELECT event_type, reason_code FROM audit.audit_event
@@ -596,52 +618,77 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             """, (self.tenant_id, path.rsplit("/", 1)[1])).fetchall(),
                 [("definition.submitted", submitted_code)])
 
-        self.restore_approval_reasons(removed)
         _, approved = self.expect(200, decide("approve", reviewer, submitted, approved_code))
         self.assertEqual(approved["status"], "approved")
 
-    def restore_approval_reasons(self, codes):
-        with self.fixture.connect() as sql, sql.cursor() as cursor:
-            cursor.executemany("""
-                INSERT INTO defs.definition_reason_code (status, code)
-                VALUES ('approved', %s) ON CONFLICT DO NOTHING
-            """, codes)
+    def reactivate_approval_reason(self):
+        with self.fixture.connect() as sql:
+            sql.execute("UPDATE defs.definition_reason_code SET active = true WHERE status = 'approved'")
 
-    def test_cohort_reviewer_cannot_approve_a_group_skill(self):
+    def add_group_role(self, name, role, group):
         fixture = self.fixture
-        trainer = self.identities["trainer"].user_id
+        user = self.identities[name].user_id
         with fixture.connect() as sql:
             sql.execute("""
                 INSERT INTO gov.role_assignment (tenant_id, id, user_id, role, program_id,
                     cohort_id, group_id, validity, requested_by, approved_by, audit_ref)
-                VALUES (%s, %s, %s, 'Trainer', %s, %s, %s,
+                VALUES (%s, %s, %s, %s, %s, %s, %s,
                     tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
-            """, (self.tenant_id, uuid4(), trainer, fixture.program, fixture.cohort, fixture.group,
+            """, (self.tenant_id, uuid4(), user, role.value, fixture.program, fixture.cohort, group,
                   fixture.requester, fixture.reviewer, uuid4()))
-            sql.execute("""
-                INSERT INTO core.staff_assignment
-                    (tenant_id, id, user_id, program_id, cohort_id, group_id, duty, validity)
-                VALUES (%s, %s, %s, %s, %s, %s, 'trainer',
-                    tstzrange(clock_timestamp() - interval '1 minute', NULL))
-            """, (self.tenant_id, uuid4(), trainer, fixture.program, fixture.cohort, fixture.group))
+            if role is Role.TRAINER:
+                sql.execute("""
+                    INSERT INTO core.staff_assignment
+                        (tenant_id, id, user_id, program_id, cohort_id, group_id, duty, validity)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'trainer',
+                        tstzrange(clock_timestamp() - interval '1 minute', NULL))
+                """, (self.tenant_id, uuid4(), user, fixture.program, fixture.cohort, group))
 
-        # A fresh canonical session binds the newly seeded Trainer group scope.
-        self.trainer = self.sign_in("trainer")
+    def create_group_draft(self, group, code):
+        draft = self.draft_body
+        self.draft_body = {**draft, "code": code, "scope": {**self.scope, "group_id": str(group)}}
+        try:
+            return self.create_draft()[0]
+        finally:
+            self.draft_body = draft
+
+    def submit_group_draft(self, path):
+        original, _ = self.read(path, self.trainer)
+        headers, submitted = self.expect(200, self.request(
+            "POST", path + "/submit", actor=self.trainer, body=SUBMIT_REASON, etag=original,
+        ))
+        self.assertEqual(submitted["status"], "submitted")
+        return headers["etag"]
+
+    def institutional_reviewer(self, purpose):
+        fixture = self.fixture
+        capability = token_urlsafe(32)
+        with fixture.connect() as sql:
+            sql.execute("""
+                INSERT INTO int001_private.institutional_capability
+                    (tenant_id, token_sha256, issuer_id, program_id, cohort_id, group_id,
+                     operator_one, operator_two, evidence_sha256, validity, purpose)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        tstzrange(clock_timestamp() - interval '2 minutes',
+                                  clock_timestamp() + interval '20 minutes'), %s)
+            """, (fixture.tenant, sha256(capability.encode()).digest(), fixture.requester,
+                  fixture.program, fixture.cohort, fixture.group, uuid4(), uuid4(),
+                  sha256(b"Synthetic two-person institutional review evidence").digest(), purpose))
+        return InstitutionalDelegationService(self.sessions.open_credential, capability)
+
+    def test_cohort_reviewer_cannot_approve_a_group_skill(self):
+        fixture = self.fixture
         cohort_path, _, cohort_etag = self.submit()
         reviewer = self.step_up(self.reviewer)
         self.expect(200, self.approve(cohort_path, reviewer, cohort_etag))
 
-        group_scope = {**self.scope, "group_id": str(fixture.group)}
-        self.draft_body = {**self.draft_body, "scope": group_scope}
-        path, _ = self.create_draft()
-        original, _ = self.read(path, self.trainer)
-        headers, submitted = self.expect(200, self.request(
-            "POST", path + "/submit", actor=self.trainer, body=REASON, etag=original,
-        ))
-        self.assertEqual(submitted["status"], "submitted")
-        self.problem(404, "not_found", self.approve(path, reviewer, headers["etag"]))
+        self.add_group_role("trainer", Role.TRAINER, fixture.group)
+        self.trainer = self.sign_in("trainer")
+        path = self.create_group_draft(fixture.group, "L2-GROUP-WITHOUT-GRANT")
+        etag = self.submit_group_draft(path)
+        self.problem(404, "not_found", self.approve(path, reviewer, etag))
         current, detail = self.read(path, self.trainer)
-        self.assertEqual((current, detail["status"]), (headers["etag"], "submitted"))
+        self.assertEqual((current, detail["status"]), (etag, "submitted"))
 
         skill_id = path.rsplit("/", 1)[1]
         with fixture.connect() as sql:
@@ -658,6 +705,153 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
                   AND resource_type = 'R07' AND event_type = 'access.decision'
             """, (self.tenant_id, skill_id, self.identities["reviewer"].user_id)).fetchall(),
                 [("denied", "scope_denied", "R", None)])
+
+    def test_issued_group_review_is_purpose_bound_and_revocable(self):
+        fixture = self.fixture
+        self.add_group_role("trainer", Role.TRAINER, fixture.group)
+        self.add_group_role("trainer", Role.TRAINER, fixture.other_group)
+        self.trainer = self.sign_in("trainer")
+        self.add_group_role("reviewer", Role.EXPERT_APPROVER, fixture.group)
+        reviewer = self.sign_in("reviewer")
+        path = self.create_group_draft(fixture.group, "L2-GROUP-REVIEW")
+        now = datetime.now(UTC)
+        scope = {
+            "expert": self.identities["reviewer"].user_id, "program": fixture.program,
+            "cohort": fixture.cohort, "group": fixture.group, "valid_from": now - timedelta(seconds=15),
+            "valid_until": now + timedelta(minutes=4),
+        }
+        r02 = self.institutional_reviewer("r02_authority_review")
+        self.assertIsNotNone(r02.issue(issuance_key=uuid4(), **scope))
+        self.assertIsNone(r02.issue_skill_group_review(issuance_key=uuid4(), **scope))
+        etag = self.submit_group_draft(path)
+        self.problem(404, "not_found", self.request("GET", path, actor=reviewer))
+        self.problem(404, "not_found", self.approve(path, reviewer, etag))
+
+        r07 = self.institutional_reviewer("r07_skill_group_review")
+        key = uuid4()
+        grant = r07.issue_skill_group_review(issuance_key=key, **scope)
+        self.assertIsNotNone(grant)
+        self.assertEqual(r07.issue_skill_group_review(issuance_key=key, **scope), grant)
+        self.assertIsNone(r07.issue(issuance_key=uuid4(), **scope))
+        self.assertIsNone(r07.issue_skill_group_review(
+            issuance_key=uuid4(), **{**scope, "group": fixture.other_group},
+        ))
+        read_tag, detail = self.read(path, reviewer)
+        self.assertEqual((read_tag, detail["status"]), (etag, "submitted"))
+        self.problem(403, "reauth_required", self.approve(path, reviewer, etag))
+        reviewer = self.step_up(reviewer)
+        sibling = self.create_group_draft(fixture.other_group, "L2-SIBLING-REVIEW")
+        sibling_etag = self.submit_group_draft(sibling)
+        self.problem(404, "not_found", self.request("GET", sibling, actor=reviewer))
+        self.problem(404, "not_found", self.approve(sibling, reviewer, sibling_etag))
+
+        approved = self.approve_before_group_withdrawal(r07, grant, path, reviewer, etag)
+        self.assertEqual((approved["status"], approved["approved_by"]),
+                         ("approved", self.identities["reviewer"].user_id))
+        with fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT event.versions FROM audit.audit_event AS event
+                JOIN defs.definition_approval AS approval
+                  ON (approval.tenant_id, approval.audit_ref) = (event.tenant_id, event.id)
+                WHERE (approval.tenant_id, approval.artifact_id) = (%s, %s)
+            """, (self.tenant_id, approved["id"])).fetchone(), ([f"r07_group_review:{grant}"],))
+        self.problem(404, "not_found", self.request("GET", path, actor=reviewer))
+        grant = r07.issue_skill_group_review(issuance_key=uuid4(), **scope)
+        self.assertIsNotNone(grant)
+        pending = self.create_group_draft(fixture.group, "L2-WITHDRAWN-REVIEW")
+        self.problem(404, "not_found", self.request("GET", pending, actor=reviewer))
+        pending_etag = self.submit_group_draft(pending)
+        self.withdraw_group_before_approval(r07, grant, pending, reviewer, pending_etag)
+        self.assertFalse(r07.withdraw_skill_group_review(grant))
+        self.assertEqual(self.read(pending, self.trainer)[0], pending_etag)
+        expired_grant = r07.issue_skill_group_review(issuance_key=uuid4(), **scope)
+        self.assertIsNotNone(expired_grant)
+        with fixture.connect() as sql:
+            sql.execute("""
+                UPDATE gov.independent_delegation
+                SET validity = tstzrange(lower(validity), clock_timestamp() - interval '1 second')
+                WHERE (tenant_id, id) = (%s, %s)
+            """, (self.tenant_id, expired_grant))
+        self.problem(404, "not_found", self.request("GET", pending, actor=reviewer))
+        self.problem(404, "not_found", self.approve(pending, reviewer, pending_etag))
+        # Begin the replacement after the expired grant's interval.
+        with fixture.connect() as sql:
+            (replacement_start,) = sql.execute("SELECT clock_timestamp()").fetchone()
+        self.assertIsNotNone(r07.issue_skill_group_review(
+            issuance_key=uuid4(), **{**scope, "valid_from": replacement_start},
+        ))
+        self.assertEqual(self.read(pending, reviewer)[0], pending_etag)
+        with fixture.connect() as sql:
+            updated = sql.execute("""
+                UPDATE core.staff_assignment
+                SET revoked_at = clock_timestamp(), revocation_reason = 'synthetic_duty_withdrawn',
+                    version = version + 1
+                WHERE (tenant_id, user_id, program_id, cohort_id, duty) = (%s, %s, %s, %s, 'reviewer')
+                  AND group_id IS NULL AND revoked_at IS NULL
+            """, (self.tenant_id, self.identities["reviewer"].user_id, fixture.program, fixture.cohort))
+            self.assertEqual(updated.rowcount, 1)
+        self.problem(404, "not_found", self.request("GET", pending, actor=reviewer))
+        self.problem(404, "not_found", self.approve(pending, reviewer, pending_etag))
+        with fixture.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT count(*) FROM audit.audit_event
+                WHERE tenant_id = %s AND event_type = 'definition.approved'
+            """, (self.tenant_id,)).fetchone(), (1,))
+
+    def approve_before_group_withdrawal(self, institution, grant, path, reviewer, etag):
+        ready, release = Event(), Event()
+        pids = []
+
+        @contextmanager
+        def hold_approval(proof):
+            with self.preflight(proof) as sql:
+                yield sql
+                pids.append(sql.info.backend_pid)
+                ready.set()
+                if not release.wait(timeout=8):
+                    raise TimeoutError("Group approval commit was not released")
+
+        peer = type(self)()
+        self.addCleanup(peer.doCleanups)
+        peer._start_server(self.make_handler(open_application=hold_approval))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            approving = pool.submit(peer.approve, path, reviewer, etag)
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                withdrawing = pool.submit(institution.withdraw_skill_group_review, grant)
+                self.fixture.await_any_fence_writer(pids[0], "qisha_int001_m01")
+                self.assertFalse(withdrawing.done())
+            finally:
+                release.set()
+            _, body = self.expect(200, approving.result(timeout=5))
+            self.assertTrue(withdrawing.result(timeout=5))
+        return body
+
+    def withdraw_group_before_approval(self, institution, grant, path, reviewer, etag):
+        ready, release = Event(), Event()
+        pids = []
+
+        @contextmanager
+        def hold_withdrawal():
+            with institution.open_credential() as sql:
+                yield sql
+                pids.append(sql.info.backend_pid)
+                ready.set()
+                if not release.wait(timeout=8):
+                    raise TimeoutError("Group withdrawal commit was not released")
+
+        held_institution = InstitutionalDelegationService(hold_withdrawal, institution.capability)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            withdrawing = pool.submit(held_institution.withdraw_skill_group_review, grant)
+            try:
+                self.assertTrue(ready.wait(timeout=5))
+                approving = pool.submit(self.approve, path, reviewer, etag)
+                self.fixture.await_any_fence_writer(pids[0], postgres.APP)
+                self.assertFalse(approving.done())
+            finally:
+                release.set()
+            self.assertTrue(withdrawing.result(timeout=5))
+            self.problem(404, "not_found", approving.result(timeout=5))
 
     def test_authenticated_csrf_denial_persists_without_drafting(self):
         response = self.request("POST", SKILLS, actor=self.trainer, body=self.draft_body,
@@ -691,6 +885,12 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
             self.assertEqual(sql.execute("""
                 SELECT has_table_privilege('qisha_app', 'defs.definition_justification', 'SELECT')
             """).fetchone(), (False,))
+            self.assertEqual(sql.execute("""
+                SELECT has_table_privilege('qisha_app', 'defs.definition_reason_code', 'SELECT'),
+                       has_table_privilege('qisha_app', 'defs.definition_reason_code',
+                                           'INSERT,UPDATE,DELETE,TRUNCATE'),
+                       has_any_column_privilege('qisha_app', 'defs.definition_reason_code', 'INSERT,UPDATE')
+            """).fetchone(), (True, False, False))
 
     def test_competing_approvals_persist_one_decision_and_its_justification(self):
         path, _, etag = self.submit()
@@ -705,7 +905,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         def approve(service):
             barrier.wait(timeout=5)
             return service.request("POST", path + "/approve", actor=reviewer, etag=etag,
-                                   body={"reason": {**REASON["reason"], "note": note}})
+                                   body={"reason": {**APPROVE_REASON["reason"], "note": note}})
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(approve, (self, peer)))
@@ -867,7 +1067,7 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         try:
             self.problem(503, "unavailable", self.request(
                 "POST", path + "/approve", actor=reviewer, etag=etag,
-                body={"reason": {**REASON["reason"], "note": "Synthetic audit rollback note."}},
+                body={"reason": {**APPROVE_REASON["reason"], "note": "Synthetic audit rollback note."}},
             ))
             self.assertEqual(self.db.rows(postgres.ADMIN, f"""
                 SELECT status, version, content_sha256 FROM defs.skill_version

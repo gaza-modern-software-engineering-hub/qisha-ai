@@ -256,7 +256,7 @@ try {
         if ($Skills) {
             $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
             $expectedCounts['test_s1_bl_004_skill_definitions_outages'] = 3
-            $expectedCounts['test_s1_bl_004_skill_definitions_red'] = 25
+            $expectedCounts['test_s1_bl_004_skill_definitions_red'] = 26
         }
         if ($Full -or (-not $AuthorityFoundation -and -not $Roster)) { $expectedCounts['test_f05_03_postgres'] = 11 }
         if ($Roster -and (-not $Skills -or $Full)) {

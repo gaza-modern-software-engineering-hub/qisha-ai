@@ -92,6 +92,9 @@ class _PostgresDefinitionStore:
                    AND NOT has_table_privilege(
                        actor.oid, 'defs.definition_reason_code', 'INSERT, UPDATE, DELETE, TRUNCATE'
                    )
+                   AND NOT has_any_column_privilege(
+                       actor.oid, 'defs.definition_reason_code', 'INSERT, UPDATE'
+                   )
                    AND (
                        SELECT count(*) = 5 AND bool_and(
                            relation.relrowsecurity AND relation.relforcerowsecurity
@@ -195,7 +198,7 @@ class _PostgresDefinitionStore:
 
     def reason_allowed(self, status, code):
         row = self._active().execute("""
-            SELECT count(*) AS entries, coalesce(bool_or(code = %s), false) AS allowed
+            SELECT count(*) AS entries, coalesce(bool_or(code = %s AND active), false) AS allowed
             FROM defs.definition_reason_code WHERE status = %s
         """, (code, status)).fetchone()
         if row is None or row["entries"] == 0:

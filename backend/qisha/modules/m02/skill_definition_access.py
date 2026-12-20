@@ -20,6 +20,7 @@ _FEATURES = policy.FeatureFlags(False, False, False)
 class SkillDefinitionAccess:
     normalize_headers = staticmethod(normalized_headers)
     policy_version = policy.POLICY_VERSION
+    _group_review_authority = None
 
     def __init__(self, sessions, assignments, record_event):
         self._sessions = sessions
@@ -69,7 +70,8 @@ class SkillDefinitionAccess:
             group_id=group, created_by=drafter,
         )
 
-    def fault(self, actor, *, scope, definition_id, state, drafter, action, now):
+    def fault(self, actor, *, scope, definition_id, state, drafter, action, now,
+              after_approval=False):
         if not self.current(actor):
             return "unauthenticated"
         if not isinstance(scope, tuple) or len(scope) != 3 or not scope[0]:
@@ -83,19 +85,30 @@ class SkillDefinitionAccess:
             return "not_found" if action is policy.Action.READ else "forbidden"
         duty, definition_projection = staff_access
         resource = self._resource(actor, scope, definition_id, state, drafter)
-        covered = self._sessions.role_covers(actor, scope)
+        group_review = (
+            self._group_review_authority is not None
+            and actor.active_role is policy.Role.EXPERT_APPROVER
+            and resource.group_id is not None
+            and action in (policy.Action.READ, policy.Action.APPROVE)
+        )
+        authority_current = None
+        if group_review:
+            def authority_current(principal, target, _as_of):
+                return self._group_review_authority(principal, target, after_approval)
+
         result = policy.authorize(
             principal=actor,
             resource=resource,
             action=action,
-            purpose="skill_definition",
+            purpose="skill_definition_group_review" if group_review else "skill_definition",
             as_of=now,
             features=_FEATURES,
-            assignments=self._assignments if covered else None,
+            assignments=(self._assignments if not group_review
+                         and self._sessions.role_covers(actor, scope) else None),
             assignment_duty=duty,
             grant=None,
             resolve_audit_reference=None,
-            authority_current=None,
+            authority_current=authority_current,
             fresh_step_up=(
                 action is policy.Action.APPROVE
                 and self._sessions.has_fresh_step_up(actor.session_id)
@@ -140,11 +153,12 @@ class SkillDefinitionAccess:
             return "not_found"
         return "forbidden"
 
-    def publication_failure(self, actor, *, scope, definition_id, state, drafter, action, now):
+    def publication_failure(self, actor, *, scope, definition_id, state, drafter, action, now,
+                            after_approval=False):
         """Revalidate session, role scope, assignment, drafter, and step-up before publishing."""
         return self.fault(
             actor, scope=scope, definition_id=definition_id, state=state,
-            drafter=drafter, action=action, now=now,
+            drafter=drafter, action=action, now=now, after_approval=after_approval,
         )
 
 
@@ -158,6 +172,20 @@ class CanonicalSkillDefinitionAccess(SkillDefinitionAccess):
             None, staff_reader, session_policy, unavailable,
         )
         super().__init__(self._authority, self._authority, record_event)
+
+    def _group_review_authority(self, actor, resource, after_approval):
+        from psycopg.rows import tuple_row
+
+        with self._authority.sql(actor.session_id) as sql:
+            if sql is None:
+                return False
+            with sql.cursor(row_factory=tuple_row) as cursor:
+                row = cursor.execute(
+                    "SELECT app.m04_group_review_current(%s, %s, %s, %s, %s, %s)",
+                    (actor.session_id, resource.program_id, resource.cohort_id,
+                     resource.group_id, resource.resource_id, after_approval),
+                ).fetchone()
+        return row == (True,)
 
     @contextmanager
     def session(self, headers, *, write):
