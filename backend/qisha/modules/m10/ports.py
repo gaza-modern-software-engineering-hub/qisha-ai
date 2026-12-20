@@ -10,3 +10,8 @@ def create_competency_service(source, permit=None, record_event=None):
     from .competency import CompetencyService
     return CompetencyService(source, permit=permit,
                              record_event=record_event)
+
+
+def create_competency_app(source, **bindings):
+    from .competency_http import create_competency_app as _create
+    return _create(source, **bindings)

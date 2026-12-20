@@ -60,3 +60,70 @@ class CompetencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+class CompetencyHttpTests(unittest.TestCase):
+    def test_actual_http_journey_and_regressions(self):
+        import json, threading, urllib.request, urllib.error
+        from wsgiref.simple_server import make_server
+        from qisha.composition import create_competency_profile
+        principals = {
+            "expert": EXPERT,
+            "trainee": {"user_id": "te-1", "tenant_id": "tenant-a",
+                        "role": "Trainee", "program_id": "program-1",
+                        "trainee_in_program_id": "tip-1"}}
+        events = []
+        app = create_competency_profile(
+            source=Source(),
+            resolve_principal=lambda e: principals.get(
+                e.get("HTTP_X_USER", "")),
+            permit=lambda p, s: True, record_event=events.append,
+            check_unsafe=lambda e, p: e.get("HTTP_X_CSRF") == "ok")
+        server = make_server("127.0.0.1", 0, app)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            def call(method, path, user, body=None, headers=None):
+                req = urllib.request.Request(
+                    base + path, method=method,
+                    data=json.dumps(body).encode() if body else None,
+                    headers={"X-User": user, "Content-Type":
+                             "application/json", **(headers or {})})
+                try:
+                    with urllib.request.urlopen(req) as r:
+                        return r.status, dict(r.headers), json.loads(
+                            r.read() or b"{}")
+                except urllib.error.HTTPError as e:
+                    return e.code, dict(e.headers), json.loads(
+                        e.read() or b"{}")
+            # CSRF absent -> 403
+            status, _, _ = call("POST", "/api/v1/competency-decisions",
+                                "expert", PAYLOAD,
+                                {"Idempotency-Key": "k1"})
+            self.assertEqual(status, 403)
+            status, headers, record = call(
+                "POST", "/api/v1/competency-decisions", "expert",
+                PAYLOAD, {"Idempotency-Key": "k1", "X-CSRF": "ok"})
+            self.assertEqual(status, 201)
+            self.assertIn("etag", headers)
+            self.assertEqual(events[0]["event_type"],
+                             "competency.decided")
+            # Trainee read: role only, no reviewer identity/reason_ref
+            status, _, view = call(
+                "GET", f"/api/v1/competency-decisions/{record['id']}",
+                "trainee")
+            self.assertEqual(status, 200)
+            self.assertNotIn("reviewer_id", view)
+            self.assertNotIn("reason_ref", view)
+            # Duplicate grain, new key -> 409 (permanent regression)
+            status, _, _ = call(
+                "POST", "/api/v1/competency-decisions", "expert",
+                PAYLOAD, {"Idempotency-Key": "k2", "X-CSRF": "ok"})
+            self.assertEqual(status, 409)
+            # Unhashable inputs -> typed errors
+            svc = service()
+            with self.assertRaises(CompetencyError):
+                svc.get(EXPERT, ["x"])
+            with self.assertRaises(CompetencyError):
+                svc.decide(dict(EXPERT, role=["ExpertApprover"]),
+                           dict(PAYLOAD), "k3")
+        finally:
+            server.shutdown()
