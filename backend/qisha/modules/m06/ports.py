@@ -8,6 +8,13 @@ def create_metrics_app(service, **bindings):
     return _create(service, **bindings)
 
 
+def completeness_dashboard(denominators, **bindings):
+    """Project authorized completeness through the M06 port."""
+    from .dashboard import completeness_dashboard as _project
+
+    return _project(denominators, **bindings)
+
+
 def ingest_committed(db, batch, rows):
     """Link synthetic observations only to a committed import/live job."""
     for locator, _, status in rows:

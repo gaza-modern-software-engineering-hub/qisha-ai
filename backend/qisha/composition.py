@@ -13,6 +13,7 @@ from qisha.modules.m03.ports import (
 )
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m06.ports import create_metrics_app
+from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -101,3 +102,30 @@ def create_metrics_profile(*, service, resolve_principal, permit,
     return create_metrics_app(
         service, resolve_principal=resolve_principal, permit=permit,
         proof_key=proof_key, disclosure_proof=disclosure_proof)
+
+
+def create_report_profile(*, source, resolve_principal, permit,
+                          proof_key, disclosure_proof, commit_report,
+                          commit_reproduction, check_unsafe):
+    """Compose API-RP-01/02/03 + API-M-07 only from complete bindings.
+
+    No aggregate export is composed in S2. Missing session, R22/R13
+    permit, M11 history proof, audit, released-cell ledger or CSRF
+    bindings refuse composition rather than exposing a report surface.
+    """
+    if source is None or not callable(resolve_principal) \
+            or not callable(permit) or not proof_key \
+            or not isinstance(proof_key, (str, bytes)) \
+            or (isinstance(proof_key, str)
+                and not _utf8_encodable(proof_key)) \
+            or not callable(disclosure_proof) \
+            or not callable(commit_report) \
+            or not callable(commit_reproduction) \
+            or not callable(check_unsafe):
+        raise ValueError("report_bindings_required")
+    return create_report_app(
+        source, resolve_principal=resolve_principal, permit=permit,
+        proof_key=proof_key, disclosure_proof=disclosure_proof,
+        commit_report=commit_report,
+        commit_reproduction=commit_reproduction,
+        check_unsafe=check_unsafe)
