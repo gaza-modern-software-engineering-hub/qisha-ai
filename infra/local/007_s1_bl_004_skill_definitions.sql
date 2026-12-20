@@ -308,7 +308,7 @@ BEGIN
     SELECT * INTO skill FROM defs.skill_version AS s
     WHERE (s.tenant_id,s.id,s.program_id,s.cohort_id,s.group_id)
         = (actor.tenant_id,p_skill_id,p_program,p_cohort,p_group)
-      AND s.kind IN ('skills', 'skill-maps', 'targets');
+      AND s.kind = 'skills';
     IF NOT FOUND THEN RETURN false; END IF;
     grant_ref := int001_private.r07_group_review_ref(actor.tenant_id,actor.user_id,actor.auth_epoch,actor.session_id,
         p_program,p_cohort,p_group,skill.drafted_by);
@@ -704,6 +704,12 @@ BEGIN
     FOR UPDATE;
     IF NOT FOUND THEN
         RETURN 'conflict';
+    END IF;
+    -- The recorded R07 delegation covers only D-06 on Batch 1 skills.
+    IF reviewer AND previous.group_id IS NOT NULL
+        AND previous.kind IN ('skills', 'skill-maps', 'targets')
+        AND (previous.kind <> 'skills' OR p_target_status <> 'approved') THEN
+        RAISE EXCEPTION 'Current skill definition authority is required' USING ERRCODE = '42501';
     END IF;
     SELECT * INTO actor FROM defs.require_skill_authority(
         p_session_proof, p_csrf_proof, previous.program_id, previous.cohort_id,

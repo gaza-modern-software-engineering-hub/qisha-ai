@@ -93,6 +93,14 @@ class SkillDefinitionAccess:
             return "not_found" if action is policy.Action.READ else "forbidden"
         duty, definition_projection = staff_access
         resource = self._resource(actor, scope, definition_id, state, drafter, kind)
+        if (
+            resource.resource_type == "R07"
+            and actor.active_role is policy.Role.EXPERT_APPROVER
+            and resource.group_id is not None
+            and kind != "skills"
+            and action in (policy.Action.READ, policy.Action.APPROVE)
+        ):
+            return "not_found"
         group_review = (
             self._group_review_authority is not None
             and resource.resource_type == "R07"

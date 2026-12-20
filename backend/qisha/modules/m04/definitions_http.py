@@ -520,6 +520,10 @@ class _DefinitionsHandler:
         if skill is None or skill.kind != kind or (actor.tenant_id, *skill.scope) not in self._scopes:
             return _problem("not_found", headers, request_id)
 
+        if (skill.scope[2] is not None and self._access.resource_type(kind) == "R07"
+                and subpath in ("reject", "retire")):
+            return _problem("not_found", headers, request_id)
+
         if subpath == "new-version" and method == "POST":
             if body is not None or query:
                 return _problem("malformed_request", headers, request_id)

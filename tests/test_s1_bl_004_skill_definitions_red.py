@@ -743,6 +743,10 @@ class PostgresSkillDefinitionHTTPContracts(SkillDefinitionHTTPContracts):
         self.assertEqual((read_tag, detail["status"]), (etag, "submitted"))
         self.problem(403, "reauth_required", self.approve(path, reviewer, etag))
         reviewer = self.step_up(reviewer)
+        self.problem(404, "not_found", self.request(
+            "POST", path + "/reject", actor=reviewer, etag=etag, body=APPROVE_REASON,
+        ))
+        self.assertEqual(self.read(path, reviewer)[0], etag)
         sibling = self.create_group_draft(fixture.other_group, "L2-SIBLING-REVIEW")
         sibling_etag = self.submit_group_draft(sibling)
         self.problem(404, "not_found", self.request("GET", sibling, actor=reviewer))
