@@ -18,6 +18,7 @@ from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 from qisha.modules.m15.ports import create_i18n_app
 from qisha.modules.m14.ports import create_lifecycle_app
+from qisha.modules.m13.ports import create_assessment_app
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -193,4 +194,15 @@ def create_lifecycle_profile(*, service, resolve_principal, check_unsafe):
         raise ValueError("lifecycle_bindings_required")
     return create_lifecycle_app(
         service, resolve_principal=resolve_principal,
+        check_unsafe=check_unsafe)
+
+def create_assessment_profile(*, assessment, survey=None, resolve_principal,
+                              check_unsafe):
+    """Compose API-AS-01..07 + API-SV-01..05 from complete bindings."""
+    if assessment is None \
+            or not callable(resolve_principal) \
+            or not callable(check_unsafe):
+        raise ValueError("assessment_bindings_required")
+    return create_assessment_app(
+        assessment, survey, resolve_principal=resolve_principal,
         check_unsafe=check_unsafe)
