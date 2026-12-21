@@ -107,10 +107,14 @@ class LifecycleService:
                 or payload.get("category") not in CATEGORIES \
                 or not (payload.get("period") is None or (
                     isinstance(payload.get("period"), str) and
+                    payload["period"] not in {"P", "PT"} and
                     re.fullmatch(
-                        r"P(?:[1-9]\d{0,3}Y|[1-9]\d{0,3}M|[1-9]\d{0,3}W|"
-                        r"[1-9]\d{0,4}D|T(?:[1-9]\d{0,3}H|"
-                        r"[1-9]\d{0,4}M|[1-9]\d{0,5}S))",
+                        r"P(?:[1-9]\d{0,3}W|"
+                        r"(?:[1-9]\d{0,3}Y)?(?:[1-9]\d{0,3}M)?"
+                        r"(?:[1-9]\d{0,4}D)?"
+                        r"(?:T(?:[1-9]\d{0,3}H(?:[1-9]\d{0,4}M)?"
+                        r"(?:[1-9]\d{0,5}S)?|[1-9]\d{0,4}M"
+                        r"(?:[1-9]\d{0,5}S)?|[1-9]\d{0,5}S))?)",
                         payload["period"]))) \
                 or not _safe(payload.get("justification_ref")) \
                 or not _safe(idempotency_key):

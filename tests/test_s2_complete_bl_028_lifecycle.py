@@ -59,6 +59,24 @@ class LifecycleTests(unittest.TestCase):
                  "justification_ref": "just-1"},
                 {"Idempotency-Key": "k1", "X-CSRF": "ok"})
             self.assertEqual(status, 201)
+            # Compound ISO-8601 duration (Codex regression): P1Y6M is
+            # accepted as a proposal only, never activated.
+            status, compound = call(
+                "POST", "/api/v1/retention-schedules", "oa",
+                {"category": "results", "period": "P1Y6M",
+                 "justification_ref": "just-2"},
+                {"Idempotency-Key": "k-compound", "X-CSRF": "ok"})
+            self.assertEqual(status, 201)
+            self.assertEqual(compound["period"], "P1Y6M")
+            self.assertEqual(compound["state"], "proposed")
+            self.assertFalse(compound["automatic_deletion"])
+            for bad in ("P", "PT", "P1YT", "P6M1Y", "P1Y6X", "P0D"):
+                status, _ = call(
+                    "POST", "/api/v1/retention-schedules", "oa",
+                    {"category": "results", "period": bad,
+                     "justification_ref": "just-bad"},
+                    {"Idempotency-Key": "k-" + bad, "X-CSRF": "ok"})
+                self.assertEqual(status, 422, bad)
             status, proposed = call(
                 "POST", "/api/v1/retention-schedules", "oa",
                 {"category": "results", "period": None,
