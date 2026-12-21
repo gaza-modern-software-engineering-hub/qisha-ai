@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
-from .engine import compute, project
+from .engine import compute
+from .projection import project_metrics
 
 _INPUTS = {
     "eligible", "observations", "target", "bounds", "applicability",
@@ -209,13 +210,13 @@ def reproduce(run, snapshot=None):
         return {"match": True, "state": run.state, "result": result}
 
 
-def project_current(run, *, min_cell=5):
-    """Project a verified current run through the existing local privacy floor."""
+def project_current(run, *, min_cell=5, language="en"):
+    """Format an internal candidate from a verified current run."""
     with _LIFECYCLE:
         outcome = reproduce(run)
         if not outcome["match"] or outcome["state"] != "current":
             raise ValueError("current_reproduction_required")
-        return project(outcome["result"], min_cell=min_cell)
+        return project_metrics(outcome["result"], floor=min_cell, language=language)
 
 
 def mark_stale(runs, dependents, *, reason, record_event=None):

@@ -94,7 +94,11 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(reproduce(altered)["reason"], "exact_result_changed")
         with self.assertRaisesRegex(ValueError, "current_reproduction_required"):
             project_current(altered)
-        self.assertNotIn("manifest_sha256", project_current(stored))
+        projection = project_current(stored)
+        self.assertEqual(set(projection), {"status", "denominators", "metrics", "labels"})
+        self.assertEqual(projection["denominators"], dict.fromkeys(
+            ("E", "K", "V", "A"), {"state": "withheld"}))
+        self.assertEqual(projection["metrics"], project_current(stored, language="ar")["metrics"])
         malformed = CalculationRun.from_storage(self.run_record.id, **{
             **row, "snapshot_payload": None,
         })

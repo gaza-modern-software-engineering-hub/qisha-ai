@@ -178,14 +178,19 @@ def aggregate(results):
     )
 
 
-def project(result, *, min_cell=5):
-    """Apply the local cell floor to fixed slots before any release proof."""
+def _hidden_count_cells(result, min_cell):
     if type(min_cell) is not int or min_cell < 5:
         raise ValueError("floor_below_5_refused")
     hidden = {key for key in ("E", "K", "V", "A") if result[key] < min_cell}
     for parent, child in (("E", "K"), ("E", "V"), ("V", "A")):
         if result[parent] - result[child] < min_cell or parent in hidden:
             hidden.add(child)
+    return hidden
+
+
+def project(result, *, min_cell=5):
+    """Apply the local cell floor to fixed slots before any release proof."""
+    hidden = _hidden_count_cells(result, min_cell)
     withheld = {"state": "withheld"}
     out = {key: withheld.copy() if key in hidden else result[key]
            for key in ("E", "K", "V", "A")}
