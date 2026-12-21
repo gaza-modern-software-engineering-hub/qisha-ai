@@ -226,7 +226,7 @@ class PostgresGovernanceHandler:
         subject = filters.get(subject_field)
         if (not fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 200
                 or ("state" in filters and state not in {item.value for item in GrantStatus})
-                or (grant_type is not None and grant_type not in _REQUESTABLE_GRANTS)
+                or (grant_type is not None and grant_type not in GrantType.__members__)
                 or (subject is not None and _uuid(subject) is None)):
             return _problem("malformed_request", headers)
         with self.open_application(proof) as sql:
@@ -245,7 +245,7 @@ class PostgresGovernanceHandler:
             visible = [self._project(result) for result, in results if result["id"] > after
                        and (not state or state == result["state"])
                        and (subject is None or subject == result["subject_id"])
-                       and (grant_type is None or _REQUESTABLE_GRANTS[grant_type].value == result["grant_type"])]
+                       and (grant_type is None or GrantType[grant_type].value == result["grant_type"])]
         project = _representation if kind == "role" else _grant_payload
         if target:
             if not visible:

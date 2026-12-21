@@ -110,13 +110,29 @@ def create_metrics_profile(*, service, resolve_principal, permit,
 
 def create_report_profile(*, source, resolve_principal, permit,
                           proof_key, disclosure_proof, commit_report,
-                          commit_reproduction, check_unsafe):
+                          commit_reproduction, check_unsafe,
+                          verify_export_grant=None, check_step_up=None,
+                          commit_export=None, record_export_denial=None,
+                          load_export_requests=None, export_clock=None):
     """Compose API-RP-01/02/03 + API-M-07 only from complete bindings.
 
-    No aggregate export is composed in S2. Missing session, R22/R13
-    permit, M11 history proof, audit, released-cell ledger or CSRF
-    bindings refuse composition rather than exposing a report surface.
+    Aggregate export (API-RP-04/05, S3-BL-020) is composed only when
+    the complete export binding set is supplied: independent EXPORT
+    grant verification, fresh step-up, atomic export_request+audit
+    commit, denial recording, the RP-05 persisted-metadata loader
+    and a clock (grant-window and ordering obligation).  A partial
+    set refuses composition;
+    no set leaves the export routes unbound (404).  Missing session,
+    R22/R13 permit, M11 history proof, audit, released-cell ledger
+    or CSRF bindings refuse composition rather than exposing a
+    report surface.
     """
+    export_bindings = (verify_export_grant, check_step_up, commit_export,
+                       record_export_denial, load_export_requests,
+                       export_clock)
+    if any(binding is not None for binding in export_bindings) \
+            and not all(callable(binding) for binding in export_bindings):
+        raise ValueError("export_bindings_required")
     if source is None or not callable(resolve_principal) \
             or not callable(permit) or not proof_key \
             or not isinstance(proof_key, (str, bytes)) \
@@ -132,7 +148,12 @@ def create_report_profile(*, source, resolve_principal, permit,
         proof_key=proof_key, disclosure_proof=disclosure_proof,
         commit_report=commit_report,
         commit_reproduction=commit_reproduction,
-        check_unsafe=check_unsafe)
+        check_unsafe=check_unsafe,
+        verify_export_grant=verify_export_grant,
+        check_step_up=check_step_up, commit_export=commit_export,
+        record_export_denial=record_export_denial,
+        load_export_requests=load_export_requests,
+        export_clock=export_clock)
 
 
 def create_passport_profile(*, source, resolve_principal, permit,

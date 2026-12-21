@@ -396,6 +396,13 @@ class ReportService:
             "cohort_id": source.get("cohort_id")
             if isinstance(source, dict) else principal.get("cohort_id"),
             "report_type": request["report_type"],
+            "program_id": source.get("program_id")
+            if isinstance(source, dict)
+            and _safe(source.get("program_id")) else None,
+            "group_id": source.get("group_id")
+            if isinstance(source, dict)
+            and _safe(source.get("group_id")) else None,
+            "language": request["language"],
             "creator_id": principal["user_id"],
             "calculation_run_id": request["calculation_run_id"],
             "loop_id": request.get("loop_id"),
@@ -508,6 +515,22 @@ class ReportService:
         next_cursor = page[-1]["id"] \
             if start + limit < len(items) else None
         return {"items": page, "next_cursor": next_cursor}
+
+    def validate_principal(self, principal):
+        return self._principal(principal)
+
+    def permit_decision(self, principal, resource, action, scope):
+        return self._permit(principal, resource, action, scope)
+
+    def visible_snapshot(self, principal, report_id):
+        """(record, projection) copies iff currently visible/proved."""
+        record = self.reports.get(report_id)
+        if record is None:
+            return None
+        projection = self._visible(principal, record)
+        if projection is None:
+            return None
+        return copy.deepcopy(record), projection
 
     def get_report(self, principal, report_id):
         principal = self._principal(principal)

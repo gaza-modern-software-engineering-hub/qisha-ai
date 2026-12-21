@@ -507,7 +507,8 @@ class _GrantHandler:
         requested_type = filters.get("grant_type", [None])[0]
         requested_state = filters.get("state", [None])[0]
         if ((subject is not None and _uuid(subject) is None)
-                or (requested_type is not None and requested_type not in _REQUESTABLE_GRANTS)
+                or (requested_type is not None
+                    and requested_type not in GrantType.__members__)
                 or (requested_state is not None and requested_state.upper() not in GrantStatus.__members__)):
             return self._deny("validation_failed", headers, actor, now)
         if actor.role is Role.ORG_ADMIN and not self._sessions.role_covers(actor):
@@ -719,6 +720,100 @@ class _GrantHandler:
                     and self._approval_recorded(row)):
                 return _policy_grant(row, GrantStatus.ACTIVE)
         return None
+
+    def authorize_export(self, *, tenant_id, user_id, session_id,
+                         grant_id, scope):
+        """Verify an active independent EXPORT grant for one export.
+
+        ``scope`` is the report scope mapping with program_id /
+        cohort_id / group_id.  Returns the grant facts for the M11
+        export binder, or ``None`` for every refusal (expired,
+        revoked, out-of-scope, another grantee, missing step-up,
+        unknown grant) so callers cannot distinguish them.  The PDP
+        R23 EXPORT cell is evaluated with the export feature enabled
+        only inside this verified-grant path; the ME must also hold
+        a current ``me_officer`` staff assignment covering the scope.
+        """
+        try:
+            tenant = _uuid(tenant_id)
+            user = _uuid(user_id)
+            grant_key = _uuid(grant_id)
+            program = _uuid(scope.get("program_id"))
+            cohort = _uuid(scope.get("cohort_id"))
+            group = _uuid(scope.get("group_id")) \
+                if scope.get("group_id") is not None else None
+        except AttributeError:
+            return None
+        if None in (tenant, user, grant_key, program, cohort) \
+                or (scope.get("group_id") is not None and group is None):
+            return None
+        with self._lock, self._sessions.credential_change():
+            identity = self._sessions.current(session_id,
+                                              allow_scoped=True)
+            if identity is None \
+                    or (identity.tenant_id, identity.user_id,
+                        identity.role) != (tenant, user,
+                                           Role.ME_OFFICER) \
+                    or self._levels.get(tenant) != "L2" \
+                    or not self._sessions.has_fresh_step_up(session_id):
+                return None
+            actor = Principal(tenant, user, identity.role, session_id,
+                              identity.auth_epoch)
+            if not self._identity_current(actor) \
+                    or not self._sessions.role_covers(
+                        actor, (program, cohort, group)):
+                return None
+            row = self._ledger.get(tenant, grant_key)
+            now = self._clock()
+            if row is None \
+                    or row["grant_type"] != GrantType.EXPORT.value \
+                    or row["grantee_id"] != user \
+                    or row["grantee_role"] != Role.ME_OFFICER.value \
+                    or row["state"] != GrantStatus.ACTIVE.value \
+                    or not (datetime.fromisoformat(row["starts_at"])
+                            <= now
+                            < datetime.fromisoformat(row["ends_at"])) \
+                    or not _covers(loads(row["scope"]),
+                                   (program, cohort, group)) \
+                    or not self._approval_recorded(row):
+                return None
+            grant = _policy_grant(row, GrantStatus.ACTIVE)
+            resource = Resource(tenant, "R23", grant_key, program,
+                                cohort, None, "approved", "L2",
+                                group_id=group)
+            events = []
+            result = authorize(
+                principal=actor, resource=resource,
+                action=Action.EXPORT,
+                purpose=GRANT_CAPABILITIES[GrantType.EXPORT].purpose_code,
+                as_of=now,
+                features=FeatureFlags(nlp_enabled=False,
+                                      l3_enabled=False,
+                                      export_enabled=True),
+                assignments=self, assignment_duty="me_officer",
+                grant=grant,
+                resolve_audit_reference=partial(
+                    self._ledger.has_event, event_type="grant.approved",
+                    actor=row["approved_by"]),
+                fresh_step_up=True, authority_current=None,
+                artifact_parties=frozenset(),
+                eligible_reviewers=frozenset(),
+                record_event=events.append, individual=False)
+            try:
+                for event in events:
+                    self._ledger.record(event)
+            except Exception:
+                return None
+            if result.decision is not Decision.PERMIT:
+                return None
+            return {
+                "grant_id": row["id"], "grant_type": "EXPORT",
+                "state": "active", "tenant_id": tenant,
+                "grantee_user_id": user,
+                "scope": _scope_fields(loads(row["scope"])),
+                "valid_from": row["starts_at"].replace("+00:00", "Z"),
+                "valid_to": row["ends_at"].replace("+00:00", "Z"),
+            }
 
     def _read_results(self, run_id, headers, actor, now):
         run = self._runs.get((actor.tenant_id, run_id))
