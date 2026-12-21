@@ -2,6 +2,7 @@
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 from uuid import uuid4
 
@@ -69,9 +70,10 @@ class Bl008PostgresTests(unittest.TestCase):
                 with self.subTest(table=table):
                     self.assertEqual(db.execute("""
                         SELECT relrowsecurity, relforcerowsecurity,
-                               NOT has_table_privilege(current_user, oid, 'SELECT,INSERT,UPDATE,DELETE')
-                        FROM pg_class WHERE oid = %s::regclass
-                        """, (f"decision.{table}",)).fetchone(), (True, True, True))
+                               NOT has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+                        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'decision' AND c.relname = %s
+                        """, (table,)).fetchone(), (True, True, True))
                     qualified = sql.Identifier("decision", table)
                     with self.assertRaises(errors.InsufficientPrivilege), db.transaction():
                         db.execute(sql.SQL("SELECT 1 FROM {}").format(qualified))
@@ -156,9 +158,10 @@ class Bl008PostgresTests(unittest.TestCase):
             self.fixture.bind(db)
             self.cycle(db)
             self.assign(db)
-        with self.assertRaises(errors.ForeignKeyViolation), baseline.connect() as db:
-            self.fixture.bind(db)
-            self.decide(db, reason=False)
+        with closing(baseline.connect()) as db:
+            with self.assertRaises(errors.ForeignKeyViolation), db.transaction():
+                self.fixture.bind(db)
+                self.decide(db, reason=False)
         ready = Barrier(2, timeout=10)
 
         def compete():
