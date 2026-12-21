@@ -1,6 +1,7 @@
 """F05-05 access-control checks. All fixture values are SYNTHETIC TEST VALUES.
 
-The expected matrix below is transcribed independently from W04-04 section 4;
+The expected matrix is transcribed independently from W04-04 section 4 and the
+approved R15 amendment;
 it is not derived from ``policy.MATRIX``. No fixture is a release policy,
 institutional setting, credential or production identifier.
 """
@@ -134,7 +135,7 @@ EXPECTED_MATRIX = {
         Role.ORG_ADMIN: {"R": "tenant"},
         Role.TRAINING_MANAGER: {"R": "assigned"},
         Role.TRAINER: {"R": "assigned"},
-        Role.ME_OFFICER: {"C": "assigned", "U": "assigned"},
+        Role.ME_OFFICER: {"C": "assigned", "R": "assigned", "U": "assigned"},
         Role.EXPERT_APPROVER: {"R": "assigned"},
     },
     "R16": {
@@ -324,6 +325,123 @@ class PolicyTests(unittest.TestCase):
                         else:
                             self.assertIsNotNone(cell)
                             self.assertEqual(cell.scope.value, expected)
+
+    def r15_read(self, **changes):
+        return self.decide(**{
+            "principal": principal(Role.ME_OFFICER),
+            "resource": resource("R15"),
+            "action": "R",
+            "purpose": "API-F-04",
+            "assignment_duty": "me",
+            "authority_current": lambda *args: True,
+            **changes,
+        })
+
+    def test_r15_me_aggregate_read_requires_exact_current_scope_and_audit(self):
+        self.reader.set(duty="me")
+        current_checks = []
+
+        def current(actor, target, checked_at):
+            current_checks.append((actor, target, checked_at))
+            return True
+
+        target = resource("R15")
+        result = self.r15_read(resource=target, authority_current=current)
+        self.assertEqual(result.decision, Decision.PERMIT)
+        self.assertEqual(current_checks, [(principal(Role.ME_OFFICER), target, NOW)])
+        self.assertEqual(result.matched_rule_id, "R15:MEOfficer:R")
+        obligations = result.obligations
+        self.assertEqual(obligations.projection_profile, "P-AGG")
+        self.assertTrue(obligations.suppress_required)
+        self.assertEqual(obligations.suppression_floor, 5)
+        self.assertTrue(obligations.complementary_suppression)
+        self.assertTrue(obligations.audit_required)
+        scope = obligations.scope_predicate
+        self.assertEqual(scope.tenant_id, TENANT)
+        self.assertEqual(scope.user_id, USER)
+        self.assertEqual(scope.program_ids, frozenset({PROGRAM}))
+        self.assertEqual(scope.cohort_ids, frozenset({COHORT}))
+        self.assertFalse(scope.group_ids)
+        self.assertEqual(len(self.audit), 1)
+        self.assertEqual(self.audit[0].outcome, AuditOutcome.PERMITTED)
+        self.assertEqual(self.audit[0].event_type, "access.decision")
+        self.assertEqual(self.audit[0].resource_type, "R15")
+
+        def audit_unavailable(event):
+            raise RuntimeError("synthetic audit failure")
+
+        for record in (None, lambda event: False, audit_unavailable):
+            with self.subTest(record=record):
+                result = self.r15_read(record_event=record)
+                self.assertEqual(result.decision, Decision.DENY)
+                self.assertEqual(result.reason_code, ReasonCode.AUDIT_UNAVAILABLE)
+
+    def test_r15_me_aggregate_read_denies_non_endpoint_and_inexact_authority(self):
+        self.reader.set(duty="me")
+        for changes in (
+            {"principal": None},
+            {"principal": principal(Role.TRAINEE)},
+            {"principal": principal(Role.ME_OFFICER, "different-officer")},
+            {"principal": replace(principal(Role.ME_OFFICER), session_id="")},
+            {"resource": resource("R15", tenant=OTHER)},
+            {"resource": resource("R15", program="other-program")},
+            {"resource": resource("R15", cohort="other-cohort")},
+            {"resource": resource("R15", program=None)},
+            {"resource": resource("R15", cohort=None)},
+            {"resource": resource("R15", group=GROUP)},
+            {"purpose": "unrelated"},
+            {"individual": True},
+            {"individual": None},
+            {"assignment_duty": "trainer"},
+            {"authority_current": None},
+            {"authority_current": lambda *args: False},
+            {"authority_current": lambda *args: 1},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNot(self.r15_read(**changes).decision, Decision.PERMIT)
+        self.assertIsNot(self.query(
+            principal=principal(Role.ME_OFFICER), resource_type="R15",
+            purpose="API-F-04", program_id=PROGRAM, cohort_id=COHORT,
+            assignment_duty="me",
+        ).decision, Decision.PERMIT)
+        self.assertTrue(self.audit)
+        self.assertNotIn(AuditOutcome.PERMITTED, [event.outcome for event in self.audit])
+
+    def test_r15_me_aggregate_read_denies_missing_expired_or_revoked_assignment(self):
+        self.reader.set(duty="me")
+        assignment, = self.reader.rows
+        for rows in (
+            (),
+            (replace(assignment, duty="trainer"),),
+            (replace(assignment, tenant_id=OTHER),),
+            (replace(assignment, group_id=GROUP),),
+            (replace(assignment, valid_from=NOW + timedelta(seconds=1)),),
+            (replace(assignment, valid_until=NOW),),
+            (replace(assignment, revoked_at=NOW),),
+        ):
+            with self.subTest(rows=rows):
+                self.reader.rows = rows
+                self.assertIsNot(self.r15_read().decision, Decision.PERMIT)
+
+    def test_r15_me_manual_commands_and_r14_redacted_reads_are_preserved(self):
+        self.reader.set(duty="me")
+        me = principal(Role.ME_OFFICER)
+        for action in ("C", "U"):
+            with self.subTest(action=action):
+                self.assertEqual(self.decide(
+                    principal=me, resource=resource("R15"), action=action,
+                    purpose="manual-feedback-triage", assignment_duty="me",
+                ).decision, Decision.PERMIT)
+        for redaction, expected in ((None, Decision.DENY), ("redacted", Decision.PERMIT)):
+            with self.subTest(redaction=redaction):
+                self.assertEqual(self.decide(
+                    principal=me, resource=resource("R14", redaction=redaction),
+                    assignment_duty="me",
+                ).decision, expected)
+        self.assertIsNot(self.decide(
+            principal=principal(Role.ORG_ADMIN), resource=resource("R14", redaction="redacted"),
+            assignment_duty="me",
+        ).decision, Decision.PERMIT)
 
     def test_02_fail_closed_tenant_privacy_flags_and_policy_version(self):
         self.assertEqual(self.decide(principal=None).decision, Decision.DENY)
