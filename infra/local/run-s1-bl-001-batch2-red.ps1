@@ -195,7 +195,9 @@ try {
     }
     if ($AuthorityFoundation -or $Roster) { $schema += @('-f', 'infra/local/007_qisha_int001_authority.sql',
         '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
-        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
+        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql',
+        '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql', '-f', 'infra/local/014_s08_revoke_others.sql',
+        '-f', 'infra/local/015_s04_session_description.sql') }
     if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
     if ($Skills) {
         $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
@@ -276,7 +278,7 @@ try {
             $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
         }
         if ($AuthorityFoundation -and (-not $Skills -or $Full)) {
-            $expectedCounts['test_qisha_int001_authority'] = 13
+            $expectedCounts['test_qisha_int001_authority'] = 15
         }
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
