@@ -32,3 +32,41 @@ class InstitutionalDelegationService:
             row = cursor.execute("SELECT app.int001_institutional_delegation(%s,%s,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,true,%s)",
                                  (self.capability,delegation,reason)).fetchone()
         return row[0] is not None
+
+    def issue_skill_group_review(self, *, issuance_key, expert, program, cohort, group,
+                                 valid_from, valid_until, reason="institutional_delegation"):
+        """Issue only through the separately provisioned exact-group R07 capability."""
+        return self._skill_group_review(
+            UUID(str(issuance_key)), expert, program, cohort, group, valid_from, valid_until, False, reason,
+        )
+
+    def withdraw_skill_group_review(self, delegation, *, reason="institutional_withdrawal"):
+        return self._skill_group_review(
+            UUID(str(delegation)), None, None, None, None, None, None, True, reason,
+        ) is not None
+
+    def issue_definition_review(self, *, issuance_key, expert, program, cohort, group, kind, operation,
+                                valid_from, valid_until, reason="institutional_delegation"):
+        return self._definition_review(UUID(str(issuance_key)), expert, program, cohort, group,
+                                       valid_from, valid_until, False, reason, kind, operation)
+
+    def withdraw_definition_review(self, delegation, *, kind, operation, reason="institutional_withdrawal"):
+        return self._definition_review(UUID(str(delegation)), None, None, None, None,
+                                       None, None, True, reason, kind, operation) is not None
+
+    def _definition_review(self, request, expert, program, cohort, group, begins, ends, withdraw,
+                           reason, kind, operation):
+        with self.open_credential() as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            (identifier,) = cursor.execute("""
+                SELECT app.int001_definition_review(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (self.capability, request, expert, program, cohort, group, begins, ends,
+                  withdraw, reason, f"m04:{kind}:{operation}")).fetchone()
+        return str(identifier) if identifier is not None else None
+
+    def _skill_group_review(self, operation, expert, program, cohort, group, begins, ends, withdraw, reason):
+        with self.open_credential() as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            (identifier,) = cursor.execute("""
+                SELECT app.int001_r07_group_review(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (self.capability, operation, expert, program, cohort, group,
+                  begins, ends, withdraw, reason)).fetchone()
+        return str(identifier) if identifier is not None else None

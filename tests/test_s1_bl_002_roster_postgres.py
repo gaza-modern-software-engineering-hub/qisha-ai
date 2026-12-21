@@ -523,16 +523,18 @@ class RosterPostgresHTTPTests(unittest.TestCase):
 
     def test_commit_ack_failures_and_cancellation_do_not_invent_denials(self):
         exit_transaction = self.driver.Transaction.__exit__
-        actor = self.auth.actor
-        headers = {"Cookie": f"__Host-qisha_session={actor.identifier}", "Origin": fixture.ORIGIN,
-                   "Sec-Fetch-Site": "same-origin", "X-CSRF-Token": actor.csrf_token,
-                   "Content-Type": "application/json", "Idempotency-Key": str(uuid4())}
-
-        def create():
-            return self.route("POST", fixture.ROSTER_VERSIONS, headers, {})
-
         for failure in (RuntimeError, ValueError, CancelledError, AsyncCancelledError):
             with self.subTest(failure=failure):
+                # Each interruption must follow a new commit before its replay is tested.
+                self.setUp()
+                actor = self.auth.actor
+                headers = {"Cookie": f"__Host-qisha_session={actor.identifier}", "Origin": fixture.ORIGIN,
+                           "Sec-Fetch-Site": "same-origin", "X-CSRF-Token": actor.csrf_token,
+                           "Content-Type": "application/json", "Idempotency-Key": str(uuid4())}
+
+                def create():
+                    return self.route("POST", fixture.ROSTER_VERSIONS, headers, {})
+
                 def interrupted(transaction, exc_type, value, traceback):
                     result = exit_transaction(transaction, exc_type, value, traceback)
                     if exc_type is None:
