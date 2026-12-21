@@ -164,7 +164,9 @@ class Bl015PostgresTests(unittest.TestCase):
                 FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace
                 WHERE nspname='decision' AND relkind='r'
             """).fetchall()
-        self.assertEqual(len(rows), 5)
+        expected = {"theme_taxonomy_version", "theme_taxonomy_theme",
+                    "feedback_response", "triage_label", "triage_command"}
+        self.assertLessEqual(expected, {row[0] for row in rows})
         for relation, enabled, forced, access in rows:
             with self.subTest(relation=relation):
                 self.assertTrue(enabled and forced)
