@@ -1061,7 +1061,7 @@ class AuthorityFoundationTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
 
         def call(method, path="", body=None, cookie=None, csrf=None):
-            headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+            headers = {"Origin": ORIGIN, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"}
             if cookie is not None:
                 headers["Cookie"] = cookie
             if csrf is not None:
@@ -1071,7 +1071,12 @@ class AuthorityFoundationTests(unittest.TestCase):
                              json.dumps(body) if body is not None else None, headers)
                 response = conn.getresponse()
                 payload = json.loads(response.read() or b"{}")
-                return response.status, dict(response.getheaders()), payload
+                response_headers = dict(response.getheaders())
+                response_headers["Cookie"] = "; ".join(
+                    value.split(";", 1)[0] for name, value in response.getheaders()
+                    if name.lower() == "set-cookie"
+                )
+                return response.status, response_headers, payload
 
         return call
 
@@ -1080,15 +1085,15 @@ class AuthorityFoundationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, headers, payload = call(
             "POST", body={"login_handle": "l2-user", "password": SYNTHETIC_LOGIN_PROOF},
-            cookie=headers["Set-Cookie"].split(";")[0], csrf=payload["csrf_token"],
+            cookie=headers["Cookie"], csrf=payload["csrf_token"],
         )
         self.assertEqual((status, payload["state"]), (200, "mfa_pending"), payload)
         status, headers, payload = call(
             "POST", "/mfa", {"factor_type": "totp", "assertion": "l2-factor"},
-            headers["Set-Cookie"].split(";")[0], payload["csrf_token"],
+            headers["Cookie"], payload["csrf_token"],
         )
         self.assertEqual((status, payload["state"]), (200, "active"), payload)
-        return headers["Set-Cookie"].split(";")[0], payload["csrf_token"]
+        return headers["Cookie"], payload["csrf_token"]
 
     def m01_http_step_up(self, call, cookie, csrf):
         status, headers, payload = call(
@@ -1097,7 +1102,7 @@ class AuthorityFoundationTests(unittest.TestCase):
             cookie, csrf,
         )
         self.assertEqual(status, 200, payload)
-        return headers["Set-Cookie"].split(";")[0], payload["csrf_token"]
+        return headers["Cookie"], payload["csrf_token"]
 
     def test_http_pg_session_journey_s03_s05_s08(self):
         # Sessions outside the requesting account and tenant must stay active.
@@ -1106,6 +1111,7 @@ class AuthorityFoundationTests(unittest.TestCase):
 
         peer = uuid4()
         with self.connect() as sql:
+            sql.execute("UPDATE core.tenant SET label = %s WHERE id = %s", ("Foreign fixture", self.foreign))
             sql.execute("INSERT INTO core.user_account VALUES (%s, %s, 1, true)", (self.tenant, peer))
             for tenant, user, role in (
                 (self.tenant, self.user, "Trainer"),
@@ -1130,12 +1136,28 @@ class AuthorityFoundationTests(unittest.TestCase):
         foreign_cookie, _ = self.m01_http_login(foreign_call)
         other_cookie, _ = self.m01_http_login(call)
 
+        status, headers, projection = call("GET", cookie=cookie)
+        self.assertEqual(status, 200, projection)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(projection["available_roles"], ["Trainer", "TrainingManager"])
+        self.assertEqual(projection["user_id"], str(self.user))
+        self.assertEqual(projection["tenant"], {
+            "display_name": "Authority fixture", "privacy_level": "L2", "synthetic": True,
+        })
+        self.assertEqual(projection["csrf_token"], csrf)
+        foreign_projection = foreign_call("GET", cookie=foreign_cookie)[2]
+        self.assertEqual(foreign_projection["tenant"]["display_name"], "Foreign fixture")
+        self.assertEqual(foreign_projection["available_roles"], ["TrainingManager"])
+        self.assertEqual(call("GET", cookie=foreign_cookie)[0], 401)
+        wrong_companion = cookie.split(";", 1)[0] + "; " + other_cookie.split(";", 1)[1].strip()
+        self.assertNotIn("csrf_token", call("GET", cookie=wrong_companion)[2])
+
         status, _, _ = call("POST", "/role-switch", {"role": "OrgAdmin"}, cookie, csrf)
         self.assertEqual(status, 403)
         status, headers, payload = call("POST", "/role-switch", {"role": "Trainer"}, cookie, csrf)
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["active_role"], "Trainer")
-        cookie, csrf = headers["Set-Cookie"].split(";")[0], payload["csrf_token"]
+        cookie, csrf = headers["Cookie"], payload["csrf_token"]
         status, _, _ = call("POST", "/revoke-others", cookie=cookie, csrf=csrf)
         self.assertEqual(status, 403)
         self.assertEqual(call("GET", cookie=other_cookie)[0], 200)
@@ -1148,6 +1170,12 @@ class AuthorityFoundationTests(unittest.TestCase):
         self.assertEqual(call("GET", cookie=other_cookie)[0], 401)
         self.assertEqual(peer_call("GET", cookie=peer_cookie)[0], 200)
         self.assertEqual(foreign_call("GET", cookie=foreign_cookie)[0], 200)
+        with self.connect() as sql:
+            sql.execute("UPDATE gov.role_assignment SET revoked_at = clock_timestamp() WHERE tenant_id=%s AND id=%s",
+                        (self.tenant, self.role))
+        status, _, projection = call("GET", cookie=cookie)
+        self.assertEqual(status, 200, projection)
+        self.assertEqual(projection["available_roles"], ["Trainer"])
 
     def test_http_pg_revoke_others_rolls_back_when_audit_is_unavailable(self):
         call = self.m01_http()

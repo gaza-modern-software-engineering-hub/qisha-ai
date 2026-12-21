@@ -104,10 +104,10 @@ _ROUTES = {
        ("mfa", "role-switch", "reauth", "logout", "revoke-others")},
 }
 _MAX_BODY = 64 * 1024
+_CSRF_COOKIE = "__Host-qisha_csrf"
 
 
-def _session_cookie(environ, route):
-    name = "__Host-qisha_pre_session" if route == "login" else "__Host-qisha_session"
+def _cookie_value(environ, name):
     values = []
     for part in environ.get("HTTP_COOKIE", "").split(";"):
         key, separator, value = part.strip().partition("=")
@@ -120,6 +120,11 @@ def _set_session_cookie(issued):
     cookie = issued.cookie
     return ("Set-Cookie", f"{cookie.name}={issued.identifier}; Path={cookie.path}; "
             f"HttpOnly; Secure; SameSite={cookie.same_site}")
+
+
+def _csrf_cookie(token, *, clear=False):
+    expiry = "; Max-Age=0" if clear else ""
+    return ("Set-Cookie", f"{_CSRF_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict{expiry}")
 
 
 def _session_payload(locale, state, identity, csrf=None):
@@ -172,7 +177,7 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
                             ("Content-Type", "application/problem+json" if problem else "application/json")]
             if allowed_origins:
                 headers.append(("Vary", "Origin"))
-            if origin in allowed_origins:
+            if route != "current" and origin in allowed_origins:
                 headers += [("Access-Control-Allow-Origin", origin),
                             ("Access-Control-Allow-Credentials", "true")]
             start_response(f"{status} {HTTPStatus(status).phrase}", headers)
@@ -209,7 +214,8 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
         except (ValueError, RecursionError):
             return error(422 if route == "role-switch" else 400, "bad_request")
 
-        identifier = _session_cookie(env, route)
+        cookie_name = "__Host-qisha_pre_session" if route == "login" else "__Host-qisha_session"
+        identifier = _cookie_value(env, cookie_name)
         proof = RequestProof(env.get("HTTP_X_CSRF_TOKEN"), origin,
                              env.get("HTTP_REFERER"), env.get("HTTP_SEC_FETCH_SITE"))
 
@@ -226,7 +232,7 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
             reason = result.reason_code.value if result.reason_code else None
             if status in ("active", "mfa_pending"):
                 return respond(200, _session_payload(locale, status, result.identity, result.session.csrf_token),
-                               [_set_session_cookie(result.session)])
+                               [_set_session_cookie(result.session), _csrf_cookie(result.session.csrf_token)])
             if reason == "audit_unavailable":
                 return error(503, "unavailable")
             if status == "csrf_rejected":
@@ -263,10 +269,21 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
                     return error(401, "unauthenticated")
                 return result_response(sessions.complete_mfa(identifier, data["assertion"], proof))
             if route == "current":
-                identity = sessions.current(identifier, allow_scoped=True)
-                if identity is None:
+                fetch_site = env.get("HTTP_SEC_FETCH_SITE")
+                if (fetch_site not in (None, "same-origin", "none")
+                        or (origin is not None and origin not in sessions.policy.allowed_origins)):
+                    return error(403, "forbidden")
+                token = _cookie_value(env, _CSRF_COOKIE) if fetch_site == "same-origin" else None
+                view = sessions.describe(identifier, token)
+                if view is None:
                     return error(401, "unauthenticated")
-                return respond(200, _session_payload(locale, "active", identity))
+                label = view.tenant_label
+                tenant = {"privacy_level": label.privacy_level, "synthetic": label.synthetic}
+                if label.display_name is not None:
+                    tenant["display_name"] = label.display_name
+                payload = _session_payload(locale, "active", view.identity, view.csrf_token)
+                payload.update(available_roles=[role.value for role in view.available_roles], tenant=tenant)
+                return respond(200, payload)
             if route == "role-switch":
                 try:
                     role = Role(data.get("role")) if data.keys() == {"role"} else None
@@ -292,7 +309,7 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
                     return error(401, "unauthenticated")
                 return respond(204, extra=[
                     ("Set-Cookie", "__Host-qisha_session=; Path=/; HttpOnly; Secure; "
-                     f"SameSite={sessions.policy.same_site}; Max-Age=0")])
+                     "SameSite=Strict; Max-Age=0"), _csrf_cookie("", clear=True)])
             if sessions.revoke_others(identifier, proof) is None:
                 return denied(step_up=True)
             return respond(204)

@@ -27,8 +27,8 @@ account binding resolves the tenant. A Session has a `state` of `active` or
 
 The pre-session and session cookies are host-bound, HttpOnly, and Secure.
 Send the latest `csrf_token` as `X-CSRF-Token` with unsafe requests and use a
-trusted request origin. Use a same-origin browser route to the backend so the
-existing Fetch Metadata check accepts the request. Replace the token after each successful session rotation.
+trusted request origin. Use a same-origin browser route to the backend and
+replace the token after each successful session rotation.
 S-08 requires fresh step-up authentication and leaves the requesting session
 active. Session responses use `Cache-Control: no-store`. Errors use
 `application/problem+json` with `type`, `title`, `status`, `code`, and
@@ -39,9 +39,16 @@ HTTPS and trusted proxy configuration, and an approved authentication
 rate-limit policy with generic `429` responses and `Retry-After`. The local
 WSGI server is for integration testing.
 
-The current S-04 response contains the verified account ID, active role, kind,
-locale, and state. Its W04 available-role, CSRF recovery, and tenant privacy
-projection still needs a canonical source.
+S-04 revalidates the session and returns the current account projection,
+including available roles and the tenant privacy label. The disposable database
+labels its tenants L2 synthetic. S-04 serves the browser on the same origin and
+declines explicitly foreign Fetch Metadata. It returns a CSRF token only when
+`Sec-Fetch-Site` is `same-origin`, any supplied Origin is trusted and matches
+the application origin, and the host-bound companion cookie matches the
+current session's CSRF digest. The Secure, HttpOnly, SameSite=Strict companion
+cookie rotates with the session and is cleared on logout. If an older session
+has no companion cookie, its projection remains available and the user can sign
+in again to recover a token after a reload.
 
 The optional `retry_after` binding receives the WSGI environment, method and
 path tuple, and the submitted login handle when available. It returns a positive
