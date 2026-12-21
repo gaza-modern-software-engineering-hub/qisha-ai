@@ -106,21 +106,19 @@ export function AnalyticsPage({
             </span>
           </div>
         }
-        extra={
-          <nav ref={navRef} className={astyles.tabs} aria-label={t('tabs')}>
-            {TABS.map((x) => (
-              <Link
-                key={x.id}
-                to={{ pathname: analyticsPaths[x.id], search }}
-                aria-current={x.id === view ? 'page' : undefined}
-              >
-                <TIcon name={x.icon} />
-                {t(x.key)}
-              </Link>
-            ))}
-          </nav>
-        }
       />
+      <nav ref={navRef} className={`${astyles.tabs} ${astyles.wrappingTabs}`} aria-label={t('tabs')}>
+        {TABS.map((x) => (
+          <Link
+            key={x.id}
+            to={{ pathname: analyticsPaths[x.id], search }}
+            aria-current={x.id === view ? 'page' : undefined}
+          >
+            <TIcon name={x.icon} />
+            {t(x.key)}
+          </Link>
+        ))}
+      </nav>
       {sim === 'loading' || sim === 'failure' || sim === 'empty' ? null : (
         <FilterBar
           data={data}

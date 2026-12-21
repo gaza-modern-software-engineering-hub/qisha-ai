@@ -123,21 +123,19 @@ export function AiInsightsPage({
             </span>
           </div>
         }
-        extra={
-          <nav ref={navRef} className={astyles.tabs} aria-label={t('tabs')}>
-            {TABS.map((x) => (
-              <Link
-                key={x.id}
-                to={{ pathname: aiPaths[x.id], search: rawSearch }}
-                aria-current={x.id === view ? 'page' : undefined}
-              >
-                <TIcon name={x.icon} />
-                {t(x.key)}
-              </Link>
-            ))}
-          </nav>
-        }
       />
+      <nav ref={navRef} className={`${astyles.tabs} ${astyles.wrappingTabs}`} aria-label={t('tabs')}>
+        {TABS.map((x) => (
+          <Link
+            key={x.id}
+            to={{ pathname: aiPaths[x.id], search: rawSearch }}
+            aria-current={x.id === view ? 'page' : undefined}
+          >
+            <TIcon name={x.icon} />
+            {t(x.key)}
+          </Link>
+        ))}
+      </nav>
       {body}
       {reviews.touched ? (
         <div className={an.wrap} style={{ marginBlockStart: 12 }}>

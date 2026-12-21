@@ -47,6 +47,15 @@
     color 0.25s;
 }
 
+.wrappingTabs {
+  flex-wrap: wrap;
+}
+
+.wrappingTabs a {
+  min-inline-size: 0;
+  white-space: normal;
+}
+
 .tabs a svg {
   inline-size: 17px;
   block-size: 17px;
