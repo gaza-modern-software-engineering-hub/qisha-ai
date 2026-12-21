@@ -10,3 +10,9 @@ def render_aggregate_metric(locale, *, value=None, unit=None, denominator=None, 
             raise ValueError("Functional reasons cannot carry numeric fields")
         return format_nonavailability(reason_code)
     return format_available_metric(value, unit, locale, denominator=denominator)
+
+
+def create_i18n_app(**bindings):
+    from .i18n_http import create_i18n_app as _create
+
+    return _create(**bindings)

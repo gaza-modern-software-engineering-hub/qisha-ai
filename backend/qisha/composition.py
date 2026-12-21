@@ -16,6 +16,7 @@ from qisha.modules.m06.ports import create_metrics_app
 from qisha.modules.m10.ports import create_appeals_app, create_competency_app, create_passport_app
 from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
+from qisha.modules.m15.ports import create_i18n_app
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -170,3 +171,15 @@ def create_appeals_profile(*, source, resolve_principal, permit,
         source, resolve_principal=resolve_principal, permit=permit,
         record_event=record_event, check_unsafe=check_unsafe,
         commit_accept=commit_accept)
+
+
+
+def create_i18n_profile(*, resolve_principal, check_unsafe,
+                        preferences=None):
+    """Compose API-L-01 + API-S-09 from complete bindings."""
+    if not callable(resolve_principal) or not callable(check_unsafe) \
+            or preferences is None:
+        raise ValueError("i18n_bindings_required")
+    return create_i18n_app(
+        resolve_principal=resolve_principal,
+        check_unsafe=check_unsafe, preferences=preferences)
