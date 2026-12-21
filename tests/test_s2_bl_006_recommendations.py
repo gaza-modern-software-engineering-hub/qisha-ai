@@ -3,7 +3,7 @@ import json
 import threading
 import unittest
 import urllib.request
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 from qisha.modules.m08.recommendations import (
@@ -12,9 +12,9 @@ from qisha.modules.m08.recommendations import (
 )
 from qisha.modules.m08.http import create_recommendation_app
 
-NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
 ME = {"tenant_id": "t1", "user_id": "me1", "role": "MEOfficer"}
-EX = {"tenant_id": "t1", "user_id": "ex1", "role": "ExpertApprover"}
+EX = {"tenant_id": "t1", "user_id": "ex1", "role": "ExpertApprover",
+      "step_up": True}
 TRAINER = {"tenant_id": "t1", "user_id": "tr1", "role": "Trainer",
            "cohort_ids": ["c1"]}
 
@@ -25,7 +25,9 @@ RULE = {"rule_code": "R1", "metric": "improvement_pp",
         "template_ar": "يُنصح بجلسات تدريب إضافية.",
         "exceptions": [], "required_evidence": ["denominator",
                                                  "coverage_pct"]}
-RUN = {"run_id": "run1", "cohort_id": "c1", "temporal_status": "current",
+RUN = {"run_id": "run1", "tenant_id": "t1", "program_id": "p1",
+       "cohort_id": "c1", "manifest_sha256": "a" * 64,
+       "temporal_status": "current",
        "privacy_level": "L2", "metrics": {"improvement_pp": "5"},
        "denominator": 20, "coverage_pct": "80",
        "instrument_version": "inst-v1", "period": "2030-Q1",
@@ -36,6 +38,10 @@ RUN = {"run_id": "run1", "cohort_id": "c1", "temporal_status": "current",
 def permit(principal, resource, action, scope):
     if principal["tenant_id"] != scope["tenant_id"]:
         return False
+    if scope.get("step_up_required") and not principal.get("step_up"):
+        return False
+    if scope.get("program_id") in principal.get("denied_programs", ()):
+        return False
     roles = {"R09": {"C": {"MEOfficer"}, "A": {"ExpertApprover"}},
              "R16": {"R": {"TrainingManager", "Trainer", "MEOfficer",
                            "ExpertApprover"}}}
@@ -45,13 +51,11 @@ def permit(principal, resource, action, scope):
 RUNS = {"run1": RUN}
 
 
-def make_service(proof=True, audit=None):
+def make_service(audit=None):
     store = InMemoryRecommendationStore()
     events = audit if audit is not None else []
     service = RecommendationService(
         store, permit=permit, record_event=events.append,
-        clock=lambda: NOW,
-        history_proof=(lambda *a: True) if proof else None,
         run_loader=lambda principal, run_id: RUNS.get(run_id))
     return service, store, events
 
@@ -119,6 +123,7 @@ class RecommendationTests(unittest.TestCase):
     def test_demographic_and_causal_rule_refused(self):
         service, _, _ = make_service()
         for bad in ({**RULE, "metric": "gender"},
+                    {**RULE, "threshold": "1e1000"},
                     {**RULE, "template_en": "This caused improvement."},
                     {**RULE, "template_en": "Trainees are certified."}):
             with self.assertRaises(RecommendationError) as ctx:
@@ -126,34 +131,20 @@ class RecommendationTests(unittest.TestCase):
                                     idempotency_key=f"b{hash(str(bad))}")
             self.assertEqual(ctx.exception.status, 422)
 
-    def test_feedback_evidence_link_and_hold_without_proof(self):
-        service, _, _ = make_service()
+    def test_feedback_command_is_closed_under_read_authority(self):
+        service, store, events = make_service()
         approved_rule(service)
         draft = service.generate(ME, {"run_id": "run1"},
                                  idempotency_key="g1")["drafts"][0]
-        linked = service.link_feedback(
-            ME, draft["id"], {"kind": "theme_aggregate",
-                              "theme_code": "assessment",
-                              "taxonomy_version": "tax-v1"},
-            if_match=f'"{draft["version"]}"')
-        self.assertEqual(linked["feedback_evidence"], "linked")
-        self.assertNotIn("response_id", json.dumps(linked))
-        unproved, _, _ = make_service(proof=False)
-        approved_rule(unproved)
-        draft2 = unproved.generate(ME, {"run_id": "run1"},
-                                   idempotency_key="g1")["drafts"][0]
-        with self.assertRaises(RecommendationError) as ctx:
-            unproved.link_feedback(
-                ME, draft2["id"], {"kind": "theme_aggregate",
-                                   "theme_code": "assessment",
-                                   "taxonomy_version": "tax-v1"},
-                if_match=f'"{draft2["version"]}"')
-        self.assertEqual(ctx.exception.status, 422)
-        recorded = unproved.link_feedback(
-            ME, draft2["id"], {"kind": "no_feedback_evidence"},
-            if_match=f'"{draft2["version"]}"')
-        self.assertEqual(recorded["feedback_evidence"],
-                         "no_feedback_evidence")
+        self.assertEqual(draft["feedback_evidence"], "no_feedback_evidence")
+        for body in ({"kind": "theme_aggregate", "theme_code": "assessment",
+                      "taxonomy_version": "tax-v1"},
+                     {"kind": "no_feedback_evidence"}):
+            with self.assertRaises(RecommendationError) as ctx:
+                service.link_feedback(ME, draft["id"], body, if_match='"1"')
+            self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(store.recommendations[draft["id"]].version, 1)
+        self.assertNotIn("rec.evidence_linked", [e["action"] for e in events])
 
     def test_audit_failure_rolls_back_with_503(self):
         def boom(event):
@@ -166,6 +157,7 @@ class RecommendationTests(unittest.TestCase):
             service.generate(ME, {"run_id": "run1"}, idempotency_key="g1")
         self.assertEqual(ctx.exception.status, 503)
         self.assertEqual(store.recommendations, {})
+        self.assertNotIn(("t1", "me1", "generate", "g1"), store.idempotency)
 
     def test_real_http_journey(self):
         service, _, _ = make_service()
@@ -193,7 +185,8 @@ class RecommendationTests(unittest.TestCase):
                     with urllib.request.urlopen(req) as resp:
                         return resp.status, json.loads(resp.read())
                 except urllib.error.HTTPError as e:
-                    return e.code, json.loads(e.read())
+                    with e:
+                        return e.code, json.loads(e.read())
             status, rule = call(
                 "/api/v1/definitions/recommendation-rules", "me",
                 method="POST", body=RULE,
@@ -212,6 +205,8 @@ class RecommendationTests(unittest.TestCase):
             status, listing = call("/api/v1/recommendations", "tr")
             self.assertEqual(status, 200)
             self.assertEqual(len(listing["items"]), 1)
+            self.assertEqual(call("/api/v1/recommendations?assigned_to=me", "tr")[0], 422)
+            self.assertEqual(call("/api/v1/recommendations?cohort_id=c1&cohort_id=c2", "tr")[0], 422)
         finally:
             server.shutdown()
             server.server_close()
@@ -311,3 +306,57 @@ class SecurityRegressionTests(unittest.TestCase):
         replay = service.generate(ME, {"run_id": "run1"},
                                   idempotency_key="g1")
         self.assertEqual(len(replay["drafts"]), 1)
+
+    def test_scope_checked_before_replay_and_projection(self):
+        service, _, _ = make_service()
+        approved_rule(service)
+        draft = service.generate(ME, {"run_id": "run1"},
+                                 idempotency_key="g1")["drafts"][0]
+        revoked = {**ME, "denied_programs": ["p1"]}
+        with self.assertRaises(RecommendationError) as ctx:
+            service.generate(revoked, {"run_id": "run1"}, idempotency_key="g1")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(service.list_recommendations(revoked), [])
+        with self.assertRaises(RecommendationError) as ctx:
+            service.get(revoked, draft["id"])
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertEqual(draft["evidence"]["manifest_sha256"], RUN["manifest_sha256"])
+        RUNS["run1"] = {**RUN, "tenant_id": "t2"}
+        try:
+            with self.assertRaises(RecommendationError) as ctx:
+                service.generate(ME, {"run_id": "run1"}, idempotency_key="g1")
+            self.assertEqual(ctx.exception.status, 404)
+        finally:
+            RUNS["run1"] = RUN
+
+    def test_latest_approved_snapshot_only_and_fixed_create_receipt(self):
+        service, store, _ = make_service()
+        first = service.create_rule(ME, RULE, idempotency_key="r1")
+        service.approve_rule(EX, first["id"], reason="ok", if_match='"1"')
+        self.assertEqual(service.create_rule(ME, RULE, idempotency_key="r1"), first)
+        updated = service.create_rule(ME, {**RULE, "threshold": "8"}, idempotency_key="r2")
+        with self.assertRaises(RecommendationError) as ctx:
+            service.approve_rule({**EX, "step_up": False}, updated["id"],
+                                 reason="ok", if_match='"2"')
+        self.assertEqual(ctx.exception.status, 403)
+        service.approve_rule(EX, updated["id"], reason="ok", if_match='"2"')
+        result = service.generate(ME, {"run_id": "run1"}, idempotency_key="g1")
+        self.assertEqual([d["rule_version"] for d in result["drafts"]], [2])
+        store.rules[updated["id"]].content["threshold"] = "9"
+        with self.assertRaises(RecommendationError) as ctx:
+            service.generate(ME, {"run_id": "run1"}, idempotency_key="g2")
+        self.assertEqual(ctx.exception.code, "rule_snapshot_invalid")
+
+    def test_concurrent_replay_audits_once(self):
+        service, store, events = make_service()
+        approved_rule(service)
+        barrier = threading.Barrier(2)
+        def generate():
+            barrier.wait(timeout=5)
+            return service.generate(ME, {"run_id": "run1"}, idempotency_key="g1")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(generate) for _ in range(2)]
+            results = [request.result(timeout=5) for request in requests]
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(len(store.recommendations), 1)
+        self.assertEqual([e["action"] for e in events].count("rec.generated"), 1)

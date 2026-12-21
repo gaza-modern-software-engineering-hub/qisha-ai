@@ -76,21 +76,18 @@ class ScopedReadHttpTests(unittest.TestCase):
         batch, case = str(uuid4()), str(uuid4())
 
         class Store:
-            def read(self, scope, batch_id=None, view="summary"):
-                if view == "quarantine":
-                    return [{"id": case, "batch_id": batch_id, "state": "open",
-                             "decision": None, "version": 1,
-                             "conceptual_key_sha256": "a" * 64,
-                             "record_ids": []}]
-                raise AssertionError(view)
+            def quarantine_cases(self, scope, batch_id, limit, after):
+                return [{"id": case, "batch_id": batch_id, "state": "open",
+                         "decision": None, "version": 1,
+                         "conceptual_key_sha256": "a" * 64,
+                         "record_ids": []}]
 
             def read_case(self, scope, case_id):
                 return {"id": case_id, "state": "open", "version": 1}
 
             def trainees(self, scope, prefix=None, limit=200, after=None):
                 return [{"id": str(uuid4()), "program_id": scope["program_id"],
-                         "trainee_pseudo_id": "L2-PSEUDO-1",
-                         "status": "incomplete"}]
+                         "trainee_pseudo_id": "L2-PSEUDO-1"}]
 
         app = self.app(Store())
         status, _ = self.call(app, "GET",
