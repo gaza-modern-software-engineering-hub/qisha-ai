@@ -149,6 +149,34 @@ def independent_reviewers(context):
     return frozenset(reviewer for reviewer in context.eligible_reviewers if reviewer.person_id not in parties)
 
 
+def validate_coordination(context, *, actor_person_id, operation, reviewer_user_id=None):
+    """Validate the requested command against a trusted, current roster.
+
+    The transaction owns session and scope authorization, the immutable
+    recommendation binding, and the resolver supplying stable person identities.
+    """
+    if not _identified(actor_person_id):
+        raise ReviewDenied("review_authority_unavailable")
+    candidates = independent_reviewers(context)
+    if not _valid_version(context.version):
+        raise ReviewDenied("review_authority_unavailable")
+    if context.state not in {"draft", "pending_review", "pending_reviewer"}:
+        raise ReviewDenied("state_conflict")
+    if operation == "API-C-07":
+        if reviewer_user_id is not None:
+            raise ReviewDenied("invalid_request")
+        if candidates:
+            raise ReviewDenied("state_conflict")
+        return None
+    if operation != "API-C-05" or not _identified(reviewer_user_id):
+        raise ReviewDenied("invalid_request")
+    selected = [reviewer for reviewer in candidates
+                if reviewer.user_id == reviewer_user_id and reviewer.person_id != actor_person_id]
+    if len(selected) != 1:
+        raise ReviewDenied("review_forbidden")
+    return selected[0]
+
+
 def _valid_version(version):
     return (
         isinstance(version, ReviewVersion)

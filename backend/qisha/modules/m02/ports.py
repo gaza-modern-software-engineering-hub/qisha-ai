@@ -124,3 +124,9 @@ def create_postgres_feedback_authority(**bindings):
     from .recommendation_access import create_postgres_feedback_authority as create
 
     return create(**bindings)
+
+
+def create_postgres_coordination_authority(**bindings):
+    from .recommendation_access import create_postgres_coordination_authority as create
+
+    return create(**bindings)
