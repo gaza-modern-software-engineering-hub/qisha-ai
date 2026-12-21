@@ -1,0 +1,118 @@
+"""S1-BL-026 committed-input check using the guarded import profile."""
+import os
+import unittest
+from datetime import datetime, timezone
+from fractions import Fraction
+from hashlib import sha256
+from json import dumps
+from uuid import uuid4
+
+import test_s1_bl_025_postgres as imports
+
+
+@unittest.skipUnless(os.getenv("QISHA_BL025_POSTGRES") == "1", "requires -Imports")
+class MeasurementSnapshotTests(unittest.TestCase):
+    def test_committed_worked_example(self):
+        import psycopg
+        from psycopg.types.json import Jsonb
+        from qisha.modules.m05.composition import make_validate_rows
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        from qisha.modules.m06.snapshot import compute_committed
+        from qisha.modules.m15.numbers import parse_number
+
+        imports.StorageTests.setUpClass()
+        fixture = imports.StorageTests()
+        fixture.setUp()
+        pg = imports.pg
+        scope = dict(fixture.scope, tenant_id=pg.TENANT_A, group_id=str(uuid4()),
+                     roster_version_id=str(uuid4()))
+        members = {f"SYN-L2-91{i}": str(uuid4()) for i in (3, 4, 5)}
+        roster = {"scope": scope, "status": "frozen", "memberships": [
+            {"trainee_in_program_id": subject, "trainee_pseudo_id": pseudo, "eligible": True}
+            for pseudo, subject in members.items()
+        ]}
+        ids = {kind: str(uuid4()) for kind in
+               ("skills", "instruments", "skill-maps", "targets", "attempt-policies")}
+        content = {
+            "skills": {},
+            "instruments": {"measurement_type": "knowledge", "scale_l": 0, "scale_u": 100},
+            "skill-maps": {"skill_version_id": ids["skills"],
+                           "instrument_version_id": ids["instruments"]},
+            "targets": {"skill_version_id": ids["skills"], "instrument_version_id": ids["instruments"],
+                        "map_version_id": ids["skill-maps"], "value": 80,
+                        "valid_from": "2029-01-01", "valid_until": "2031-01-01"},
+            "attempt-policies": {"instrument_version_id": ids["instruments"],
+                                 "selection_rule": "first_valid"},
+        }
+        contents = {kind: dumps(row, sort_keys=True, separators=(",", ":"))
+                    for kind, row in content.items()}
+        versions = {kind: {"id": ids[kind], "sha256": sha256(row.encode()).hexdigest()}
+                    for kind, row in contents.items()}
+        definitions = {
+            "scope": (pg.TENANT_A, scope["program_id"], scope["cohort_id"], scope["group_id"]),
+            "versions": versions, "instrument": ("test", "v1"), "content": contents,
+            "policy_approved_at": datetime(2029, 1, 1, tzinfo=timezone.utc),
+        }
+        destination = {
+            "scope": scope, "versions": versions, "target": ids["targets"],
+            "policy": ids["attempt-policies"], "as_of": "2030-01-01",
+            "validation": {"eligible": members, "instrument": ["test", "v1"],
+                           "bounds": [0, 100], "items": ["I1"], "assessors": [],
+                           "occurrences": {"pre": "before", "post": "after"}, "separator": ","},
+        }
+        batch = fixture.store.create(fixture.scope, fixture.template["id"], "measurement",
+                                     destination=destination)
+        sample = [
+            ("913", "pre", "70", {}), ("913", "post", "100", {}),
+            ("914", "pre", "70", {}), ("914", "post", "60", {}),
+            ("915", "pre", "70", {}), ("915", "post", "0", {}),
+            ("915", "post", "100", {}),  # Same attempt conflicts and is quarantined.
+            ("915", "post", "100", {"instrument_version": "v2"}),
+            ("915", "post", "100", {"item_code": "I1"}),
+        ]
+        csv = "pseudo_id\n" + "".join(f"SYN-L2-{member}\n" for member, *_ in sample)
+        self.assertEqual(fixture.upload(batch, csv.encode())["status"], 201)
+        connect = lambda user: psycopg.connect(
+            host="127.0.0.1", port=fixture.db.port, dbname=pg.DATABASE,
+            user=user, autocommit=True,
+        )
+
+        def work(job):
+            proof = str(uuid4())
+            with connect(pg.ADMIN) as db:
+                db.execute("SELECT f05_03_private.claim_job(%s,%s,sha256(convert_to(%s,'UTF8')))",
+                           (pg.TENANT_A, job, proof))
+            with connect(pg.WORKER) as db:
+                return perform(db, proof, job, lambda *args: True, make_validate_rows(parse_number),
+                               ingest_committed, fixture.audit,
+                               verify_destination=lambda *args: destination)
+
+        rule = {"scope": scope, "target": versions["targets"], "universal": True}
+        with connect(pg.ADMIN) as db:
+            for i, (member, occasion, score, overrides) in enumerate(sample, 1):
+                cells = dict(trainee_pseudo_id=f"SYN-L2-{member}", occasion=occasion,
+                             raw_score=score, attempt_seq="1", instrument_code="test",
+                             instrument_version="v1", result_status="submitted",
+                             assessment_timestamp="2030-01-01T12:00:00Z")
+                cells.update(overrides)
+                db.execute('UPDATE "import".source_record SET cells=%s WHERE batch_id=%s AND row_locator=%s',
+                           (Jsonb(cells), batch, i))
+            counts = work(fixture.command(batch, "validate", 2))
+            self.assertEqual(counts["quarantined_conflict"], 2)
+            self.assertEqual(counts["rejected"], 1)
+            inputs = dict(scope=scope, roster=roster, definitions=definitions, applicability=rule)
+            with self.assertRaises(PermissionError):
+                compute_committed(db, batch, **inputs)
+            work(fixture.command(batch, "commit", 4, counts, "measurement-commit"))
+            result = compute_committed(db, batch, **inputs)
+            self.assertEqual(tuple(result[k] for k in ("E", "K", "V", "A")), (3, 2, 2, 1))
+            self.assertEqual(result["improvement_pp"], Fraction(10))
+            self.assertEqual(result["mean_gap_pp"], Fraction(10))
+            self.assertEqual(result["exclusions"], {"EX-MISSING-POST": 1})
+            inputs["applicability"] = dict(rule, target={"id": str(uuid4())})
+            self.assertEqual(compute_committed(db, batch, **inputs)["V"], 0)
+            inputs["scope"] = dict(scope, roster_version_id=str(uuid4()))
+            inputs["roster"] = dict(roster, scope=inputs["scope"])
+            with self.assertRaises(PermissionError):
+                compute_committed(db, batch, **inputs)
