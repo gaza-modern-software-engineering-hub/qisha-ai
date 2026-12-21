@@ -151,7 +151,7 @@ class EvidencePostgres:
             SELECT id, tenant_id::text, program_id::text, cohort_id::text,
                    state, version, draft_sha256, run_id::text
             FROM decision.recommendation
-            WHERE (tenant_id, id) = (%s, %s)
+            WHERE (tenant_id, id) = (%s, %s) AND state <> 'abstained'
             FOR UPDATE
             """, (tenant, recommendation_id)).fetchone()
         if row is None:

@@ -21,6 +21,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from fractions import Fraction
+from uuid import UUID
 
 METRICS = frozenset({"improvement_pp", "improvement_raw",
                      "pair_coverage_pct", "evidence_coverage_pct",
@@ -36,14 +37,32 @@ RUN_KEYS = frozenset({"run_id", "tenant_id", "program_id", "cohort_id",
                       "manifest_sha256", "temporal_status",
                       "privacy_level", "metrics", "denominator",
                       "coverage_pct", "instrument_version", "period",
-                      "limitations", "claim_type"})
-BANNED_WORDING = ("caus", "because", "certif", "qualif", "predict",
-                  "guarantee",
-                  "will improve", "will achieve", "female", "male",
-                  "gender", "age group", "nationality", "blame", "punish", "sanction",
-                  "discriminat", "penaliz",
-                  "بسبب", "يسبب", "يتنبأ", "سيتحسن", "مؤهل", "معتمد",
-                  "إناث", "ذكور", "جنس", "يلام", "عقوبة", "يعاقب")
+                      "limitations", "claim_type", "measurement_status",
+                      "evidence_conflict", "instrument_equivalent"})
+# Exact bilingual reference templates inherited from BL-006 fixtures.
+# Institutional catalogue content remains gated by OD-20.
+REFERENCE_TEMPLATES = frozenset({
+    ("Consider additional practice sessions.", "يُنصح بجلسات تدريب إضافية."),
+    ('Consider "practice".', "تدريب"),
+})
+MEASUREMENT_STATES = frozenset({"OK", "NO_APPROVED_TARGET", "RAW_UNITS_ONLY"})
+TARGET_METRICS = frozenset({"attainment_pct", "mean_gap_pp", "evidence_coverage_pct"})
+RAW_METRICS = frozenset({"improvement_raw", "pair_coverage_pct"})
+DISCLOSURE_PROTECTIONS = frozenset({
+    "floor_five", "complementary_suppression",
+    "denominator_inference", "status_inference",
+})
+
+
+@dataclass(frozen=True)
+class RecommendationDisclosureProof:
+    """Current, history-aware M11 proof bound to a specific audience and response."""
+
+    release_sha256: str
+    history_sha256: str
+    protections: frozenset[str]
+    current: bool
+    withheld: bool
 
 
 class RecommendationError(Exception):
@@ -77,6 +96,15 @@ class Recommendation:
     evidence: dict
     version: int = 1
     state: str = "draft"
+    reason_code: str | None = None
+
+
+@dataclass(frozen=True)
+class RecommendationStatusEvent:
+    recommendation_id: str
+    actor_id: str
+    to_state: str
+    reason_code: str
 
 
 class InMemoryRecommendationStore:
@@ -86,7 +114,14 @@ class InMemoryRecommendationStore:
         self.rules = {}
         self.recommendations = {}
         self.idempotency = {}
+        self._status_events = []
+        self._run_sources = {}
         self.lock = threading.RLock()
+
+    @property
+    def status_events(self):
+        with self.lock:
+            return tuple(self._status_events)
 
 
 def _canonical(value):
@@ -110,19 +145,71 @@ def _exact(value):
 
 
 def _check_wording(content):
-    text = (content["template_en"] + " " + content["template_ar"]).casefold()
-    if any(word in text for word in BANNED_WORDING):
-        raise RecommendationError(422, "wording_not_permitted")
+    if isinstance(content, dict):
+        pair = content.get("template_en"), content.get("template_ar")
+        if all(isinstance(item, str) for item in pair) and pair in REFERENCE_TEMPLATES:
+            return
+    raise RecommendationError(422, "wording_not_permitted")
+
+
+def recommendation_release_digest(audience, operation, scope, projection):
+    return _sha({
+        "audience": audience, "operation": operation,
+        "scope": scope, "projection": projection,
+    })
+
+
+def _canonical_uuid(value):
+    try:
+        return str(UUID(value))
+    except ValueError:
+        # Non-UUID identifiers exist only in the standalone synthetic reference.
+        return value
+
+
+def _abstention_reason(run, content, evidence_complete, coverage):
+    metric = content["metric"]
+    if run["evidence_conflict"]:
+        return "conflicting_evidence"
+    if not run["instrument_equivalent"]:
+        return "non_equivalent_instrument"
+    if run["measurement_status"] == "NO_APPROVED_TARGET" and metric in TARGET_METRICS:
+        return "no_approved_target"
+    if run["measurement_status"] == "RAW_UNITS_ONLY" and metric not in RAW_METRICS:
+        return "evidence_unavailable"
+    if run["measurement_status"] != "RAW_UNITS_ONLY" and metric == "improvement_raw":
+        return "evidence_unavailable"
+    if not evidence_complete:
+        return "evidence_incomplete"
+    if coverage < _exact(content["coverage_threshold"]):
+        return "insufficient_coverage"
+    value = run["metrics"].get(metric)
+    if value is None:
+        return "evidence_unavailable"
+    try:
+        observed = _exact(value)
+    except RecommendationError:
+        return "evidence_incomplete"
+    threshold = _exact(content["threshold"])
+    matched = {"lt": observed < threshold, "lte": observed <= threshold,
+               "gt": observed > threshold, "gte": observed >= threshold}
+    if not matched[content["operator"]]:
+        return "no_match"
+    if f"exclude_cohort:{run['cohort_id']}" in content["exceptions"]:
+        return "exception_applies"
+    return {"abstain": "rule_abstain", "evidence_request": "evidence_requested",
+            "training_action": None}[content["output_type"]]
 
 
 class RecommendationService:
     def __init__(self, store, *, permit, record_event, run_loader=None,
-                 feedback_command=None):
+                 feedback_command=None, prove_release=None):
         self._store = store
         self._permit = permit
         self._record = record_event
         self._run_loader = run_loader
         self._feedback_command = feedback_command
+        self._prove_release = prove_release
 
     @staticmethod
     def _principal(principal):
@@ -278,23 +365,37 @@ class RecommendationService:
             self._require(principal, "R16", "R", program_id=run["program_id"],
                           cohort_id=run["cohort_id"])
             if run.get("temporal_status") != "current":
-                raise RecommendationError(409, "run_not_current")
+                return self._generation_rejection(principal, run, 409, "run_not_current")
             if set(run) != RUN_KEYS or run["privacy_level"] != "L2" \
-                    or run["claim_type"] != "descriptive":
-                raise RecommendationError(422, "evidence_incomplete")
+                    or run["claim_type"] != "descriptive" \
+                    or not isinstance(run["measurement_status"], str) \
+                    or run["measurement_status"] not in MEASUREMENT_STATES \
+                    or type(run["evidence_conflict"]) is not bool \
+                    or type(run["instrument_equivalent"]) is not bool:
+                return self._generation_rejection(principal, run, 422, "evidence_incomplete")
             manifest = run["manifest_sha256"]
             if not isinstance(manifest, str) or len(manifest) != 64 \
                     or any(c not in "0123456789abcdef" for c in manifest):
-                raise RecommendationError(422, "evidence_incomplete")
+                return self._generation_rejection(principal, run, 422, "evidence_incomplete")
+            run_scope = (run["program_id"], run["cohort_id"], manifest)
+            try:
+                run = copy.deepcopy(run)
+                source_sha256 = _sha(run)
+            except (TypeError, ValueError, RecursionError):
+                return self._generation_rejection(principal, run, 422, "evidence_incomplete")
+            run_key = (principal["tenant_id"], run["run_id"])
+            bound_source = self._store._run_sources.get(run_key)
+            if bound_source is not None and bound_source != (run_scope, source_sha256):
+                return self._generation_rejection(principal, run, 409, "run_changed")
             if replay is not None:
-                if replay[1] != (run["program_id"], run["cohort_id"], manifest):
-                    raise RecommendationError(409, "run_changed")
-                return copy.deepcopy(replay[2])
+                if replay[1] != run_scope or replay[2] != source_sha256:
+                    return self._generation_rejection(principal, run, 409, "run_changed")
+                return self._project_generation(principal, run, replay[3])
             rules = {}
             for rule in sorted(self._store.rules.values(), key=lambda r: r.version):
                 if rule.tenant_id == principal["tenant_id"] and rule.state == "approved":
                     rules[rule.content["rule_code"]] = rule
-            drafts, abstentions, created = [], [], {}
+            drafts, abstentions, created, status_events = [], [], {}, []
             try:
                 coverage = _exact(run["coverage_pct"])
             except RecommendationError:
@@ -307,55 +408,22 @@ class RecommendationService:
                         for k in ("instrument_version", "period", "limitations"))
             )
             if not rules:
-                abstentions.append({"reason_code": "no_approved_rule"})
+                abstentions.append({"reason_code": "no_match"})
             for code, rule in sorted(rules.items()):
                 content = rule.content
-                _check_wording(content)
                 if rule.content_sha256 != _sha({"content": content, "version": rule.version}):
                     raise RecommendationError(409, "rule_snapshot_invalid")
-                if not evidence_complete:
-                    abstentions.append({"rule_code": code, "reason_code": "evidence_incomplete"})
+                _check_wording(content)
+                reason = _abstention_reason(run, content, evidence_complete, coverage)
+                if reason is not None:
+                    abstention = self._abstain(run, rule, reason)
+                    if abstention.id not in self._store.recommendations:
+                        created[abstention.id] = abstention
+                        status_events.append(RecommendationStatusEvent(
+                            abstention.id, principal["user_id"], "abstained", reason))
+                    abstentions.append({"rule_code": code, **self._project(abstention)})
                     continue
-                if coverage < _exact(content["coverage_threshold"]):
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "insufficient_coverage"})
-                    continue
-                value = run["metrics"].get(content["metric"])
-                if value is None:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "evidence_unavailable"})
-                    continue
-                try:
-                    observed = _exact(value)
-                except RecommendationError:
-                    abstentions.append({"rule_code": code, "reason_code": "evidence_incomplete"})
-                    continue
-                threshold = _exact(content["threshold"])
-                matched = {"lt": observed < threshold,
-                           "lte": observed <= threshold,
-                           "gt": observed > threshold,
-                           "gte": observed >= threshold}[
-                               content["operator"]]
-                if not matched:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "no_match"})
-                    continue
-                if f"exclude_cohort:{run['cohort_id']}" in \
-                        content["exceptions"]:
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "exception_applies"})
-                    continue
-                if content["output_type"] != "training_action":
-                    abstentions.append(
-                        {"rule_code": content["rule_code"],
-                         "reason_code": "rule_abstain"
-                         if content["output_type"] == "abstain"
-                         else "evidence_requested"})
-                    continue
+                value = run["metrics"][content["metric"]]
                 evidence = {
                     "metric": content["metric"],
                     "observed": str(value),
@@ -389,45 +457,125 @@ class RecommendationService:
                         run_id=run["run_id"], draft_sha256=digest,
                         evidence=evidence)
                     created[draft_id] = existing
+                if not self._safe_to_project(existing):
+                    raise RecommendationError(409, "rule_snapshot_invalid")
                 drafts.append(self._project(existing))
             result = {"drafts": drafts, "abstentions": abstentions}
             self._store.recommendations.update(created)
+            self._store._status_events.extend(status_events)
+            self._store._run_sources[run_key] = (run_scope, source_sha256)
             self._store.idempotency[key] = (
-                dict(request), (run["program_id"], run["cohort_id"], manifest),
-                copy.deepcopy(result),
+                dict(request), run_scope, source_sha256, copy.deepcopy(result),
             )
 
             def rollback():
-                for draft_id in created:
-                    del self._store.recommendations[draft_id]
+                for recommendation_id in created:
+                    del self._store.recommendations[recommendation_id]
+                if status_events:
+                    del self._store._status_events[-len(status_events):]
+                if bound_source is None:
+                    del self._store._run_sources[run_key]
                 del self._store.idempotency[key]
             self._audit(
-                {"action": "rec.generated" if drafts
-                 else "rec.abstained",
+                {"action": "rec.generated" if drafts else "rec.abstained",
                  "actor_id": principal["user_id"],
                  "run_id": run["run_id"],
-                 "draft_ids": [d["id"] for d in drafts],
-                 "abstentions": abstentions}, rollback)
-            return result
+                 "draft_ids": [draft["id"] for draft in drafts],
+                 "abstentions": copy.deepcopy(abstentions)}, rollback)
+            return self._project_generation(principal, run, result)
+
+    @staticmethod
+    def _abstain(run, rule, reason):
+        evidence = {
+            "run_id": run["run_id"], "manifest_sha256": run["manifest_sha256"],
+            "rule_version_id": rule.id, "rule_version": rule.version,
+            "rule_content_sha256": rule.content_sha256, "claim_type": "descriptive",
+        }
+        identity = ":".join((
+            "abstention", "v1", _canonical_uuid(run["tenant_id"]),
+            _canonical_uuid(run["program_id"]), _canonical_uuid(run["cohort_id"]),
+            _canonical_uuid(run["run_id"]), _canonical_uuid(rule.id),
+            run["manifest_sha256"], rule.content_sha256, reason,
+        ))
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        return Recommendation(
+            id=digest[:32], tenant_id=run["tenant_id"], program_id=run["program_id"],
+            cohort_id=run["cohort_id"], rule_id=rule.id, run_id=run["run_id"],
+            draft_sha256=digest, evidence=evidence, state="abstained", reason_code=reason,
+        )
+
+    def _generation_rejection(self, principal, run, status, code):
+        scope = {key: run[key] for key in ("program_id", "cohort_id", "run_id")}
+        if self._can_release(principal, "API-C-01", scope, {"error": code, "status": status}):
+            raise RecommendationError(status, code)
+        return {"state": "withheld"}
+
+    def _project_generation(self, principal, run, result):
+        scope = {key: run[key] for key in ("program_id", "cohort_id", "run_id")}
+        if self._can_release(principal, "API-C-01", scope, result):
+            return copy.deepcopy(result)
+        return {"state": "withheld"}
+
+    def _can_release(self, principal, operation, scope, candidate):
+        if self._prove_release is None:
+            return False
+        audience = {key: principal[key] for key in ("tenant_id", "user_id", "role")}
+        try:
+            digest = recommendation_release_digest(audience, operation, scope, candidate)
+            proof = self._prove_release(
+                copy.deepcopy(principal), operation, dict(scope), copy.deepcopy(candidate))
+        except Exception:
+            return False
+        return (
+            isinstance(proof, RecommendationDisclosureProof)
+            and proof.release_sha256 == digest
+            and proof.current is True and proof.withheld is False
+            and isinstance(proof.history_sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", proof.history_sha256) is not None
+            and isinstance(proof.protections, frozenset)
+            and DISCLOSURE_PROTECTIONS <= proof.protections
+        )
 
     def list_recommendations(self, principal, *, cohort_id=None,
                              state=None):
         principal = self._principal(principal)
         self._require(principal, "R16", "R")
         with self._store.lock:
-            return [self._project(rec) for rec in self._store.recommendations.values()
-                    if (cohort_id is None or rec.cohort_id == cohort_id)
-                    and (state is None or rec.state == state)
-                    and self._can_read(principal, rec)]
+            items = [
+                self._project(rec) for rec in self._store.recommendations.values()
+                if (cohort_id is None or rec.cohort_id == cohort_id)
+                and (state is None or rec.state == state)
+                and self._can_read(principal, rec) and self._safe_to_project(rec)
+            ]
+            scope = {"cohort_id": cohort_id, "state": state}
+            return items if self._can_release(principal, "API-C-02", scope, items) else []
 
     def get(self, principal, recommendation_id):
         principal = self._principal(principal)
         self._require(principal, "R16", "R")
         with self._store.lock:
             rec = self._store.recommendations.get(recommendation_id)
-            if rec is None or not self._can_read(principal, rec):
+            if rec is None or not self._can_read(principal, rec) or not self._safe_to_project(rec):
                 raise RecommendationError(404, "not_found")
-            return self._project(rec)
+            item = self._project(rec)
+            scope = {"recommendation_id": rec.id, "program_id": rec.program_id,
+                     "cohort_id": rec.cohort_id}
+            if not self._can_release(principal, "API-C-03", scope, item):
+                raise RecommendationError(404, "not_found")
+            return item
+
+    @staticmethod
+    def _safe_to_project(rec):
+        if rec.state == "abstained":
+            return True
+        try:
+            _check_wording(rec.evidence)
+        except RecommendationError:
+            return False
+        return rec.draft_sha256 == _sha({
+            "tenant": rec.tenant_id, "program": rec.program_id,
+            "cohort": rec.cohort_id, "evidence": rec.evidence,
+        })
 
     def _can_read(self, principal, rec):
         if rec.tenant_id != principal["tenant_id"]:
@@ -444,6 +592,10 @@ class RecommendationService:
     @staticmethod
     def _project(rec):
         evidence = rec.evidence
+        if rec.state == "abstained":
+            return {"id": rec.id, "state": rec.state, "version": rec.version,
+                    "draft_sha256": rec.draft_sha256, "reason_code": rec.reason_code,
+                    "claim_type": "descriptive"}
         return {"id": rec.id, "cohort_id": rec.cohort_id,
                 "state": rec.state, "version": rec.version,
                 "draft_sha256": rec.draft_sha256,

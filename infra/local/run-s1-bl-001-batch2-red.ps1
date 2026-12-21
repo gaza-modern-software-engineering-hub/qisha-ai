@@ -67,8 +67,9 @@ if ($Roster -and -not $Skills -and ([bool]$AuthorityFoundation -ne [bool]$Full))
 
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+$LogDir = (Resolve-Path -LiteralPath $LogDir).Path
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Recommendations) { 's2-bl-006' }
+$tag = if ($Recommendations) { 's2-bl-007' }
        elseif ($Triage) { 's2-bl-015' }
        elseif ($Imports) { 's1-bl-025' }
        elseif ($Skills) { 's1-bl-004-batch-2' }
@@ -214,7 +215,8 @@ try {
     }
     if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql', '-f', 'infra/local/016_s1_bl_027_provenance.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
-    if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql') }
+    if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
+                                             '-f', 'infra/local/019_s2_bl_007_abstention.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -245,7 +247,7 @@ try {
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
-               elseif ($Recommendations) { 'test_s2_bl_006*.py' }
+               elseif ($Recommendations) { 'test_s2_bl_0[01][567]*.py' }
                elseif ($Triage) { 'test_s2_bl_015_postgres.py' }
                elseif ($Imports) { 'test_s1_bl_0[02][357]*.py' }
                elseif ($Skills) { 'test_s1_bl_004*.py' }
@@ -277,7 +279,8 @@ try {
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
         if ($Recommendations) { $expectedCounts['test_s2_bl_006_postgres'] = 7 }
-        if ($Triage -and ($Full -or -not $Recommendations)) {
+        if ($Recommendations) { $expectedCounts['test_s2_bl_007_postgres'] = 5 }
+        if ($Triage) {
             $expectedCounts['test_s2_bl_015_postgres'] = 8
         }
         if ($Imports -and ($Full -or -not $Triage)) {
@@ -315,6 +318,18 @@ try {
             $count = if ($completed.Count) { $completed[0].Matches.Count } else { 0 }
             if ($records.Count -ne $expectedCounts[$module] -or $count -ne $expectedCounts[$module]) {
                 "REQUIRED SUITE FAILED: $module expected=$($expectedCounts[$module]) observed=$($records.Count) passed=$count" |
+                    Tee-Object -FilePath $log -Append
+                $runExit = 1
+            }
+        }
+        if ($Full -and $Recommendations) {
+            $summary = @($testOutput -match '^Ran (\d+) tests? in ')
+            $skips = @($testOutput -match '^OK \(skipped=(\d+)\)$')
+            $minimumTests = 806 + $expectedCounts['test_s2_bl_007_postgres']
+            $observedTests = if ($summary.Count -eq 1 -and $summary[0] -match '^Ran (\d+) tests? in ') { [int]$Matches[1] } else { 0 }
+            $observedSkips = if ($skips.Count -eq 1 -and $skips[0] -match '^OK \(skipped=(\d+)\)$') { [int]$Matches[1] } else { 0 }
+            if ($observedTests -lt $minimumTests -or $observedSkips -gt 25) {
+                "REFERENCE COVERAGE FAILED: required at least $minimumTests tests and at most 25 skips; observed=$observedTests skips=$observedSkips" |
                     Tee-Object -FilePath $log -Append
                 $runExit = 1
             }

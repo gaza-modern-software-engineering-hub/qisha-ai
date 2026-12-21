@@ -15,7 +15,8 @@ from qisha.modules.m02.policy import (
 )
 from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m08.recommendations import (
-    InMemoryRecommendationStore, RecommendationError,
+    DISCLOSURE_PROTECTIONS, RecommendationDisclosureProof,
+    recommendation_release_digest, InMemoryRecommendationStore, RecommendationError,
     RecommendationService,
 )
 from qisha.modules.m08.http import create_recommendation_app
@@ -40,7 +41,8 @@ RUN = {"run_id": "run1", "tenant_id": "t1", "program_id": "p1",
        "denominator": 20, "coverage_pct": "80",
        "instrument_version": "inst-v1", "period": "2030-Q1",
        "limitations": "Synthetic L2 only.",
-       "claim_type": "descriptive"}
+       "claim_type": "descriptive", "measurement_status": "OK",
+       "evidence_conflict": False, "instrument_equivalent": True}
 
 
 def permit(principal, resource, action, scope):
@@ -59,13 +61,21 @@ def permit(principal, resource, action, scope):
 RUNS = {"run1": RUN}
 
 
+def synthetic_release_proof(principal, operation, scope, candidate):
+    audience = {key: principal[key] for key in ("tenant_id", "user_id", "role")}
+    return RecommendationDisclosureProof(
+        recommendation_release_digest(audience, operation, scope, candidate),
+        "a" * 64, DISCLOSURE_PROTECTIONS, current=True, withheld=False,
+    )
+
+
 def make_service(audit=None, feedback_command=None):
     store = InMemoryRecommendationStore()
     events = audit if audit is not None else []
     service = RecommendationService(
         store, permit=permit, record_event=events.append,
         run_loader=lambda principal, run_id: RUNS.get(run_id),
-        feedback_command=feedback_command)
+        feedback_command=feedback_command, prove_release=synthetic_release_proof)
     return service, store, events
 
 

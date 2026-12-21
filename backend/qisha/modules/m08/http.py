@@ -20,6 +20,7 @@ _MESSAGES = {
     "evidence_not_proved": ("Evidence not proved",
                             "الدليل غير مثبت الأمان"),
     "evidence_incomplete": ("Evidence incomplete", "الدليل غير مكتمل"),
+    "run_changed": ("Run changed", "تغير التشغيل"),
     "run_not_current": ("Run is not current", "التشغيل غير حالي"),
     "run_unavailable": ("Run unavailable", "التشغيل غير متاح"),
     "idempotency_conflict": ("Idempotency conflict",
