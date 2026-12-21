@@ -12,6 +12,7 @@ from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
 from qisha.modules.m05.ports import create_import_profile
+from qisha.modules.m04.ports import create_postgres_definitions_routes
 from qisha.modules.m12.ports import local_audit_binding
 
 
@@ -70,3 +71,10 @@ def create_postgres_roster_profile(*, application_dsn, resolve_db_proof, open_ap
 def create_postgres_import_profile(**bindings):
     """Compose S1-BL-025 secure import (store, HTTP app, worker runner)."""
     return create_import_profile(**bindings)
+
+
+def create_postgres_definitions_profile(*, application_dsn, open_application, session_policy, **options):
+    """Compose L2 skill definitions on the tenant-bound INT-001 transaction factory."""
+    return create_postgres_definitions_routes(application_dsn=application_dsn,
+        open_application=open_application, session_policy=session_policy,
+        staff_reader=create_postgres_staff_reader, **options)
