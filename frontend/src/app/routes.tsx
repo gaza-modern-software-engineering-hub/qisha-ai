@@ -137,6 +137,36 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         }),
       },
       {
+        path: '/dev/skill-passport-preview',
+        lazy: async () => ({
+          Component: (await import('../features/skill-passport/preview/SkillPassportPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/skill-passport-preview/:participantRef',
+        lazy: async () => ({
+          Component: (await import('../features/skill-passport/preview/SkillPassportPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/skill-passport-preview/:participantRef/profile',
+        lazy: async () => ({
+          Component: (await import('../features/skill-passport/preview/SkillPassportPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/skill-passport-preview/:participantRef/evidence',
+        lazy: async () => ({
+          Component: (await import('../features/skill-passport/preview/SkillPassportPreview')).default,
+        }),
+      },
+      {
+        path: '/dev/skill-passport-preview/:participantRef/preview',
+        lazy: async () => ({
+          Component: (await import('../features/skill-passport/preview/SkillPassportPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

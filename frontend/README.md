@@ -139,7 +139,7 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
 
-**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phases 10 to 12 (Skill Passport, Reports, Governance) exist only as design handoff packages and are not implemented.
+**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phases 11 and 12 (Reports, Governance) exist only as design handoff packages.
 
 ### Global appearance (Light / Dark / System) — ships in production
 
@@ -183,3 +183,14 @@ See the final report of this phase for test counts, build/isolation results and 
 ### Outstanding dependencies (not part of the frontend)
 
 Prediction target, model/NLP specification and validation, explanation method, institution data schema, review/audit persistence contract, governance approval, authentication contract.
+
+## Phase 10 — Skill Passport (development preview)
+
+**Status: implemented locally, not committed.**
+
+- Routes (DEV-guarded): `/dev/skill-passport-preview`, `/:participantRef`, `/:participantRef/profile`, `/:participantRef/evidence`, `/:participantRef/preview`. Code: `src/features/skill-passport/`.
+- Views: Overview, Individual Passport, Skill Profile & Progress, Evidence & History, Document Preview. Preview states: ready, loading, empty, error, no results, plus missing-data (P-1022), insufficient-evidence (P-1001) and partial-history (P-1009) participants.
+- Evidence rules (`model.ts`) are **illustrative, not a competency framework**: recorded = done with a score; a missing score is never zero; pre and post pair only within the same participant, program and cohort; more than one candidate for a slot is shown as unresolved and none is picked; duplicated or unmatched records are reported on screen.
+- No ranking, levels, readiness, predictions, certificates, verification codes, sharing or export. PDF export is a disabled placeholder.
+- Data is the shared synthetic dataset; `fixtures/expectedMetrics.json` is used by tests only. UI strings of the `skillPassport` namespace are in the shared locale JSON, so strings (not data or routes) ship in the production bundle, like earlier dev-only modules.
+- Verified with automated tests and Chromium emulation. No real devices, Safari or screen readers; no WCAG conformance claim.
