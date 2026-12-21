@@ -1,216 +1,205 @@
-"""S1-BL-026 deterministic scoped measurement core (S1 thin cut).
-
-Pure exact-rational computation over a committed snapshot: no DB, clock,
-network or float. K (valid comparable pair) stays distinct from V (valid
-post with approved applicable target, regardless of pre). Missing is never
-zero; a true observed zero is a value. Threshold comparison uses the exact
-unrounded value (79.995 < 80); rounding is display-only in M15.
-Aggregation sums counts and numerators, never averages rates.
-"""
+"""Exact measurement over a frozen roster and resolved comparable inputs."""
+from collections import Counter, defaultdict
+from datetime import datetime
 from fractions import Fraction
+from re import fullmatch
+
+_MAX_VALUE = 10**6
+_MAX_COMPONENT_BITS = (10**32).bit_length()
 
 
-def _exact(value):
-    if isinstance(value, bool) or isinstance(value, float):
-        raise TypeError("float_or_bool_refused")
-    if isinstance(value, Fraction):
-        if abs(value) > 10**6:
-            raise ValueError("exact_value_out_of_bounds")
-        return value
-    if isinstance(value, int):
-        if abs(value) > 10**6:
-            raise ValueError("exact_value_out_of_bounds")
-        parsed = Fraction(value)
-        if abs(parsed) > 10**6:
-            raise ValueError("exact_value_out_of_bounds")
-        return parsed
-    if isinstance(value, str):
-        if len(value) > 32 or not all(c.isdigit() or c in "+-." for c in value):
+def _exact(value, *, separator="."):
+    if type(value) is str:
+        if len(value) > 32 or separator not in (".", ",", "ط·آ¸ط¢آ«"):
             raise ValueError("invalid_exact_decimal")
-        parsed = Fraction(value)
-        if abs(parsed) > 10**6:
+        # The import boundary already checks digit script and declared separator.
+        if not fullmatch(r"[+-]?\d+(?:[.,ط·آ¸ط¢آ«]\d+)?", value):
+            raise ValueError("invalid_exact_decimal")
+        if any(mark in value and mark not in (separator, "ط·آ¸ط¢آ«") for mark in ".,"):
+            raise ValueError("invalid_exact_decimal")
+        value = Fraction(value.replace(separator, ".").replace("ط·آ¸ط¢آ«", "."))
+    elif type(value) is int:
+        if abs(value) > _MAX_VALUE:
             raise ValueError("exact_value_out_of_bounds")
-        return parsed
-    raise TypeError("exact value required")
+        value = Fraction(value)
+    elif type(value) is not Fraction:
+        raise TypeError("exact value required")
+    if (value.numerator.bit_length() > _MAX_COMPONENT_BITS
+            or value.denominator.bit_length() > _MAX_COMPONENT_BITS
+            or abs(value) > _MAX_VALUE):
+        raise ValueError("exact_value_out_of_bounds")
+    return value
+
+
+def _select(attempts, policy_approved_at, exclusions):
+    if not attempts:
+        return None
+    if len(attempts) > 1 and (policy_approved_at is None
+                              or any(when is None for when, _ in attempts)):
+        exclusions["EX-NO-POLICY-MULTI-ATTEMPT"] += 1
+        return None
+    first = attempts[min(attempts)]
+    if len(first) != 1:
+        exclusions["EX-ATTEMPT-TIE-SUSPENDED"] += 1
+        return None
+    return next(iter(first))
 
 
 def compute(*, eligible, observations, target=None, bounds=("0", "100"),
-            applicability=None, universal_applicability=False):
-    """Compute E/K/V/A and exact metrics for one cohort x skill snapshot.
+            applicability=None, universal_applicability=False,
+            policy_approved_at=None, compatibility=None, raw_unit=None):
+    """Calculate a single scope from trusted roster and approved definition inputs.
 
-    ``observations`` items: member, occasion (pre/post), score (exact
-    string/Fraction/int or None for missing), status. Only ``accepted``
-    committed records count; quarantined/rejected never enter.
-    ``applicability`` maps member -> True/False; absent means valid only
-    when a target exists and no map is supplied (caller-resolved rule).
+    Attempt timestamps are aware datetimes. Supplying a policy approval timestamp
+    attests that the approved, applicable policy uses first_valid.
     """
-    members = list(dict.fromkeys(eligible))
+    members = tuple(sorted(set(eligible)))
     member_set = set(members)
-    scores = {}
-    exclusions = {}
+    raw_only = bounds is None
+    if not raw_only:
+        low, high = map(_exact, bounds)
+        if high <= low:
+            raise ValueError("invalid_bounds")
+        bounds = low, high
+    target = None if target is None else _exact(target)
+    if target is not None and not 0 <= target <= 100:
+        raise ValueError("invalid_target")
+    if raw_only:
+        if not isinstance(raw_unit, str) or not raw_unit.strip():
+            raise ValueError("raw_unit_required")
+        target = None
+    elif raw_unit is not None:
+        raise ValueError("unexpected_raw_unit")
+    if policy_approved_at is not None and (
+            not isinstance(policy_approved_at, datetime)
+            or policy_approved_at.utcoffset() is None):
+        raise ValueError("invalid_policy_approval_time")
+
+    exclusions = Counter()
+    first_result = None
+    attempts = defaultdict(lambda: defaultdict(set))
     for obs in observations:
         member, occasion = obs.get("member"), obs.get("occasion")
         if member not in member_set:
-            exclusions["EX-NOT-ELIGIBLE"] = exclusions.get("EX-NOT-ELIGIBLE", 0) + 1
+            exclusions["EX-NOT-ELIGIBLE"] += 1
             continue
         if obs.get("status") != "accepted" or occasion not in ("pre", "post"):
             continue
         if obs.get("score") is None:
             continue
-        try:
-            value = _exact(obs["score"])
-        except (TypeError, ValueError):
-            exclusions["EX-INVALID-VALUE"] = exclusions.get("EX-INVALID-VALUE", 0) + 1
+        value = _exact(obs["score"], separator=obs.get("separator", "."))
+        when, seq = obs.get("assessed_at"), obs.get("attempt_seq", 1)
+        if ((when is not None and (not isinstance(when, datetime) or when.utcoffset() is None))
+                or type(seq) is not int or not 1 <= seq <= 2**31 - 1):
+            raise ValueError("invalid_attempt")
+        if when is not None and (first_result is None or when < first_result):
+            first_result = when
+        if not raw_only and not low <= value <= high:
+            exclusions["EX-INVALID-RANGE"] += 1
             continue
-        key = (member, occasion)
-        if key in scores and scores[key] != value:
-            scores[key] = None  # conflicting duplicate: occasion quarantined
-            exclusions["EX-CONFLICT-QUARANTINE"] = \
-                exclusions.get("EX-CONFLICT-QUARANTINE", 0) + 1
-        elif key not in scores:
-            scores[key] = value
-    raw_only = bounds is None
-    if raw_only:
-        low = high = None
-    else:
-        low, high = _exact(bounds[0]), _exact(bounds[1])
-        if high <= low:
-            raise ValueError("invalid_bounds")
+        normalized = value if raw_only else 100 * (value - low) / (high - low)
+        attempts[member, occasion][when, seq].add(normalized)
 
-    def normalize(value):
-        if raw_only:
-            return value
-        if not low <= value <= high:
-            return None
-        return 100 * (value - low) / (high - low)
-
-    target_value = None if target is None else _exact(target)
-    if target_value is not None and not 0 <= target_value <= 100:
-        raise ValueError("invalid_target")
-    pairs, posts = {}, {}
+    if first_result is None or (policy_approved_at is not None
+                                and policy_approved_at >= first_result):
+        policy_approved_at = None
+    pairs, posts = [], []
+    applicability = applicability if applicability is not None else {}
     for member in members:
-        pre = scores.get((member, "pre"))
-        post = scores.get((member, "post"))
-        pre_n = normalize(pre) if pre is not None else None
-        post_n = normalize(post) if post is not None else None
-        if pre is not None and pre_n is None:
-            exclusions["EX-INVALID-RANGE"] = exclusions.get("EX-INVALID-RANGE", 0) + 1
-        if post is not None and post_n is None:
-            exclusions["EX-INVALID-RANGE"] = exclusions.get("EX-INVALID-RANGE", 0) + 1
-        if pre_n is not None and post_n is not None:
-            pairs[member] = post_n - pre_n
-        if post_n is not None:
-            posts[member] = post_n
-        if pre_n is None and post_n is not None:
-            exclusions["EX-MISSING-PRE"] = exclusions.get("EX-MISSING-PRE", 0) + 1
-        if post_n is None:
-            exclusions["EX-MISSING-POST"] = exclusions.get("EX-MISSING-POST", 0) + 1
-    E, K = len(members), len(pairs)
-    if raw_only:
-        status, V, A = "RAW_UNITS_ONLY", 0, 0
-        valid_posts = {}
-    elif target_value is None:
-        status, V, A = "NO_APPROVED_TARGET", 0, 0
-        valid_posts = {}
-    else:
-        status = "OK"
-        valid_posts = {m: p for m, p in posts.items()
-                       if (applicability or {}).get(m) is True
-                       or (universal_applicability
-                           and (applicability or {}).get(m) is not False)}
-        for member in posts:
-            if member not in valid_posts:
-                code = ("EX-APPLICABILITY-INVALID"
-                        if applicability and applicability.get(member) is False
+        pre = _select(attempts.get((member, "pre")), policy_approved_at, exclusions)
+        post = _select(attempts.get((member, "post")), policy_approved_at, exclusions)
+        if post is None:
+            if (member, "post") not in attempts:
+                exclusions["EX-MISSING-POST"] += 1
+            continue
+        if pre is not None:
+            pairs.append(post - pre)
+        elif (member, "pre") not in attempts:
+            exclusions["EX-MISSING-PRE"] += 1
+        if target is not None:
+            valid = applicability.get(member, universal_applicability)
+            if valid is True:
+                posts.append(post)
+            else:
+                code = ("EX-APPLICABILITY-INVALID" if member in applicability
                         else "EX-APPLICABILITY-MISSING")
-                exclusions[code] = exclusions.get(code, 0) + 1
-        V = len(valid_posts)
-        A = sum(1 for p in valid_posts.values() if p >= target_value)
-    sum_delta = sum(pairs.values(), Fraction(0))
-    sum_post = sum(valid_posts.values(), Fraction(0))
-    sum_gap = (sum((max(Fraction(0), target_value - p)
-                    for p in valid_posts.values()), Fraction(0))
-               if target_value is not None and not raw_only else Fraction(0))
+                exclusions[code] += 1
+
+    if raw_only:
+        status = "RAW_UNITS_ONLY"
+    else:
+        status = "NO_APPROVED_TARGET" if target is None else "OK"
+    return _metrics(
+        status=status, members=members, compatibility=compatibility,
+        target=target, bounds=bounds, raw_unit=raw_unit, E=len(members), K=len(pairs), V=len(posts),
+        A=sum(post >= target for post in posts),
+        sum_delta=sum(pairs, Fraction(0)), sum_post=sum(posts, Fraction(0)),
+        sum_gap=sum((max(0, target - post) for post in posts), Fraction(0)),
+        exclusions=dict(sorted(exclusions.items())),
+    )
+
+
+def _metrics(**result):
+    E, K, V, A = (result[key] for key in ("E", "K", "V", "A"))
+    raw = result["status"] == "RAW_UNITS_ONLY"
+    delta = result["sum_delta"] / K if K else None
     return {
-        "status": status, "E": E, "K": K, "V": V, "A": A,
-        "target": target_value, "bounds": None if raw_only else (low, high),
-        "members": tuple(members),
-        "sum_delta": sum_delta, "sum_post": sum_post, "sum_gap": sum_gap,
-        "improvement_pp": (sum_delta / K if K and not raw_only else None),
-        "improvement_raw": (sum_delta / K if K and raw_only else None),
-        "pair_coverage_pct": (100 * Fraction(K, E) if E else None),
-        "evidence_coverage_pct": (100 * Fraction(V, E) if E and status == "OK" else None),
-        "attainment_pct": (100 * Fraction(A, V) if V else None),
-        "mean_post_pct": (sum_post / V if V else None),
-        "mean_gap_pp": (sum_gap / V if V else None),
-        "missing_or_insufficient": E - V,
-        "exclusions": exclusions,
+        **result,
+        "improvement_pp": delta if not raw else None,
+        "improvement_raw": delta if raw else None,
+        "pair_coverage_pct": 100 * Fraction(K, E) if E else None,
+        "evidence_coverage_pct": 100 * Fraction(V, E) if E and not raw else None,
+        "attainment_pct": 100 * Fraction(A, V) if V else None,
+        "mean_post_pct": result["sum_post"] / V if V else None,
+        "mean_gap_pp": result["sum_gap"] / V if V else None,
+        "missing_or_insufficient": None if raw else E - V,
     }
 
 
 def aggregate(results):
-    """Sum counts/numerators across disjoint compatible groups (BR-036)."""
-    if not results or len({(r["status"], r.get("target"),
-                             r.get("bounds")) for r in results}) != 1:
+    """Combine disjoint, definition-compatible results from authorized scopes."""
+    results = tuple(results)
+    keys = ("status", "target", "bounds", "raw_unit", "compatibility")
+    signatures = {tuple(result[key] for key in keys) for result in results}
+    if len(signatures) != 1 or results[0]["compatibility"] is None:
         raise ValueError("INCOMPATIBLE_GROUPS")
     seen = set()
+    exclusions = Counter()
     for result in results:
-        overlap = seen & set(result["members"])
-        if overlap:
+        if not seen.isdisjoint(result["members"]):
             raise ValueError("EX-OVERLAPPING-GROUPS")
-        seen |= set(result["members"])
-    E = sum(r["E"] for r in results)
-    K = sum(r["K"] for r in results)
-    V = sum(r["V"] for r in results)
-    A = sum(r["A"] for r in results)
-    sum_delta = sum((r["sum_delta"] for r in results), Fraction(0))
-    sum_post = sum((r["sum_post"] for r in results), Fraction(0))
-    sum_gap = sum((r["sum_gap"] for r in results), Fraction(0))
-    status = results[0]["status"]
-    return {
-        "status": status, "E": E, "K": K, "V": V, "A": A,
-        "target": results[0].get("target"),
-        "bounds": results[0].get("bounds"),
-        "members": tuple(sorted(seen)),
-        "sum_delta": sum_delta, "sum_post": sum_post, "sum_gap": sum_gap,
-        "improvement_pp": sum_delta / K if K and status in ("OK", "NO_APPROVED_TARGET") else None,
-        "improvement_raw": sum_delta / K if K and status == "RAW_UNITS_ONLY" else None,
-        "pair_coverage_pct": 100 * Fraction(K, E) if E else None,
-        "evidence_coverage_pct": 100 * Fraction(V, E) if E and status == "OK" else None,
-        "attainment_pct": 100 * Fraction(A, V) if V else None,
-        "mean_post_pct": sum_post / V if V else None,
-        "mean_gap_pp": sum_gap / V if V else None,
-        "missing_or_insufficient": E - V,
-    }
+        seen.update(result["members"])
+        exclusions.update(result["exclusions"])
+    return _metrics(
+        **dict(zip(keys, next(iter(signatures)))),
+        members=tuple(sorted(seen)), exclusions=dict(sorted(exclusions.items())),
+        **{key: sum(result[key] for result in results)
+           for key in ("E", "K", "V", "A", "sum_delta", "sum_post", "sum_gap")},
+    )
 
 
 def project(result, *, min_cell=5):
-    """M11-facing projection: small cells are withheld, never exact.
-
-    Functional unavailable (None metrics) stays distinct from privacy
-    withheld. Counts below the floor and derived exact values are
-    replaced by {"state": "withheld"} with no reason or denominator.
-    """
-    min_cell = max(min_cell, 5)
-    out = {"status": result["status"]}
-    for key in ("E", "K", "V", "A"):
-        out[key] = result[key] if result[key] >= min_cell else {"state": "withheld"}
-    for key in ("improvement_pp", "pair_coverage_pct",
-                "evidence_coverage_pct", "attainment_pct",
-                "mean_post_pct", "mean_gap_pp"):
-        value = result.get(key)
-        denom = {"improvement_pp": "K", "pair_coverage_pct": "E",
-                 "evidence_coverage_pct": "E", "attainment_pct": "V",
-                 "mean_post_pct": "V", "mean_gap_pp": "V"}[key]
+    """Apply the local cell floor to fixed slots before any release proof."""
+    if type(min_cell) is not int or min_cell < 5:
+        raise ValueError("floor_below_5_refused")
+    hidden = {key for key in ("E", "K", "V", "A") if result[key] < min_cell}
+    for parent, child in (("E", "K"), ("E", "V"), ("V", "A")):
+        if result[parent] - result[child] < min_cell or parent in hidden:
+            hidden.add(child)
+    withheld = {"state": "withheld"}
+    out = {key: withheld.copy() if key in hidden else result[key]
+           for key in ("E", "K", "V", "A")}
+    populations = {
+        "improvement_pp": ("K",), "improvement_raw": ("K",),
+        "pair_coverage_pct": ("K", "E"), "evidence_coverage_pct": ("V", "E"),
+        "attainment_pct": ("A", "V"), "mean_post_pct": ("V",), "mean_gap_pp": ("V",),
+    }
+    for key, required in populations.items():
+        value = result[key]
         if value is None:
             out[key] = {"state": "unavailable"}
-        elif (result[denom] < min_cell
-              or {"pair_coverage_pct": "K", "evidence_coverage_pct": "V",
-                  "attainment_pct": "A"}.get(key)
-              and result[{"pair_coverage_pct": "K",
-                          "evidence_coverage_pct": "V",
-                          "attainment_pct": "A"}[key]] < min_cell):
-            out[key] = {"state": "withheld"}
+        elif hidden.intersection(required):
+            out[key] = withheld.copy()
         else:
             out[key] = {"state": "available", "exact": str(value)}
     return out
