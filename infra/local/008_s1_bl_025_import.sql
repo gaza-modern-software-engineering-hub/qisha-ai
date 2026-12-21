@@ -35,6 +35,7 @@ CREATE TABLE "import".import_batch (
     source_sha256 text CHECK (source_sha256 ~ '^[a-f0-9]{64}$$'),
     job_id uuid,
     requested_by uuid,
+    requested_session uuid,
     validation jsonb,
     FOREIGN KEY (tenant_id,job_id) REFERENCES core.job,
     rejection jsonb,
@@ -87,19 +88,32 @@ END $$;
 GRANT USAGE ON SCHEMA "import" TO qisha_app;
 CREATE FUNCTION app.import_actor() RETURNS uuid LANGUAGE sql SECURITY DEFINER
 SET search_path=pg_catalog AS $$
-    SELECT g.definition_actor FROM f05_03_private.current_binding() b
-    JOIN f05_03_private.session_grant g ON g.digest=b.digest AND g.tenant_id=b.tenant_id
-    WHERE g.tenant_id=app.current_tenant() AND g.login_role=session_user
-      AND g.definition_role='MEOfficer' AND g.revoked_at IS NULL AND g.expires_at>clock_timestamp()
-    FOR SHARE OF g
+    SELECT user_id FROM app.lock_int001_session(current_setting('qisha.import_session_proof', true))
+    WHERE active_role='MEOfficer'
+
 $$;
 REVOKE ALL ON FUNCTION app.import_actor() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.import_actor() TO qisha_app;
+CREATE FUNCTION app.import_scope_allowed(program uuid, cohort uuid, needs_step_up boolean)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT EXISTS (
+        SELECT FROM app.lock_int001_session(current_setting('qisha.import_session_proof', true)) s
+        JOIN app.int001_staff_assignments(current_setting('qisha.import_session_proof', true)) a
+          USING (tenant_id,user_id)
+        WHERE s.active_role='MEOfficer' AND s.group_id IS NULL
+          AND (s.program_id IS NULL OR s.program_id=program)
+          AND (s.cohort_id IS NULL OR s.cohort_id=cohort)
+          AND a.program_id=program AND a.cohort_id=cohort AND a.group_id IS NULL
+          AND a.duty='me' AND (NOT needs_step_up OR s.fresh_step_up)
+    )
+$$;
+REVOKE ALL ON FUNCTION app.import_scope_allowed(uuid,uuid,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.import_scope_allowed(uuid,uuid,boolean) TO qisha_app;
 CREATE POLICY creator_insert ON "import".import_batch AS RESTRICTIVE FOR INSERT TO qisha_app
-    WITH CHECK (creator=app.import_actor() AND state='awaiting_upload');
+    WITH CHECK (creator=app.import_actor() AND app.import_scope_allowed(program_id,cohort_id,false) AND state='awaiting_upload');
 CREATE POLICY creator_stage ON "import".import_batch AS RESTRICTIVE FOR UPDATE TO qisha_app
     USING (creator=app.import_actor() AND state IN ('awaiting_upload','staged','validating','validated','commit_failed','validation_failed'))
-    WITH CHECK (creator=app.import_actor() AND (
+    WITH CHECK (creator=app.import_actor() AND app.import_scope_allowed(program_id,cohort_id,state='commit_pending') AND (
                 (state IN ('validating','commit_pending') AND job_id IS NOT NULL) OR
                 state='discarded' OR (version=2 AND (
                 (state='rejected' AND rejection IS NOT NULL) OR
@@ -110,7 +124,7 @@ CREATE POLICY creator_stage ON "import".import_batch AS RESTRICTIVE FOR UPDATE T
 CREATE POLICY creator_row ON "import".source_record AS RESTRICTIVE FOR INSERT TO qisha_app
     WITH CHECK (EXISTS (SELECT FROM "import".import_batch b
         WHERE b.tenant_id=source_record.tenant_id AND b.id=source_record.batch_id
-        AND b.creator=app.import_actor() AND b.state='awaiting_upload'));
+        AND b.creator=app.import_actor() AND app.import_scope_allowed(b.program_id,b.cohort_id,false) AND b.state='awaiting_upload'));
 CREATE FUNCTION defs.serialize_import_template() RETURNS trigger LANGUAGE plpgsql
 SET search_path=pg_catalog AS $$
 BEGIN
@@ -168,6 +182,39 @@ CREATE POLICY leased_diagnostics_read ON "import".row_diagnostic FOR SELECT TO q
 CREATE POLICY leased_diagnostics_delete ON "import".row_diagnostic FOR DELETE TO qisha_worker USING (
     (tenant_id,batch_id) IN (SELECT tenant_id,id FROM "import".import_batch WHERE state='validating')
 );
+CREATE POLICY worker_authority_batch ON "import".import_batch FOR SELECT TO qisha_f05_03_owner
+    USING ((tenant_id,job_id,cohort_id) IN (SELECT * FROM app.current_worker_target()));
+CREATE FUNCTION app.import_worker_authorized(batch uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE target record;
+BEGIN
+    SELECT b.tenant_id,b.requested_by,b.requested_session,b.program_id,b.cohort_id,b.state
+      INTO target FROM "import".import_batch b WHERE b.id=batch;
+    IF NOT FOUND OR current_setting('transaction_isolation') <> 'read committed' THEN
+        RETURN false;
+    END IF;
+    PERFORM 1 FROM int001_private.authority_fence f WHERE f.tenant_id=target.tenant_id FOR SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    RETURN EXISTS (
+        SELECT FROM core.session s
+        JOIN core.user_account u USING (tenant_id)
+        JOIN gov.role_assignment r ON (r.tenant_id,r.id,r.user_id)=(s.tenant_id,s.role_assignment_id,s.user_id)
+        JOIN core.staff_assignment a ON (a.tenant_id,a.user_id)=(s.tenant_id,s.user_id)
+        WHERE (s.tenant_id,s.id,s.user_id)=(target.tenant_id,target.requested_session,target.requested_by)
+          AND u.id=s.user_id AND u.active AND u.auth_epoch=s.auth_epoch
+          AND s.revoked_at IS NULL AND s.idle_expires_at>clock_timestamp()
+          AND s.absolute_expires_at>clock_timestamp()
+          AND (target.state NOT IN ('commit_pending','committed')
+               OR s.step_up_expires_at>clock_timestamp())
+          AND r.role='MEOfficer' AND r.revoked_at IS NULL AND r.validity @> clock_timestamp()
+          AND r.group_id IS NULL AND (r.program_id IS NULL OR r.program_id=target.program_id)
+          AND (r.cohort_id IS NULL OR r.cohort_id=target.cohort_id)
+          AND a.program_id=target.program_id AND a.cohort_id=target.cohort_id AND a.group_id IS NULL
+          AND a.duty='me' AND a.revoked_at IS NULL AND a.validity @> clock_timestamp()
+    );
+END $$;
+REVOKE ALL ON FUNCTION app.import_worker_authorized(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.import_worker_authorized(uuid) TO qisha_worker;
 CREATE FUNCTION "import".guard_change() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
     IF NEW.version<>OLD.version+1 OR NOT (
@@ -181,6 +228,14 @@ BEGIN
             (OLD.state='validating' AND NEW.state IN ('validated','validation_failed')) OR
             (OLD.state='commit_pending' AND NEW.state IN ('committed','commit_failed'))))
     ) THEN RAISE EXCEPTION 'Invalid import transition' USING ERRCODE='42501'; END IF;
+    IF session_user='qisha_app' AND NEW.state IN ('validating','commit_pending') THEN
+        SELECT session_id INTO NEW.requested_session
+        FROM app.lock_int001_session(current_setting('qisha.import_session_proof', true))
+        WHERE user_id=NEW.requested_by AND active_role='MEOfficer';
+        IF NEW.requested_session IS NULL THEN
+            RAISE EXCEPTION 'Import authority unavailable' USING ERRCODE='42501';
+        END IF;
+    END IF;
     RETURN NEW;
 END $$;
 CREATE TRIGGER batch_transition BEFORE UPDATE ON "import".import_batch
@@ -229,6 +284,40 @@ SET search_path=pg_catalog AS $$
 $$;
 REVOKE ALL ON FUNCTION app.import_audit_head() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.import_audit_head() TO qisha_worker;
+CREATE TABLE "import".justification (
+    tenant_id uuid, id uuid, audit_ref text NOT NULL, batch_id uuid NOT NULL, actor_id uuid NOT NULL,
+    note text NOT NULL CHECK (char_length(note) BETWEEN 1 AND 1000),
+    PRIMARY KEY (tenant_id,id),
+    FOREIGN KEY (tenant_id,audit_ref) REFERENCES audit.audit_event(tenant_id,id),
+    FOREIGN KEY (tenant_id,batch_id) REFERENCES "import".import_batch
+);
+ALTER TABLE "import".justification ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "import".justification FORCE ROW LEVEL SECURITY;
+GRANT INSERT ON "import".justification TO qisha_app;
+CREATE POLICY import_justification_insert ON "import".justification FOR INSERT TO qisha_app WITH CHECK (
+    actor_id=app.import_actor() AND EXISTS (
+        SELECT FROM audit.audit_event e WHERE e.tenant_id=justification.tenant_id
+        AND e.id=justification.audit_ref AND e.justification_ref=justification.id
+        AND e.resource_id=justification.batch_id::text AND e.actor_id=justification.actor_id::text
+        AND e.event_type IN ('import.discarded','import.commit_requested')
+    )
+);
+CREATE POLICY import_request_audit ON audit.audit_event FOR INSERT TO qisha_app WITH CHECK (
+    tenant_id=app.current_tenant() AND actor_id=app.import_actor()::text
+    AND resource_type='R10' AND actor_role='MEOfficer'
+    AND event_hash IS NOT NULL AND prev_hash IS NOT NULL
+    AND (justification_ref IS NULL OR event_type IN ('import.discarded','import.commit_requested'))
+    AND (reason_code IS NULL OR event_type='import.denied'
+         OR (event_type='import.discarded' AND reason_code='import_cancelled_by_request')
+         OR (event_type='import.commit_requested' AND reason_code='import_confirmation_recorded'))
+    AND ((event_type='import.denied' AND outcome='denied')
+         OR (event_type IN ('import.batch_created','import.staged','import.rejected',
+                            'import.reimport_identical','import.discarded',
+                            'import.validation_started','import.commit_requested')
+             AND outcome='succeeded'
+             AND EXISTS (SELECT FROM "import".import_batch b WHERE b.tenant_id=audit_event.tenant_id
+                         AND b.id::text=audit_event.resource_id AND b.creator=app.import_actor())))
+);
 CREATE POLICY import_audit ON audit.audit_event FOR INSERT TO qisha_worker WITH CHECK (
     resource_type='R10' AND event_type IN ('import.validated','import.committed','import.commit_failed','import.validation_failed')
     AND (tenant_id,resource_id) IN (SELECT tenant_id,id::text FROM "import".import_batch)
