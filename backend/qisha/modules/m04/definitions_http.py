@@ -289,8 +289,9 @@ class _DefinitionsHandler:
             return _problem("unavailable", headers, request_id)
         return _problem(code, headers, request_id, errors=errors)
 
-    def import_snapshot(self, headers, target_id, policy_id, as_of):
-        """Internal import port. Never expose source content to the caller."""
+    def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None,
+                        import_fields=False):
+        """Resolve approved versions and optionally project typed T-08 fields internally."""
         headers = self._access.normalize_headers(headers)
         if headers is None or not identifier(target_id) or not identifier(policy_id):
             raise Rejected("malformed_request")
@@ -301,7 +302,9 @@ class _DefinitionsHandler:
                 with self._lock, self._store.request(actor):
                     def read(key):
                         row = self._store.get(actor.tenant_id, key)
-                        if row is None or (actor.tenant_id, *row.scope) not in self._scopes:
+                        if (row is None or (actor.tenant_id, *row.scope) not in self._scopes
+                                or (destination is not None
+                                    and destination != (actor.tenant_id, *row.scope))):
                             raise Rejected("not_found")
                         fault = self._access.fault(
                             actor, kind=row.kind, scope=row.scope, definition_id=row.id,
@@ -313,7 +316,18 @@ class _DefinitionsHandler:
                         return row
 
                     try:
-                        return snapshot(target_id, policy_id, as_of, read)
+                        versions = snapshot(target_id, policy_id, as_of, read)
+                        if not import_fields:
+                            return versions
+                        if destination is None:
+                            raise Rejected("not_found")
+                        instrument = read(versions["instruments"]["id"])
+                        content = loads(instrument.content)
+                        return versions, {
+                            "instrument": [instrument.code, instrument.def_version],
+                            "items": [item["item_version_id"] for item in content["items"]],
+                            "bounds": [content["scale_l"], content["scale_u"]],
+                        }
                     except Rejected as error:
                         rejection = error
                 raise rejection

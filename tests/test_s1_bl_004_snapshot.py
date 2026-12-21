@@ -256,6 +256,18 @@ class DatabaseLifecycleTests(LifecycleTests):
             "targets": target, "attempt-policies": policy,
         })
         self.assertEqual(result["attempt-policies"]["sha256"], approved["content_sha256"])
+        destination = (client.tenant_id, client.program_id, client.cohort_id, None)
+        pinned, projection = handler.import_snapshot(
+            headers, target, policy, date(2030, 1, 10), destination=destination, import_fields=True,
+        )
+        self.assertEqual(pinned, result)
+        self.assertEqual(projection["bounds"], [0, 100])
+        self.assertEqual(projection["items"], [tool["items"][0]["item_version_id"]])
+        with self.assertRaises(Rejected):
+            handler.import_snapshot(
+                headers, target, policy, date(2030, 1, 10),
+                destination=(*destination[:3], str(uuid4())), import_fields=True,
+            )
         with self.assertRaises(Rejected):
             handler.import_snapshot(headers, target, policy, date(2030, 2, 1))
         with client.fixture.connect() as sql:

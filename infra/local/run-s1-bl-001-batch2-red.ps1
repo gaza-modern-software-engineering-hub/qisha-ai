@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$PgBin,
     [switch]$Green,
     [switch]$Skills,
+    [switch]$Imports,
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
@@ -18,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 $IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if ($Imports) { $Skills = $true }
 if ($Skills) {
     if ($ReadMigrationLast -or $IsolationProfile -eq 'original') {
         throw 'Skills require the canonical post-006 migration order.'
@@ -62,7 +64,7 @@ if ($Roster -and -not $Skills -and ([bool]$AuthorityFoundation -ne [bool]$Full))
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$tag = if ($Imports) { 's1-bl-025' } elseif ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
 $log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
@@ -94,7 +96,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
     'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
@@ -199,6 +201,7 @@ try {
         $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
                      '-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
     }
+    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -229,12 +232,14 @@ try {
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
+               elseif ($Imports) { 'test_s1_bl_025*.py' }
                elseif ($Skills) { 'test_s1_bl_004*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
+    $env:QISHA_BL025_POSTGRES = if ($Imports) { '1' } else { '0' }
     $env:QISHA_BL004_POSTGRES = if ($Skills) { '1' } else { '0' }
     $env:QISHA_BL001_POSTGRES = '1'
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
@@ -253,7 +258,8 @@ try {
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
-        if ($Skills) {
+        if ($Imports) { $expectedCounts['test_s1_bl_025_postgres'] = 18 }
+        if ($Skills -and ($Full -or -not $Imports)) {
             $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
             $expectedCounts['test_s1_bl_004_skill_definitions_outages'] = 4
             $expectedCounts['test_s1_bl_004_skill_definitions_red'] = 26
