@@ -48,3 +48,9 @@ def reconcile_runs(old_run, new_run, dependents):
     from .provenance import reconcile as _reconcile
 
     return _reconcile(old_run, new_run, dependents)
+
+
+def snapshot_digest(snapshot):
+    from .provenance import manifest_digest as _digest
+
+    return _digest(snapshot)

@@ -145,7 +145,6 @@ class PropagationIntegrationTests(unittest.TestCase):
             commit_accept=correction_propagation(
                 observations=observations, runs=runs,
                 dependents=[dependent],
-                snapshot_for=lambda obs: self._snapshot(obs["value"]),
                 record_event=events.append))
         created = service.request_correction(
             TR, {"record_ref": "rec-1", "field": "score",
@@ -177,3 +176,42 @@ class PropagationIntegrationTests(unittest.TestCase):
         self.assertEqual(runs[1].state, "current")
         self.assertEqual(dependent["state"], "accepted")
         self.assertEqual(dependent["run_id"], runs[1].id)
+
+    def test_multiple_runs_recompute_independently(self):
+        # Codex case: run1 pre70/post90, run2 pre60/post90,
+        # correction post->95 must yield 25 and 35 respectively.
+        from qisha.modules.m10.propagation import correction_propagation
+        observations = [{"id": "rec-1", "obs_version": 1, "value": 90,
+                         "member": "p1", "occasion": "post",
+                         "tenant_id": "tenant-a",
+                         "program_id": "program-1"}]
+        run1 = self._run(90)
+        snap2 = self._snapshot(90)
+        snap2["observations"][0]["score"] = "60"
+        from qisha.modules.m06.engine import compute
+        from qisha.modules.m06.provenance import CalculationRun
+        run2 = CalculationRun.create(
+            snapshot=snap2,
+            result=compute(eligible=["p1"],
+                           observations=snap2["observations"],
+                           target="80", universal_applicability=True))
+        run2.input_observation_ids = ("rec-1",)
+        runs = [run1, run2]
+        dep1 = {"run_id": run1.id, "state": "accepted"}
+        dep2 = {"run_id": run2.id, "state": "accepted"}
+        commit = correction_propagation(
+            observations=observations, runs=runs,
+            dependents=[dep1, dep2])
+        outcome = commit(
+            {"record_ref": "rec-1", "new_value": 95,
+             "tenant_id": "tenant-a", "program_id": "program-1"},
+            {"action": "correction.approved"})
+        self.assertEqual(len(outcome["new_runs"]), 2)
+        values = sorted(
+            str(r.result["improvement_pp"]) for r in outcome["new_runs"])
+        self.assertEqual(values, ["25", "35"])
+        self.assertNotEqual(dep1["run_id"], dep2["run_id"])
+        self.assertEqual(dep1["state"], "needs_re_review")
+        self.assertEqual(dep2["state"], "needs_re_review")
+        self.assertEqual(run1.state, "superseded")
+        self.assertEqual(run2.state, "superseded")

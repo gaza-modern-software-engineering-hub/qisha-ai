@@ -9,11 +9,12 @@ dependents move to needs_re_review only when exact metrics differ
 """
 import copy
 
-from ..m06.ports import mark_runs_stale, reconcile_runs, recompute_run
+from ..m06.ports import (mark_runs_stale, reconcile_runs,
+                         recompute_run, snapshot_digest)
 
 
 def correction_propagation(*, observations, runs, dependents,
-                           snapshot_for, record_event=None):
+                           snapshot_for=None, record_event=None):
     """Return a commit_accept(record, event) executing propagation.
 
     observations: list of observation dicts (id, obs_version, value).
@@ -52,23 +53,40 @@ def correction_propagation(*, observations, runs, dependents,
             raise ValueError("run_input_linkage_unknown")
         affected = [run for run in current
                     if original_id in run.input_observation_ids]
-        snapshot = snapshot_for(copy.deepcopy(new_observation))
+        # Independent recomputation per affected run: each run's own
+        # frozen snapshot, inputs and versions, replacing only the
+        # corrected observation. No merged lineage or dependents.
+        new_runs = []
         for run in affected:
+            if snapshot_for is not None:
+                snapshot = snapshot_for(
+                    copy.deepcopy(new_observation), run)
+            else:
+                snapshot = copy.deepcopy(
+                    getattr(run, "snapshot", None))
+            if not isinstance(snapshot, dict):
+                raise ValueError("run_snapshot_unknown")
+            snapshot = copy.deepcopy(snapshot)
+            if snapshot_digest(snapshot) != run.input_manifest_sha256:
+                raise ValueError("run_snapshot_digest_mismatch")
             if snapshot.get("versions") != run.versions:
                 raise ValueError("recompute_version_set_changed")
-        if affected and "new_value" in record and not any(
-                o.get("member") == original.get("member")
-                and o.get("occasion") == original.get("occasion")
-                and str(o.get("score")) == str(record["new_value"])
-                for o in snapshot.get("observations", [])):
-            raise ValueError("corrected_value_absent_from_snapshot")
-        new_run = recompute_run(snapshot)
-        lineage = set()
-        for run in affected:
-            lineage.update(run.input_observation_ids)
-        lineage.discard(original_id)
-        lineage.add(new_observation["id"])
-        new_run.input_observation_ids = tuple(sorted(lineage))
+            if "new_value" in record:
+                replaced = False
+                for obs in snapshot.get("observations", []):
+                    if obs.get("member") == original.get("member") \
+                            and obs.get("occasion") == \
+                            original.get("occasion"):
+                        obs["score"] = str(record["new_value"])
+                        replaced = True
+                if not replaced:
+                    raise ValueError(
+                        "corrected_value_absent_from_snapshot")
+            new_run = recompute_run(snapshot)
+            lineage = (set(run.input_observation_ids)
+                       - {original_id}) | {new_observation["id"]}
+            new_run.input_observation_ids = tuple(sorted(lineage))
+            new_runs.append(new_run)
         # Stage every mutation on copies and emit all events first;
         # an audit failure leaves observations, runs and dependents
         # exactly as they were (P10 atomicity, retry-safe).
@@ -81,7 +99,7 @@ def correction_propagation(*, observations, runs, dependents,
                         reason="source_corrected",
                         record_event=events.append)
         outcomes = []
-        for old_run in staged_runs:
+        for old_run, new_run in zip(staged_runs, new_runs):
             outcomes.append(reconcile_runs(
                 old_run, new_run, staged_dependents))
         events.append(event)
@@ -98,10 +116,10 @@ def correction_propagation(*, observations, runs, dependents,
         for dependent, staged in zip(dependents, staged_dependents):
             dependent.clear()
             dependent.update(staged)
-        if affected:
-            runs.append(new_run)
+        runs.extend(new_runs)
         return {"new_observation": new_observation,
-                "new_run": new_run if affected else None,
+                "new_run": new_runs[0] if new_runs else None,
+                "new_runs": new_runs,
                 "metrics_differ": any(o["metrics_differ"]
                                       for o in outcomes)}
     return commit_accept

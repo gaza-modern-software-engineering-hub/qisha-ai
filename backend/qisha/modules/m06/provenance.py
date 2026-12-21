@@ -55,9 +55,11 @@ class CalculationRun:
         if not isinstance(versions, dict) or not {
                 "roster", "definitions", "instrument"} <= set(versions):
             raise ValueError("version_set_required")
-        return cls(run_id=secrets.token_hex(16),
-                   digest=manifest_digest(snapshot),
-                   versions=snapshot.get("versions", {}), result=result)
+        run = cls(run_id=secrets.token_hex(16),
+                  digest=manifest_digest(snapshot),
+                  versions=snapshot.get("versions", {}), result=result)
+        run.snapshot = copy.deepcopy(snapshot)
+        return run
 
 
 def reproduce(run, snapshot):
