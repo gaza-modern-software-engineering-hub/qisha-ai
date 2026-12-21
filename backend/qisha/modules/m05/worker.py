@@ -27,12 +27,21 @@ def _load(db, proof, job):
     tenant = target[0]
     item = db.execute("""
         SELECT id::text,state,version,rows_read,trailing_blanks,validation,
-               requested_by::text,destination,destination_digest
+               requested_by::text,destination,destination_digest,program_id::text,cohort_id::text
         FROM "import".import_batch WHERE tenant_id=%s AND job_id=%s
     """, (tenant, job)).fetchone()
     if not item:
         raise Conflict
     return tenant, item
+
+
+def _matches_destination(destination, digest, tenant, program, cohort):
+    scope = destination.get("scope") if isinstance(destination, dict) else None
+    if not isinstance(scope, dict) or (scope.get("tenant_id"), scope.get("program_id"),
+                                       scope.get("cohort_id")) != (tenant, program, cohort):
+        return False
+    encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return bool(digest) and sha256(encoded.encode()).hexdigest() == digest
 
 
 def perform(db, proof, job, current, validate, ingest_committed, audit, *, verify_destination=None):
@@ -43,15 +52,13 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
         raise Conflict
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination, digest = item
+        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort = item
         pinned = (state, version)
         if (not db.execute("SELECT app.import_worker_authorized(%s)", (batch,)).fetchone()[0]
                 or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
-        if verify_destination is not None:
-            encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            if not digest or sha256(encoded.encode()).hexdigest() != digest:
-                raise Conflict
+        if verify_destination is not None and not _matches_destination(destination, digest, tenant, program, cohort):
+            raise Conflict
         rows = [r[0] for r in db.execute("""
             SELECT cells FROM "import".source_record
             WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
@@ -67,7 +74,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
         findings, snapshot, failure = None, None, True
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination, digest = item
+        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort = item
         locked = db.execute("""
             SELECT state,version FROM "import".import_batch
             WHERE tenant_id=%s AND id=%s AND job_id=%s FOR UPDATE
@@ -78,13 +85,12 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
         if verify_destination is not None:
-            encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
             try:
                 verified = verify_destination(db, tenant, actor, destination)
             except PermissionError:
                 verified = None
-            failure = (failure or not digest or sha256(encoded.encode()).hexdigest() != digest
-                       or verified is None or verified != destination)
+            failure = (failure or not _matches_destination(destination, digest, tenant, program, cohort)
+                       or verified != destination)
         if failure:
             prior_result = Result(**prior["result"]) if state == "commit_pending" and prior else None
             new = finish(Batch(state, version, prior_result, job), job, version, failed=True)
