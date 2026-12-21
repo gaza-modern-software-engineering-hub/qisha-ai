@@ -10,6 +10,7 @@ from json import dumps, loads
 from qisha.modules.m03.contracts import count_eligible_memberships, roster_scope_key
 
 from .engine import compute
+from .provenance import CalculationRun
 
 
 def compute_committed(db, batch, *, scope, roster, definitions, applicability=None):
@@ -19,6 +20,28 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
     content, version references and the first_valid policy approval timestamp. Applicability,
     when supplied, is a resolved rule/assertion set for this scope and target.
     """
+    inputs, _ = _resolve_committed(db, batch, scope, roster, definitions, applicability)
+    return compute(**inputs)
+
+
+def create_committed_run(db, batch, *, scope, roster, definitions, applicability=None):
+    """Pin validated inputs in the caller's authorized measurement transaction."""
+    inputs, source_digest = _resolve_committed(
+        db, batch, scope, roster, definitions, applicability,
+    )
+    return CalculationRun.create(snapshot={
+        **inputs,
+        "scope": scope,
+        "source": {"batch": str(batch), "destination_sha256": source_digest},
+        "versions": {
+            "roster": scope["roster_version_id"],
+            "definitions": definitions["versions"],
+            "instrument": definitions["versions"]["instruments"],
+        },
+    })
+
+
+def _resolve_committed(db, batch, scope, roster, definitions, applicability):
     key = roster_scope_key(scope)
     if (key is None or roster.get("status") != "frozen"
             or roster_scope_key(roster.get("scope")) != key
@@ -39,7 +62,8 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
 
     rows = db.execute("""
         SELECT b.destination, b.destination_digest,
-               b.validation->'snapshot'->>'destination_digest', sr.cells
+               b.validation->'snapshot'->>'destination_digest',
+               sr.cells, sr.id::text, o.row_locator
         FROM "import".import_batch b
         LEFT JOIN measurement.observation o
           ON (o.tenant_id,o.batch_id)=(b.tenant_id,b.id)
@@ -54,7 +78,7 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
         """, (*key[:3], batch)).fetchall()
     if not rows or not rows[0][0]:
         raise PermissionError("committed_snapshot_unavailable")
-    destination, digest, validated, _ = rows[0]
+    destination, digest, validated = rows[0][:3]
     encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
     versions = definitions["versions"]
     validation = destination["validation"]
@@ -94,7 +118,7 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
                               and applicability.get("scope") == scope
                               and applicability.get("target") == versions["targets"]) else {}
     observations = []
-    for _, _, _, cells in rows:
+    for _, _, _, cells, source_record_id, row_locator in rows:
         if not cells or cells.get("trainee_pseudo_id") not in eligible:
             continue
         if ((cells.get("instrument_code"), cells.get("instrument_version")) != instrument
@@ -107,6 +131,7 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
             continue
         score = cells.get("raw_score")
         observations.append({
+            "source_record_id": source_record_id, "row_locator": row_locator,
             "member": eligible[cells["trainee_pseudo_id"]], "occasion": occasion,
             "score": None if score == "" else score,
             "separator": validation.get("separator", "."),
@@ -116,10 +141,10 @@ def compute_committed(db, batch, *, scope, roster, definitions, applicability=No
         })
     compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
                                             for kind, ref in versions.items())))
-    return compute(
-        eligible=eligible.values(), observations=observations,
+    return dict(
+        eligible=tuple(eligible.values()), observations=observations,
         bounds=bounds, target=target_spec["value"], compatibility=compatibility,
         applicability=rules.get("members"),
         universal_applicability=rules.get("universal") is True,
         policy_approved_at=definitions["policy_approved_at"],
-    )
+    ), digest
