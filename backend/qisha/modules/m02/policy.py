@@ -21,6 +21,7 @@ from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 POLICY_VERSION = "qisha-access-matrix-1.0.0"
 THRESHOLD_FLOOR = 5
 R15_AGGREGATE_PURPOSE = "API-F-04"
+R16_FEEDBACK_PURPOSE = "API-C-04"
 RESOURCE_TYPES = frozenset(f"R{number:02d}" for number in range(1, 26))
 
 
@@ -977,9 +978,16 @@ def authorize(*, principal, resource, action, purpose, as_of, features,
 
 
 def _endpoint_cell(bundle, principal, resource, action, purpose):
-    """Use the narrower W04-03 endpoint cells without changing R03/R04 callers."""
+    """Apply purpose-bound W04-03 endpoint cells to individual operations."""
     role = principal.active_role
     cell = bundle.cell(role, resource.resource_type, action)
+    if (resource.resource_type, role, action, purpose) == (
+            "R16", Role.ME_OFFICER, Action.CREATE, R16_FEEDBACK_PURPOSE):
+        return replace(
+            bundle.cell(role, "R16", Action.READ), action=Action.CREATE,
+            authority_required=True, suppress=True, allowed_states=frozenset({"draft"}),
+            purpose_code=R16_FEEDBACK_PURPOSE,
+        )
     # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
     if resource.resource_type == "R08" and purpose == "attempt-policies":
         if role is Role.ME_OFFICER and action is Action.CREATE:
@@ -1052,6 +1060,15 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                          action=action, decision=Decision.DENY,
                          reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
                          matched_rule_id=cell.rule_id)
+    if cell.purpose_code == R16_FEEDBACK_PURPOSE and (
+            assignment_duty != "me" or individual is not False
+            or not all(_identified(value) for value in (
+                resource.resource_id, resource.program_id, resource.cohort_id))
+            or resource.group_id is not None):
+        return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                     action=action, decision=Decision.DENY,
+                     reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                     matched_rule_id=cell.rule_id)
     if cell.sensitive_config:
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,

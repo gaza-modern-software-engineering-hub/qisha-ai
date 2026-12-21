@@ -118,3 +118,9 @@ def create_canonical_roster_access(**bindings):
     from .roster_canonical_adapter import CanonicalRosterAccess
 
     return CanonicalRosterAccess(**bindings)
+
+
+def create_postgres_feedback_authority(**bindings):
+    from .recommendation_access import create_postgres_feedback_authority as create
+
+    return create(**bindings)
