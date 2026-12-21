@@ -280,8 +280,6 @@ class TriageService:
 
     def aggregates(self, principal, *, cohort_id, taxonomy_version):
         principal = self._principal(principal)
-        if principal["role"] == _ME_ROLE:
-            raise TriageError(403, "forbidden")
         with self._store.lock:
             scope = self._cohort_scope(principal, cohort_id)
             self._require(principal, "R15", "R", scope)

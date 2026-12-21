@@ -1,5 +1,6 @@
 """S2-BL-015: manual triage and sanitized feedback (API-F-01..04)."""
 import json
+from dataclasses import replace
 import threading
 import unittest
 import urllib.request
@@ -9,6 +10,11 @@ from uuid import NAMESPACE_URL, uuid5
 from datetime import datetime, timedelta, timezone
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+import test_f05_04_session as session_fixture
+
+from qisha.modules.m01 import session
+from qisha.modules.m02 import policy
+from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m07.triage import (
     FeedbackResponse, InMemoryTriageStore, TaxonomyVersion,
     TriageError, TriageService,
@@ -38,7 +44,7 @@ def permit(principal, resource, action, scope):
         return principal["role"] == "MEOfficer"
     if resource == "R15" and action == "R":
         return principal["role"] in (
-            "OrgAdmin", "TrainingManager", "Trainer", "ExpertApprover")
+            "OrgAdmin", "TrainingManager", "Trainer", "ExpertApprover", "MEOfficer")
     return False
 
 
@@ -139,9 +145,8 @@ class TriageTests(unittest.TestCase):
                                  taxonomy_version="tax-v1")
         self.assertEqual(out, {"state": "withheld"})
         self.assertNotIn("redacted", json.dumps(out))
-        with self.assertRaises(TriageError) as ctx:
-            service.aggregates(ME, cohort_id="c1", taxonomy_version="tax-v1")
-        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(service.aggregates(ME, cohort_id="c1", taxonomy_version="tax-v1"),
+                         {"state": "withheld"})
 
     def test_audit_failure_rolls_back_label(self):
         def boom(event):
@@ -214,6 +219,111 @@ class TriageTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class AggregateAuthorizationTests(unittest.TestCase):
+    def test_canonical_current_me_scope_reaches_only_the_withheld_projection(self):
+        auth = session_fixture.SessionTests()
+        auth.setUp()
+        tenant_id, user_id = session_fixture.TENANT, session_fixture.USER
+        auth.identity = session.Identity(tenant_id, user_id, policy.Role.ME_OFFICER, 1)
+        auth.assigned = frozenset({policy.Role.ME_OFFICER})
+        auth.configure_service(mfa_option=session.MfaOption.TOTP)
+        challenge = auth.login_pending_mfa()
+        verified = auth.service.complete_mfa(
+            challenge.identifier, "synthetic-factor", auth.context(challenge.csrf_token),
+        )
+        self.assertEqual(verified.status, session.SessionStatus.ACTIVE)
+        original = StaffAssignmentView(
+            tenant_id, user_id, "p1", "c1", "me", NOW - timedelta(minutes=1), None, None,
+        )
+
+        class Assignments:
+            rows = (original,)
+
+            def assignments(self, **kwargs):
+                return self.rows
+
+        assignments = Assignments()
+        store = InMemoryTriageStore()
+        store.add_cohort(tenant_id, "p1", "c1")
+        store.add_cohort(tenant_id, "p2", "other-cohort")
+        store.add_cohort("t2", "p2", "foreign-cohort")
+        decisions = []
+
+        def resolve_principal(headers):
+            identifier = headers.get("x-test-session")
+            identity = auth.service.current(identifier, allow_scoped=True)
+            if identity is None:
+                return None
+            return {"tenant_id": identity.tenant_id, "user_id": identity.user_id,
+                    "role": identity.role.value, "session_id": identifier,
+                    "auth_epoch": identity.auth_epoch}
+
+        def authorize(principal, resource, action, scope):
+            self.assertEqual((resource, action), ("R15", "R"))
+            actor = policy.Principal(
+                principal["tenant_id"], principal["user_id"], policy.Role(principal["role"]),
+                principal["session_id"], principal["auth_epoch"],
+            )
+            program_id, cohort_id = scope["program_id"], scope["cohort_id"]
+            target = policy.Resource(scope["tenant_id"], resource, cohort_id, program_id,
+                                     cohort_id, None, "ready", "L2")
+            with auth.service.credential_change():
+                result = policy.authorize(
+                    principal=actor, resource=target, action=policy.Action.READ,
+                    purpose=policy.R15_AGGREGATE_PURPOSE, as_of=auth.now,
+                    features=policy.FeatureFlags(False, False, False),
+                    assignments=assignments, assignment_duty="me", grant=None,
+                    resolve_audit_reference=None, fresh_step_up=False,
+                    authority_current=lambda current, resource, _: auth.service.role_covers(
+                        current, (resource.program_id, resource.cohort_id, resource.group_id),
+                    ),
+                    artifact_parties=frozenset(), eligible_reviewers=frozenset(),
+                    record_event=decisions.append,
+                )
+            return result.decision is policy.Decision.PERMIT
+
+        service = TriageService(
+            store, permit=authorize, record_event=self.fail, clock=lambda: auth.now,
+        )
+        app = create_feedback_app(
+            service, resolve_principal=resolve_principal, check_unsafe=lambda _: False,
+        )
+
+        def get(query):
+            response = {}
+
+            def start_response(status, headers):
+                response.update(status=int(status.split()[0]), headers=dict(headers))
+
+            payload = json.loads(b"".join(app({
+                "PATH_INFO": "/api/v1/feedback-theme-aggregates",
+                "QUERY_STRING": query,
+                "HTTP_X_TEST_SESSION": verified.session.identifier,
+            }, start_response)))
+            return response["status"], response["headers"], payload
+
+        query = "cohort_id=c1&taxonomy_version_id=tax-v1"
+        status, headers, payload = get(query)
+        self.assertEqual((status, payload), (200, {"state": "withheld"}))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(decisions[-1].event_type, "access.decision")
+        self.assertEqual(decisions[-1].before_reference, "R15:MEOfficer:R")
+        self.assertEqual(get("cohort_id=c1")[0], 422)
+        self.assertEqual(get("taxonomy_version_id=tax-v1")[0], 422)
+        for cohort_id in ("other-cohort", "foreign-cohort"):
+            with self.subTest(cohort=cohort_id):
+                self.assertEqual(get(f"cohort_id={cohort_id}&taxonomy_version_id=tax-v1")[0], 404)
+        for assignment in (replace(original, revoked_at=NOW),
+                           replace(original, valid_until=NOW)):
+            with self.subTest(assignment=assignment):
+                assignments.rows = (assignment,)
+                self.assertEqual(get(query)[0], 404)
+                self.assertEqual(decisions[-1].outcome.value, "denied")
+        assignments.rows = (original,)
+        self.assertTrue(auth.service.revoke_session(verified.session.identifier))
+        self.assertEqual(get(query)[0], 401)
 
 
 class TriageRegressionTests(unittest.TestCase):

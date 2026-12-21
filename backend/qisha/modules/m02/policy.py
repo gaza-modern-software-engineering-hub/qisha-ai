@@ -20,6 +20,7 @@ from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 POLICY_VERSION = "qisha-access-matrix-1.0.0"
 THRESHOLD_FLOOR = 5
+R15_AGGREGATE_PURPOSE = "API-F-04"
 RESOURCE_TYPES = frozenset(f"R{number:02d}" for number in range(1, 26))
 
 
@@ -430,7 +431,7 @@ MATRIX = {
         Role.ORG_ADMIN: ((Action.READ, _I),),
         Role.TRAINING_MANAGER: ((Action.READ, _S),),
         Role.TRAINER: ((Action.READ, _S),),
-        Role.ME_OFFICER: ((Action.CREATE, _S), (Action.UPDATE, _S)),
+        Role.ME_OFFICER: ((Action.CREATE, _S), (Action.UPDATE, _S), (Action.READ, _S)),
         Role.EXPERT_APPROVER: ((Action.READ, _S),),
     },
     "R16": {
@@ -630,8 +631,11 @@ def _build_cells():
                     sensitive_config=(resource_type == "R01"
                                       and role is Role.ORG_ADMIN
                                       and action is Action.UPDATE),
-                    authority_required=(resource_type == "R02"
-                                        and role is Role.EXPERT_APPROVER),
+                    authority_required=(
+                        (resource_type == "R02" and role is Role.EXPERT_APPROVER)
+                        or (resource_type == "R15" and role is Role.ME_OFFICER
+                            and action is Action.READ)
+                    ),
                     allowed_states=allowed_states,
                     requires_redacted=(resource_type == "R14"
                                        and role is Role.ME_OFFICER
@@ -1040,6 +1044,14 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.NO_RULE, recorder=record_event)
+    if (cell.resource_type, cell.role, cell.action) == ("R15", Role.ME_OFFICER, Action.READ):
+        if (purpose != R15_AGGREGATE_PURPOSE or assignment_duty != "me"
+                or individual is not False or resource.program_id is None
+                or resource.cohort_id is None or resource.group_id is not None):
+            return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                         action=action, decision=Decision.DENY,
+                         reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                         matched_rule_id=cell.rule_id)
     if cell.sensitive_config:
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.DENY,
@@ -1290,7 +1302,8 @@ def _authorize_list(*, principal, resource_type, purpose, as_of, features,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.PRIVACY_LEVEL, recorder=record_event)
     cell = bundle.cell(principal.active_role, resource_type, action)
-    if cell is None:
+    # API-F-04 authorizes one concrete cohort through authorize().
+    if cell is None or (resource_type == "R15" and principal.active_role is Role.ME_OFFICER):
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=probe,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.NO_RULE, recorder=record_event)
