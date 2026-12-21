@@ -8,8 +8,8 @@ same draft (same id and draft_sha256), or a coded abstention.
 Drafts carry complete evidence (links, denominator, coverage,
 instrument and rule versions, period, limitations, claim type);
 incomplete evidence abstains instead of producing a reviewable
-draft. The local reference records no feedback evidence. C-04 is
-disabled pending an approved R16 command grant and M11 proof binding.
+draft. C-04 uses a separately bound durable command with current
+authority and history-aware disclosure proof.
 The in-memory reference rolls back local mutation and receipt on audit
 failure. Production requires a durable transaction and M12 binding.
 """
@@ -116,11 +116,13 @@ def _check_wording(content):
 
 
 class RecommendationService:
-    def __init__(self, store, *, permit, record_event, run_loader=None):
+    def __init__(self, store, *, permit, record_event, run_loader=None,
+                 feedback_command=None):
         self._store = store
         self._permit = permit
         self._record = record_event
         self._run_loader = run_loader
+        self._feedback_command = feedback_command
 
     @staticmethod
     def _principal(principal):
@@ -457,8 +459,11 @@ class RecommendationService:
 
     # -- feedback evidence (API-C-04) -------------------------------
     def link_feedback(self, principal, recommendation_id, body, *,
-                      if_match):
-        self._principal(principal)
-        # R16 READ cannot authorize C-04. A scoped command grant and
-        # disclosure-proof binding are both required before activation.
-        raise RecommendationError(403, "forbidden")
+                      if_match, idempotency_key=None):
+        principal = self._principal(principal)
+        if principal["role"] != "MEOfficer" or self._feedback_command is None:
+            raise RecommendationError(403, "forbidden")
+        return self._feedback_command.link_feedback(
+            principal, recommendation_id, body, if_match=if_match,
+            idempotency_key=idempotency_key,
+        )

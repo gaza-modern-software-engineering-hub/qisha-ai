@@ -2,10 +2,18 @@
 import json
 import threading
 import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+from qisha.modules.m01.contracts import Role
+from qisha.modules.m02.policy import (
+    Action, Decision, FeatureFlags, Principal, Resource, R16_FEEDBACK_PURPOSE,
+    authorize,
+)
+from qisha.modules.m02.ports import StaffAssignmentView
 from qisha.modules.m08.recommendations import (
     InMemoryRecommendationStore, RecommendationError,
     RecommendationService,
@@ -51,12 +59,13 @@ def permit(principal, resource, action, scope):
 RUNS = {"run1": RUN}
 
 
-def make_service(audit=None):
+def make_service(audit=None, feedback_command=None):
     store = InMemoryRecommendationStore()
     events = audit if audit is not None else []
     service = RecommendationService(
         store, permit=permit, record_event=events.append,
-        run_loader=lambda principal, run_id: RUNS.get(run_id))
+        run_loader=lambda principal, run_id: RUNS.get(run_id),
+        feedback_command=feedback_command)
     return service, store, events
 
 
@@ -131,17 +140,18 @@ class RecommendationTests(unittest.TestCase):
                                     idempotency_key=f"b{hash(str(bad))}")
             self.assertEqual(ctx.exception.status, 422)
 
-    def test_feedback_command_is_closed_under_read_authority(self):
+    def test_feedback_command_is_closed_without_durable_binding(self):
         service, store, events = make_service()
         approved_rule(service)
         draft = service.generate(ME, {"run_id": "run1"},
                                  idempotency_key="g1")["drafts"][0]
         self.assertEqual(draft["feedback_evidence"], "no_feedback_evidence")
-        for body in ({"kind": "theme_aggregate", "theme_code": "assessment",
-                      "taxonomy_version": "tax-v1"},
-                     {"kind": "no_feedback_evidence"}):
+        for body in ({"mode": "theme_aggregate", "theme_codes": ["assessment"],
+                      "taxonomy_version_id": "10010000-0000-4000-8000-000000000001"},
+                     {"mode": "no_feedback_evidence"}):
             with self.assertRaises(RecommendationError) as ctx:
-                service.link_feedback(ME, draft["id"], body, if_match='"1"')
+                service.link_feedback(ME, draft["id"], body, if_match='"1"',
+                                      idempotency_key="link")
             self.assertEqual(ctx.exception.status, 403)
         self.assertEqual(store.recommendations[draft["id"]].version, 1)
         self.assertNotIn("rec.evidence_linked", [e["action"] for e in events])
@@ -360,3 +370,106 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual(len(store.recommendations), 1)
         self.assertEqual([e["action"] for e in events].count("rec.generated"), 1)
+
+
+class FeedbackAuthorizationTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+        self.actor = Principal("t1", "actor", Role.ME_OFFICER, "session", 1)
+        self.resource = Resource("t1", "R16", "rec", "p1", "c1", None, "draft", "L2")
+        self.assignment = StaffAssignmentView(
+            "t1", "actor", "p1", "c1", "me",
+            self.now - timedelta(days=1), self.now + timedelta(days=1), None,
+        )
+
+    def decide(self, *, assignments=None, **overrides):
+        rows = [self.assignment] if assignments is None else assignments
+
+        class AssignmentReader:
+            def assignments(self, **scope):
+                return rows
+
+        return authorize(**{
+            "principal": self.actor, "resource": self.resource,
+            "action": Action.CREATE, "purpose": R16_FEEDBACK_PURPOSE,
+            "as_of": self.now, "features": FeatureFlags(False, False, False),
+            "assignments": AssignmentReader(), "assignment_duty": "me",
+            "grant": None, "resolve_audit_reference": None, "fresh_step_up": False,
+            "authority_current": lambda *a: True, "artifact_parties": None,
+            "eligible_reviewers": None, "record_event": lambda event: True,
+            **overrides,
+        })
+
+    def test_only_api_c04_has_scoped_create_and_read_is_preserved(self):
+        permit = self.decide()
+        self.assertIs(permit.decision, Decision.PERMIT)
+        self.assertTrue(permit.obligations.suppress_required)
+        self.assertEqual(permit.obligations.suppression_floor, 5)
+        self.assertTrue(permit.obligations.complementary_suppression)
+        self.assertIs(self.decide(action=Action.READ, purpose="API-C-03").decision, Decision.PERMIT)
+        cases = (
+            {"purpose": "other_write"}, {"action": Action.UPDATE},
+            {"action": Action.DELETE}, {"action": Action.APPROVE},
+            {"principal": replace(self.actor, active_role=Role.TRAINER)},
+            {"resource": replace(self.resource, state="pending_review")},
+            {"resource": replace(self.resource, resource_id=None)},
+            {"features": FeatureFlags(True, False, False)},
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertIsNot(self.decide(**case).decision, Decision.PERMIT)
+
+    def test_no_cross_scope_expired_revoked_or_unbound_authority(self):
+        for mismatch in (
+                {"tenant_id": "t2"}, {"program_id": "p2"}, {"cohort_id": "c2"},
+                {"cohort_id": None}, {"group_id": "g1"}, {"duty": "trainer"},
+                {"valid_from": self.now + timedelta(seconds=1)},
+                {"valid_until": self.now}, {"revoked_at": self.now}):
+            with self.subTest(mismatch=mismatch):
+                assignment = replace(self.assignment, **mismatch)
+                self.assertIsNot(self.decide(assignments=[assignment]).decision, Decision.PERMIT)
+        self.assertIs(self.decide(
+            resource=replace(self.resource, tenant_id="t2")).decision, Decision.NOT_FOUND)
+        self.assertIs(self.decide(authority_current=lambda *a: False).decision, Decision.DENY)
+
+
+class FeedbackHttpTests(unittest.TestCase):
+    def test_c04_routes_headers_and_preserves_draft_hash(self):
+        from io import BytesIO
+
+        calls = []
+        digest = "a" * 64
+
+        class BoundCommand:
+            def link_feedback(self, principal, recommendation_id, body, *, if_match, idempotency_key):
+                calls.append((principal, recommendation_id, body, if_match, idempotency_key))
+                return {"id": recommendation_id, "version": 2, "draft_sha256": digest,
+                        "state": "draft", "evidence": {"feedback_evidence": "no_feedback_evidence"}}
+
+        service, _, _ = make_service(feedback_command=BoundCommand())
+        app = create_recommendation_app(
+            service, resolve_principal=lambda headers: ME,
+            check_unsafe=lambda headers: headers.get("x-csrf-token") == "token",
+        )
+        body = {"mode": "no_feedback_evidence"}
+
+        def request(*, csrf="token", path="/api/v1/recommendations/rec/feedback-evidence"):
+            raw = json.dumps(body).encode()
+            metadata = []
+            result = app({
+                "REQUEST_METHOD": "POST", "PATH_INFO": path,
+                "HTTP_IF_MATCH": '"1"', "HTTP_IDEMPOTENCY_KEY": "link-1",
+                "HTTP_X_CSRF_TOKEN": csrf, "CONTENT_LENGTH": str(len(raw)),
+                "wsgi.input": BytesIO(raw),
+            }, lambda status, headers: metadata.extend((status, dict(headers))))
+            return metadata, json.loads(b"".join(result))
+
+        status, response = request()
+        self.assertEqual(status[0], "200 OK")
+        self.assertEqual(status[1]["etag"], '"2"')
+        self.assertEqual(response["draft_sha256"], digest)
+        self.assertEqual(calls, [(ME, "rec", body, '"1"', "link-1")])
+        self.assertEqual(request(csrf="bad")[0][0], "403 Error")
+        self.assertEqual(request(path="/api/v1/recommendations/rec/other/feedback-evidence")[0][0],
+                         "404 Error")
+        self.assertEqual(len(calls), 1)

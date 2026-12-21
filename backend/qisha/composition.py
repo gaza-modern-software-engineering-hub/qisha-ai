@@ -10,15 +10,16 @@ from typing import Callable
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
-    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_governance_handler,
-    create_postgres_teach_results_handler,
+    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_feedback_authority,
+    create_postgres_governance_handler, create_postgres_teach_results_handler,
 )
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
-from qisha.modules.m12.ports import local_audit_binding
+from qisha.modules.m08.ports import create_postgres_feedback_command
+from qisha.modules.m12.ports import append_postgres_event, local_audit_binding
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -317,6 +318,21 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
             return error(503, "unavailable")
 
     return app
+
+
+def create_postgres_recommendation_feedback_command(*, connect, prove_feedback):
+    """Build the unmounted C-04 command for a trusted L2 binder.
+
+    The connection factory owns the tenant-bound transaction. The M11 provider
+    must evaluate the actual audience and release history on that connection.
+    """
+    authority = create_postgres_feedback_authority(
+        reader_factory=create_postgres_staff_reader,
+        record_event=append_postgres_event,
+    )
+    return create_postgres_feedback_command(
+        connect, authorize=authority, prove_feedback=prove_feedback,
+    )
 
 
 def serve(app, host="127.0.0.1", port=8000):

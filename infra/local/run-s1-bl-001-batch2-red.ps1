@@ -276,7 +276,7 @@ try {
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
-        if ($Recommendations) { $expectedCounts['test_s2_bl_006_postgres'] = 4 }
+        if ($Recommendations) { $expectedCounts['test_s2_bl_006_postgres'] = 7 }
         if ($Triage -and ($Full -or -not $Recommendations)) {
             $expectedCounts['test_s2_bl_015_postgres'] = 8
         }

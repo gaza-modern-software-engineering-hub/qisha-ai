@@ -135,12 +135,15 @@ def create_recommendation_app(service, *, resolve_principal,
                         start_response, "200 OK", item,
                         extra=[("etag",
                                 f'"{item["draft_sha256"]}"')])
-                if method == "POST" and \
-                        rest.endswith("/feedback-evidence"):
+                recommendation_id, separator, operation = rest.partition("/")
+                if method == "POST" and recommendation_id and separator \
+                        and operation == "feedback-evidence":
                     item = service.link_feedback(
-                        principal, rest[:-len("/feedback-evidence")],
-                        body(), if_match=headers.get("if-match"))
-                    return respond(start_response, "200 OK", item)
+                        principal, recommendation_id, body(),
+                        if_match=headers.get("if-match"),
+                        idempotency_key=headers.get("idempotency-key"))
+                    return respond(start_response, "200 OK", item,
+                                   extra=[("etag", f'"{item["version"]}"')])
             raise RecommendationError(404, "not_found")
         except RecommendationError as exc:
             return error(start_response, exc, language)

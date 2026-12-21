@@ -191,21 +191,50 @@ CREATE TRIGGER recommendation_guard
 CREATE TABLE decision.recommendation_evidence (
     tenant_id uuid NOT NULL,
     recommendation_id text NOT NULL,
-    kind text NOT NULL CHECK (kind = 'no_feedback_evidence'),
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    draft_version bigint NOT NULL CHECK (draft_version > 0),
+    actor_id uuid NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('theme_aggregate', 'no_feedback_evidence')),
+    taxonomy_version text,
+    theme_codes text[],
+    history_sha256 text CHECK (history_sha256 ~ '^[a-f0-9]{64}$'),
+    release_ref text,
+    projection_sha256 text CHECK (projection_sha256 ~ '^[a-f0-9]{64}$'),
     PRIMARY KEY (tenant_id, recommendation_id),
-    FOREIGN KEY (tenant_id, recommendation_id) REFERENCES decision.recommendation
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, recommendation_id) REFERENCES decision.recommendation,
+    FOREIGN KEY (tenant_id, taxonomy_version) REFERENCES decision.theme_taxonomy_version,
+    CHECK ((kind = 'theme_aggregate' AND taxonomy_version IS NOT NULL AND theme_codes IS NOT NULL
+            AND cardinality(theme_codes) BETWEEN 1 AND 32 AND array_position(theme_codes, NULL) IS NULL
+            AND release_ref IS NOT NULL AND length(release_ref) BETWEEN 1 AND 255
+            AND projection_sha256 IS NOT NULL AND history_sha256 IS NOT NULL)
+        OR (kind = 'no_feedback_evidence' AND taxonomy_version IS NULL AND theme_codes IS NULL
+            AND release_ref IS NULL AND projection_sha256 IS NULL AND history_sha256 IS NULL))
 );
 
 CREATE TABLE decision.recommendation_command (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
     actor_id uuid NOT NULL,
-    operation text NOT NULL CHECK (operation IN ('draft_rule', 'generate')),
+    operation text NOT NULL CHECK (operation IN ('draft_rule', 'generate', 'link_feedback')),
     idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 255),
     request jsonb NOT NULL CHECK (jsonb_typeof(request) = 'object'),
     response jsonb NOT NULL CHECK (jsonb_typeof(response) = 'object'),
     PRIMARY KEY (tenant_id, actor_id, operation, idempotency_key)
 );
 
+CREATE FUNCTION decision.reject_recommendation_history_change() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    RAISE EXCEPTION 'recommendation evidence and receipts are append-only'
+        USING ERRCODE = '42501';
+END $$;
+
+CREATE TRIGGER recommendation_evidence_immutable
+    BEFORE UPDATE OR DELETE ON decision.recommendation_evidence
+    FOR EACH ROW EXECUTE FUNCTION decision.reject_recommendation_history_change();
+CREATE TRIGGER recommendation_command_immutable
+    BEFORE UPDATE OR DELETE ON decision.recommendation_command
+    FOR EACH ROW EXECUTE FUNCTION decision.reject_recommendation_history_change();
 -- Bindings must obtain canonical command authority and append to audit.audit_event
 -- in the mutation transaction before any application entry point can be granted.
 DO $$
@@ -224,5 +253,6 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION decision.rule_content_digest(jsonb, integer),
-    decision.guard_recommendation_rule(), decision.guard_recommendation() FROM PUBLIC;
+    decision.guard_recommendation_rule(), decision.guard_recommendation(),
+    decision.reject_recommendation_history_change() FROM PUBLIC;
 RESET ROLE;
