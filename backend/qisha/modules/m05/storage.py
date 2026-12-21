@@ -86,7 +86,17 @@ class Store:
         except Exception:
             pass
 
+    def _read_role(self, db, scope, action, actor):
+        role = db.execute("""
+            SELECT app.status_read_role(%s,%s,%s,%s,%s)
+        """, (scope["program_id"], scope["cohort_id"], action[1], *actor)).fetchone()[0]
+        if role is None or self.current(db, scope, action, actor) is not True:
+            raise _Denied(actor, action)
+        return role
+
     def _check(self, db, scope, action, actor):
+        if isinstance(action, tuple) and action[1] in ("quarantine", "case", "trainees"):
+            return self._read_role(db, scope, action, actor)
         if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
                 or not db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
                                   (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
@@ -370,6 +380,8 @@ class Store:
             return new.job
 
     def read(self, scope, batch=None, view="summary"):
+        if view == "quarantine":
+            return self.quarantine_cases(scope, batch)
         try:
             return self._read(scope, batch, view)
         except _Denied as denied:
@@ -427,3 +439,100 @@ class Store:
                             data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
+
+    def _cases(self, db, scope, tenant, *, batch=None, case=None,
+               after=None, limit=201, status_only=False):
+        # All fields come from one statement, so revalidation can replace
+        # a whole projection without mixing case and record generations.
+        rows = db.execute("""
+            SELECT c.id::text,c.state,c.batch_id::text,c.conceptual_key_sha256,
+                   c.decision,c.version,CASE WHEN NOT %s THEN ARRAY(
+                       SELECT sr.id::text FROM "import".quarantine_case_record q
+                       JOIN "import".source_record sr
+                         ON (sr.tenant_id,sr.batch_id,sr.row_locator)
+                          = (q.tenant_id,q.batch_id,q.row_locator)
+                       WHERE (q.tenant_id,q.case_id,q.batch_id)=(c.tenant_id,c.id,c.batch_id)
+                       ORDER BY q.row_locator) END
+            FROM "import".quarantine_case c
+            JOIN "import".import_batch b
+              ON (b.tenant_id,b.id)=(c.tenant_id,c.batch_id)
+            WHERE c.tenant_id=%s AND b.program_id=%s AND b.cohort_id=%s
+              AND (%s::uuid IS NULL OR c.batch_id=%s)
+              AND (%s::uuid IS NULL OR c.id=%s)
+              AND (%s::uuid IS NULL OR c.id>%s)
+              AND b.state IN ('validated','commit_pending','committed','commit_failed')
+            ORDER BY c.id LIMIT %s
+        """, (status_only, tenant, scope["program_id"], scope["cohort_id"],
+              batch, batch, case, case, after, after, limit))
+        fields = ("id", "state", "batch_id", "conceptual_key_sha256",
+                  "decision", "version", "record_ids")
+        if status_only:
+            fields = fields[:2]
+        return [dict(zip(fields, row)) for row in rows]
+
+    def quarantine_cases(self, scope, batch, limit=201, after=None):
+        action = ("read", "quarantine", batch)
+        try:
+            with self.connect() as db, db.transaction():
+                actor = self._bind(db, scope, action)
+                tenant = actor[0]
+                if not db.execute("""
+                    SELECT 1 FROM "import".import_batch
+                    WHERE tenant_id=%s AND id=%s AND program_id=%s AND cohort_id=%s
+                """, (tenant, batch, scope["program_id"], scope["cohort_id"])).fetchone():
+                    raise _Denied(actor, action)
+                role = self._read_role(db, scope, action, actor)
+                data = self._cases(db, scope, tenant, batch=batch, after=after,
+                                   limit=limit, status_only=role == "TrainingManager")
+                self._check(db, scope, action, actor)
+                return data
+        except _Denied as denied:
+            self._audit_denial(scope, denied, batch)
+            raise PermissionError from None
+
+    def read_case(self, scope, case):
+        """API-I-11 returns the current scoped case and an opaque record list."""
+        action = ("read", "case", case)
+        try:
+            with self.connect() as db, db.transaction():
+                actor = self._bind(db, scope, action)
+                data = self._cases(db, scope, actor[0], case=case, limit=1)
+                if not data:
+                    raise _Denied(actor, action)
+                self._check(db, scope, action, actor)
+                return data[0]
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None
+
+    def trainees(self, scope, prefix=None, limit=200, after=None):
+        """P-15 projects pseudonyms from the current frozen roster in scope."""
+        if (not 1 <= limit <= 201 or (prefix is not None and not 3 <= len(prefix) <= 64)
+                or (after is not None and not 1 <= len(after) <= 512)):
+            raise ValueError
+        action = ("read", "trainees")
+        try:
+            with self.connect() as db, db.transaction():
+                actor = self._bind(db, scope, action)
+                rows = db.execute("""
+                    SELECT DISTINCT t.id::text,t.pseudo_id
+                    FROM core.trainee_in_program t
+                    JOIN core.roster_membership m
+                      ON (m.tenant_id,m.program_id,m.trainee_id)
+                       = (t.tenant_id,t.program_id,t.id)
+                    WHERE t.tenant_id=%s AND t.program_id=%s
+                      AND EXISTS (SELECT FROM core.roster_version rv
+                                  WHERE (rv.tenant_id,rv.program_id,rv.id)
+                                          = (m.tenant_id,m.program_id,m.roster_id)
+                                    AND rv.cohort_id=%s AND rv.frozen_at IS NOT NULL)
+                      AND (%s::text IS NULL OR starts_with(t.pseudo_id,%s))
+                      AND (%s::text IS NULL OR t.pseudo_id > %s)
+                    ORDER BY t.pseudo_id LIMIT %s
+                """, (actor[0], scope["program_id"], scope["cohort_id"],
+                      prefix, prefix, after, after, limit)).fetchall()
+                self._check(db, scope, action, actor)
+                return [dict(id=uid, program_id=scope["program_id"], trainee_pseudo_id=pseudo)
+                        for uid, pseudo in rows]
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None

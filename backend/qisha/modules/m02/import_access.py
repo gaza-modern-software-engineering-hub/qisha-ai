@@ -103,6 +103,19 @@ class ImportAccess:
 
     def permit(self, scope, action):
         """Return True only for a current, scoped, policy-permitted action."""
+        if action in ("quarantine", "case", "trainees"):
+            if not isinstance(scope, dict) or not scope.get("program_id") or not scope.get("cohort_id"):
+                return False
+            principal = self._principal()
+            roles = {
+                "quarantine": (policy.Role.ME_OFFICER, policy.Role.TRAINING_MANAGER),
+                "case": (policy.Role.ME_OFFICER,),
+                "trainees": (policy.Role.ME_OFFICER, policy.Role.TRAINING_MANAGER, policy.Role.TRAINER),
+            }
+            # Storage checks the canonical session and exact current duty again.
+            return (principal is not None and principal.role in roles[action]
+                    and self._sessions.role_covers(principal, (
+                        scope["program_id"], scope["cohort_id"], scope.get("group_id"))))
         mapped = _ACTIONS.get(action)
         if mapped is None or not isinstance(scope, dict):
             return False

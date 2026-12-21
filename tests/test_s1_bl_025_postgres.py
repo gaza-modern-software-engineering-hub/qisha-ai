@@ -215,7 +215,7 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.work(job, fail=True)
         self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_pending"])
-        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT count(*) FROM "import".record_status_event'), ["0"])
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM \"import\".record_status_event WHERE provenance='commit'"), ["0"])
         self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM measurement.observation"), ["0"])
 
     def test_cancel(self):
@@ -359,3 +359,86 @@ class StorageTests(unittest.TestCase):
         self.work(job)
         self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_failed"])
         self.assertEqual(self.effects, [])
+
+    def test_quarantine_case_status_events_and_scoped_reads(self):
+        import psycopg
+        from qisha.modules.m05.lifecycle import Finding
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\nSYN-L2-913\nSYN-L2-914\n")
+        self.assertEqual(self.store.trainees(self.scope), [])
+        job = self.command(batch, "validate", 2)
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        findings = [Finding("key-1", "1"), Finding("key-1", "2"),
+                    Finding("key-2", None, "missing_incomplete", "EX-MISSING-PRE")]
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            counts = perform(db, proof, job, lambda *args: True,
+                             lambda db, b, rows, dest: (findings, {"s": 1}),
+                             ingest_committed, self.audit)
+        self.assertEqual(counts["quarantined_conflict"], 2)
+        self.assertEqual(counts["missing_incomplete"], 1)
+        cases = self.store.quarantine_cases(self.scope, batch)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["state"], "open")
+        self.assertEqual(len(cases[0]["record_ids"]), 2)
+        detail = self.store.read_case(self.scope, cases[0]["id"])
+        self.assertEqual(detail["record_ids"], cases[0]["record_ids"])
+        self.assertRegex(detail["conceptual_key_sha256"], r"^[a-f0-9]{64}$")
+        events = self.db.rows(pg.ADMIN, """
+            SELECT status || ':' || reason_code
+            FROM "import".record_status_event ORDER BY row_locator
+        """)
+        self.assertEqual(events, ["quarantined_conflict:EX-CONFLICT-QUARANTINE",
+                                  "quarantined_conflict:EX-CONFLICT-QUARANTINE",
+                                  "missing_incomplete:EX-MISSING-PRE"])
+        self.assertEqual(self.store.quarantine_cases(
+            self.scope, batch, after=cases[0]["id"]), [])
+        with self.assertRaises(PermissionError):
+            self.store.read_case(self.scope, str(uuid4()))
+        self.allowed = False
+        with self.assertRaises(PermissionError):
+            self.store.quarantine_cases(self.scope, batch)
+        self.allowed = True
+
+        # Revalidation replaces the pre-commit generation atomically.
+        job = self.command(batch, "validate", 4, key="revalidate-quarantine")
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            def reject_audit(*args):
+                raise RuntimeError("synthetic audit failure")
+
+            with self.assertRaises(RuntimeError):
+                perform(db, proof, job, lambda *args: True,
+                        lambda db, b, rows, dest: (findings, {"s": 1}),
+                        ingest_committed, reject_audit)
+            self.assertEqual(self.db.rows(pg.ADMIN,
+                'SELECT id::text FROM "import".quarantine_case'), [cases[0]["id"]])
+            perform(db, proof, job, lambda *args: True,
+                    lambda db, b, rows, dest: (findings, {"s": 1}),
+                    ingest_committed, self.audit)
+        with self.assertRaises(PermissionError):
+            self.store.read_case(self.scope, cases[0]["id"])
+        self.assertEqual(len(self.store.quarantine_cases(self.scope, batch)), 1)
+
+        # Commit keeps quarantined records out of measurement; missing stays
+        # missing (never zero) and is the only eligible linkage.
+        job = self.command(batch, "commit", 6, counts, "commit-q")
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            perform(db, proof, job, lambda *args: True,
+                    lambda db, b, rows, dest: (findings, {"s": 1}),
+                    ingest_committed, self.audit)
+        self.assertEqual(self.db.rows(pg.ADMIN,
+            "SELECT status FROM measurement.observation"), ["missing_incomplete"])
+        self.assertEqual(self.db.rows(pg.ADMIN,
+            'SELECT state FROM "import".quarantine_case'), ["open"])

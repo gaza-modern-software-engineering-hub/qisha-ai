@@ -201,7 +201,7 @@ try {
         $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
                      '-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
     }
-    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -232,7 +232,7 @@ try {
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
     $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
     $pattern = if ($Full) { 'test*.py' }
-               elseif ($Imports) { 'test_s1_bl_025*.py' }
+               elseif ($Imports) { 'test_s1_bl_0[02][35]*.py' }
                elseif ($Skills) { 'test_s1_bl_004*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
@@ -258,7 +258,10 @@ try {
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
-        if ($Imports) { $expectedCounts['test_s1_bl_025_postgres'] = 18 }
+        if ($Imports) {
+            $expectedCounts['test_s1_bl_003_statuses'] = 5
+            $expectedCounts['test_s1_bl_025_postgres'] = 19
+        }
         if ($Skills -and ($Full -or -not $Imports)) {
             $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
             $expectedCounts['test_s1_bl_004_skill_definitions_outages'] = 4

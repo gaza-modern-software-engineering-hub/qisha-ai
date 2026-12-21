@@ -44,6 +44,45 @@ def _matches_destination(destination, digest, tenant, program, cohort):
     return bool(digest) and sha256(encoded.encode()).hexdigest() == digest
 
 
+def _record_statuses(db, tenant, batch, version, findings, result, codes,
+                     provenance):
+    """Append reasoned status events; open one quarantine case per key.
+
+    The five record states stay separate (duplicate_collapsed is a
+    diagnostic fate, not a sixth state). Pre-commit revalidation replaces
+    the prior initial events/cases; committed history is append-only.
+    """
+    if provenance == "validation":
+        db.execute('DELETE FROM "import".quarantine_case_record '
+                   'WHERE tenant_id=%s AND batch_id=%s', (tenant, batch))
+        db.execute('DELETE FROM "import".quarantine_case '
+                   'WHERE tenant_id=%s AND batch_id=%s', (tenant, batch))
+        db.execute('DELETE FROM "import".record_status_event '
+                   'WHERE tenant_id=%s AND batch_id=%s AND provenance=%s',
+                   (tenant, batch, "validation"))
+    cases = {}
+    for i, (finding, fate) in enumerate(zip(findings, result.fates), 1):
+        if fate == "duplicate_collapsed":
+            continue
+        db.execute(
+            'INSERT INTO "import".record_status_event '
+            '(tenant_id,batch_id,row_locator,version,status,reason_code,'
+            'provenance) VALUES (%s,%s,%s,%s,%s,%s,%s)',
+            (tenant, batch, i, version, fate, codes[i - 1], provenance))
+        if fate == "quarantined_conflict" and provenance == "validation":
+            key = sha256(dumps(repr(finding.key), sort_keys=True)
+                         .encode()).hexdigest()
+            if key not in cases:
+                cases[key] = db.execute(
+                    'INSERT INTO "import".quarantine_case '
+                    '(tenant_id,batch_id,conceptual_key_sha256,created_version) '
+                    'VALUES (%s,%s,%s,%s) RETURNING id::text',
+                    (tenant, batch, key, version)).fetchone()[0]
+            db.execute(
+                'INSERT INTO "import".quarantine_case_record VALUES (%s,%s,%s,%s)',
+                (tenant, cases[key], batch, i))
+
+
 def perform(db, proof, job, current, validate, ingest_committed, audit, *, verify_destination=None):
     """Trusted ports must lock authority, template, roster and measurement versions."""
     from psycopg.types.json import Jsonb
@@ -118,18 +157,25 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                             'INSERT INTO "import".row_diagnostic VALUES (%s,%s,%s,%s)',
                             (tenant, batch, locator, code))
                 new = finish(Batch(state, version, job=job), job, version, result)
+                _record_statuses(db, tenant, batch, new.version, findings,
+                                 result, codes, "validation")
             elif state == "commit_pending" and prior:
                 stale = prior != loads(dumps(evidence, allow_nan=False))
+                # A validation performed before the quarantine migration may
+                # have conflict fates without the corresponding durable cases.
+                if not stale and "quarantined_conflict" in result.fates:
+                    quarantined = db.execute("""
+                        SELECT count(*) FROM "import".quarantine_case_record
+                        WHERE tenant_id=%s AND batch_id=%s
+                    """, (tenant, batch)).fetchone()[0]
+                    stale = quarantined != result.fates.count("quarantined_conflict")
                 new = finish(Batch(state, version, Result(**prior["result"]), job),
                              job, version, failed=stale)
                 if stale:
                     evidence = prior
-                for i, fate in enumerate(() if stale else result.fates, 1):
-                    if fate != "duplicate_collapsed":
-                        db.execute(
-                            'INSERT INTO "import".record_status_event '
-                            'VALUES (%s,%s,%s,%s,%s)',
-                            (tenant, batch, i, new.version, fate))
+                if not stale:
+                    _record_statuses(db, tenant, batch, new.version, findings,
+                                     result, codes, "commit")
             else:
                 raise Conflict
         changed = db.execute("""
