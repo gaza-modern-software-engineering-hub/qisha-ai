@@ -55,9 +55,11 @@ class CalculationRun:
         if not isinstance(versions, dict) or not {
                 "roster", "definitions", "instrument"} <= set(versions):
             raise ValueError("version_set_required")
-        return cls(run_id=secrets.token_hex(16),
-                   digest=manifest_digest(snapshot),
-                   versions=snapshot.get("versions", {}), result=result)
+        run = cls(run_id=secrets.token_hex(16),
+                  digest=manifest_digest(snapshot),
+                  versions=snapshot.get("versions", {}), result=result)
+        run.snapshot = copy.deepcopy(snapshot)
+        return run
 
 
 def reproduce(run, snapshot):
@@ -126,3 +128,16 @@ def reconcile(old_run, new_run, dependents):
             if differ:
                 dependent["state"] = "needs_re_review"
     return {"metrics_differ": differ}
+
+
+def recompute_run(snapshot):
+    """Recompute a new current run from a frozen corrected snapshot."""
+    result = compute(
+        eligible=snapshot["eligible"],
+        observations=snapshot["observations"],
+        target=snapshot.get("target"),
+        bounds=snapshot.get("bounds", ("0", "100")),
+        applicability=snapshot.get("applicability"),
+        universal_applicability=snapshot.get(
+            "universal_applicability", False))
+    return CalculationRun.create(snapshot=snapshot, result=result)

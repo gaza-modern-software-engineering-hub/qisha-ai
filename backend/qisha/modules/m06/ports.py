@@ -29,3 +29,28 @@ def ingest_committed(db, batch, rows):
         """, (status, batch, locator, status))
         if changed.rowcount != 1:
             raise PermissionError
+
+
+def recompute_run(snapshot):
+    """Recompute a run from a frozen snapshot (BL-014 propagation)."""
+    from .provenance import recompute_run as _recompute
+
+    return _recompute(snapshot)
+
+
+def mark_runs_stale(runs, dependents, **bindings):
+    from .provenance import mark_stale as _mark
+
+    return _mark(runs, dependents, **bindings)
+
+
+def reconcile_runs(old_run, new_run, dependents):
+    from .provenance import reconcile as _reconcile
+
+    return _reconcile(old_run, new_run, dependents)
+
+
+def snapshot_digest(snapshot):
+    from .provenance import manifest_digest as _digest
+
+    return _digest(snapshot)
