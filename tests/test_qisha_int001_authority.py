@@ -1100,7 +1100,7 @@ class AuthorityFoundationTests(unittest.TestCase):
         return headers["Set-Cookie"].split(";")[0], payload["csrf_token"]
 
     def test_http_pg_session_journey_s03_s05_s08(self):
-        """Real HTTP revocation leaves sessions outside the requesting account and tenant active."""
+        # Sessions outside the requesting account and tenant must stay active.
         from qisha.modules.m01.contracts import Role
         from qisha.modules.m01.session import Identity
 
