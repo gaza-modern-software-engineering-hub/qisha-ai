@@ -92,7 +92,7 @@ def create_recommendation_app(service, *, resolve_principal,
         try:
             allowed_query = {"language"}
             if method == "GET" and path == "/api/v1/recommendations":
-                allowed_query.update(("cohort_id", "state"))
+                allowed_query.update(("cohort_id", "state", "assigned_to"))
             if query.keys() - allowed_query or any(
                     len(values) != 1 or not values[0]
                     for values in query.values()):
@@ -124,7 +124,7 @@ def create_recommendation_app(service, *, resolve_principal,
             if method == "GET" and path == "/api/v1/recommendations":
                 items = service.list_recommendations(
                     principal, cohort_id=query.get("cohort_id"),
-                    state=query.get("state"))
+                    state=query.get("state"), assigned_to=query.get("assigned_to"))
                 return respond(start_response, "200 OK",
                                {"items": items})
             prefix = "/api/v1/recommendations/"

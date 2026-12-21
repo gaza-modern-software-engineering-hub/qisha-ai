@@ -225,7 +225,29 @@ class RecommendationTests(unittest.TestCase):
             status, listing = call("/api/v1/recommendations", "tr")
             self.assertEqual(status, 200)
             self.assertEqual(len(listing["items"]), 1)
-            self.assertEqual(call("/api/v1/recommendations?assigned_to=me", "tr")[0], 422)
+            for token in ("me", "ex", "tr"):
+                with self.subTest(token=token):
+                    self.assertEqual(
+                        call("/api/v1/recommendations?assigned_to=me", token),
+                        (200, {"items": []}),
+                    )
+            self.assertEqual(
+                call("/api/v1/recommendations?assigned_to=me&cohort_id=other", "ex"),
+                (200, {"items": []}),
+            )
+            for query in ("assigned_to=ex1", "assigned_to=me&assigned_to=me"):
+                with self.subTest(query=query):
+                    self.assertEqual(call(f"/api/v1/recommendations?{query}", "ex")[0], 422)
+            recommendation_id = out["drafts"][0]["id"]
+            for path, method in (
+                (f"/api/v1/recommendations/{recommendation_id}/reviewer-assignment", "POST"),
+                (f"/api/v1/recommendations/{recommendation_id}/reviews", "POST"),
+                (f"/api/v1/recommendations/{recommendation_id}/escalations", "POST"),
+                ("/api/v1/escalations", "GET"),
+                ("/api/v1/escalations/example/assign", "POST"),
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(call(path, "ex", method=method)[0], 404)
             self.assertEqual(call("/api/v1/recommendations?cohort_id=c1&cohort_id=c2", "tr")[0], 422)
         finally:
             server.shutdown()
