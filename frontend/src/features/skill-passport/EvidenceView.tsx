@@ -4,7 +4,7 @@ import { TIcon } from '../../components/icons/TIcon';
 import type { AssessmentDataset, AssessmentRecord, SkillKey } from '../assessments/types';
 import { AmbiguityBanner, ParticipantBar, Sel } from './controls';
 import { buildPassport, isRecorded, skillScore } from './model';
-import { ctxText, EvidenceTimeline, type TimelineRow } from './parts';
+import { ctxScope, ctxText, ctxValue, EvidenceTimeline, type TimelineRow } from './parts';
 import { StateBox, an, tstyles, useNames } from './shared';
 import {
   IsoDate,
@@ -24,7 +24,6 @@ export function EvidenceView({ data, participantRef }: { data: AssessmentDataset
   const t = useSp();
   const names = useNames(data);
   const [params, setParams] = useSearchParams();
-  const prog = params.get('prog') ?? 'all';
   const skill = params.get('skill') ?? 'all';
   const type = params.get('type') ?? 'all';
   const order = params.get('order') === 'desc' ? 'desc' : 'asc';
@@ -39,7 +38,8 @@ export function EvidenceView({ data, participantRef }: { data: AssessmentDataset
   };
 
   const all = buildPassport(data, participantRef);
-  const scoped = buildPassport(data, participantRef, { programId: prog });
+  const filter = ctxScope(all, params.get('prog') ?? 'all');
+  const scoped = buildPassport(data, participantRef, filter.scope);
   const skillOptions = [...new Set(all.slots.map((s) => s.skill))] as SkillKey[];
 
   // Records of the chosen program, filtered by type and by skill (a record with no matching skill is left out).
@@ -56,16 +56,17 @@ export function EvidenceView({ data, participantRef }: { data: AssessmentDataset
   rows.sort((a, b) => {
     const x = a.record.date;
     const y = b.record.date;
-    if (!x && !y) return 0;
+    if (!x && !y) return a.record.id.localeCompare(b.record.id);
     if (!x) return 1;
     if (!y) return -1;
-    return x === y ? 0 : (x < y ? -1 : 1) * (order === 'asc' ? 1 : -1);
+    return x === y ? a.record.id.localeCompare(b.record.id) : (x < y ? -1 : 1) * (order === 'asc' ? 1 : -1);
   });
 
   const every = all.enrolments.flatMap((e) => e.records);
   const nRec = every.filter((r) => isRecorded(r)).length;
   const nWait = every.filter((r) => r.status === 'wait').length;
   const nSched = every.filter((r) => r.status === 'sched').length;
+  const nNoScore = every.filter((r) => r.status === 'done' && r.score === null).length;
 
   const open = (r: AssessmentRecord, e: TimelineRow['e']) =>
     setDialog({ record: r, context: ctxText(names, e) });
@@ -139,11 +140,11 @@ export function EvidenceView({ data, participantRef }: { data: AssessmentDataset
       <Sel
         id="sp-fep"
         label={t('f_prog')}
-        value={prog}
+        value={filter.value}
         onChange={(v) => set('prog', v)}
         options={[
           ['all', t('a_prog')],
-          ...all.enrolments.map((e): [string, string] => [e.programId, ctxText(names, e)]),
+          ...all.enrolments.map((e): [string, string] => [ctxValue(e), ctxText(names, e)]),
         ]}
       />
       <Sel
@@ -205,7 +206,7 @@ export function EvidenceView({ data, participantRef }: { data: AssessmentDataset
           </li>
         </ol>
         <p className={an.src} role="status">
-          {t('ev_sum', { a: nRec, b: nWait, c: nSched })}
+          {t('ev_sum', { a: nRec, b: nWait, c: nSched, d: nNoScore })}
         </p>
       </section>
       <AmbiguityBanner evidence={all} />

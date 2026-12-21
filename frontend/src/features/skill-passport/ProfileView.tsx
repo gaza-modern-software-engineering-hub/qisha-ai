@@ -4,7 +4,17 @@ import { TIcon } from '../../components/icons/TIcon';
 import type { AssessmentDataset } from '../assessments/types';
 import { ParticipantBar, Sel } from './controls';
 import { buildPassport, type EnrolmentEvidence, type EvidenceStatus } from './model';
-import { ChartAxis, ComparisonRow, ctxText, sourceDates, sourceIds, timePoints, TimeLanes } from './parts';
+import {
+  ChartAxis,
+  ComparisonRow,
+  ctxScope,
+  ctxText,
+  ctxValue,
+  sourceDates,
+  sourceIds,
+  timePoints,
+  TimeLanes,
+} from './parts';
 import { StateBox, an, tstyles, useNames } from './shared';
 import {
   DateRange,
@@ -30,10 +40,10 @@ export function ProfileView({ data, participantRef }: { data: AssessmentDataset;
   const t = useSp();
   const names = useNames(data);
   const [params, setParams] = useSearchParams();
-  const prog = params.get('prog') ?? 'all';
   const [view, setView] = useState<Record<string, 'chart' | 'table'>>({});
   const all = buildPassport(data, participantRef);
-  const ev = buildPassport(data, participantRef, { programId: prog });
+  const filter = ctxScope(all, params.get('prog') ?? 'all');
+  const ev = buildPassport(data, participantRef, filter.scope);
   const cards = ev.enrolments;
 
   const setProg = (v: string) => {
@@ -47,11 +57,11 @@ export function ProfileView({ data, participantRef }: { data: AssessmentDataset;
     <Sel
       id="sp-pp"
       label={t('f_prog')}
-      value={prog}
+      value={filter.value}
       onChange={setProg}
       options={[
         ['all', t('a_prog')],
-        ...all.enrolments.map((e): [string, string] => [e.programId, ctxText(names, e)]),
+        ...all.enrolments.map((e): [string, string] => [ctxValue(e), ctxText(names, e)]),
       ]}
     />
   );

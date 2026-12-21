@@ -140,11 +140,12 @@ export function DifferenceChip({ diff }: { diff: number | null }) {
   if (diff === null) return <MissingCell />;
   return (
     <span className={sp.pts}>
-      <span className={sp.diff} aria-label={t('al_d', { d: signed(diff) })}>
+      <span className={sp.diff} aria-hidden="true">
         <TIcon name={diff > 0 ? 'up' : diff < 0 ? 'down' : 'minus'} />
         <span className={sp.num}>{signed(diff)}</span>
       </span>
-      <small>{t('pts')}</small>
+      <small aria-hidden="true">{t('pts', { count: Math.abs(diff) })}</small>
+      <span className={sp.sr}>{t('al_d', { d: signed(diff) })}</span>
     </span>
   );
 }
@@ -377,19 +378,17 @@ export function RecordDialog({
       return;
     }
     if (e.key !== 'Tab') return;
+    // Every Tab is moved by hand: the title is focusable by script only, so the browser's own Shift+Tab
+    // from the first control would skip it and leave the dialog.
     const f = Array.from(
       boxRef.current?.querySelectorAll<HTMLElement>('a[href],button:not([disabled]),[tabindex="0"]') ?? [],
     );
-    const all = [titleRef.current as HTMLElement, ...f];
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    const last = all.length - 1;
-    if (e.shiftKey && i <= 0) {
-      e.preventDefault();
-      all[last].focus();
-    } else if (!e.shiftKey && i === last) {
-      e.preventDefault();
-      all[0].focus();
-    }
+    if (!f.length) return;
+    e.preventDefault();
+    const i = f.indexOf(document.activeElement as HTMLElement);
+    const step = e.shiftKey ? -1 : 1;
+    const from = i === -1 && e.shiftKey ? 0 : i;
+    f[(from + step + f.length) % f.length].focus();
   };
 
   const typeLabel = t(record.type === 'pre' ? 'pre' : 'post');

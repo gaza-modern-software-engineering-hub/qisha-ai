@@ -115,8 +115,13 @@ function uniqueRecords(data: AssessmentDataset): AssessmentRecord[] {
   });
 }
 
+/**
+ * Development-preview rule (not a production retake policy): only recorded assessments compete for a slot.
+ * Scheduled, awaiting and unscored records stay in `records` (history) but never fill or block a slot.
+ * Several recorded candidates stay unresolved: no latest or highest attempt is picked.
+ */
 function pick(records: AssessmentRecord[], type: AssessmentType): SlotPick {
-  const c = records.filter((r) => r.type === type);
+  const c = records.filter((r) => r.type === type && isRecorded(r));
   if (c.length === 0) return { kind: 'none' };
   if (c.length === 1) return { kind: 'one', record: c[0] };
   return { kind: 'ambiguous', records: c };
@@ -271,7 +276,7 @@ export function dataIssues(data: AssessmentDataset): DataIssue[] {
       (r) => r.participantRef === e.participantRef && r.programId === e.programId && r.cohort === e.cohort,
     );
     for (const type of ['pre', 'post'] as const) {
-      const c = own.filter((r) => r.type === type);
+      const c = own.filter((r) => r.type === type && isRecorded(r));
       if (c.length > 1) {
         issues.push({
           kind: 'ambiguous-record',

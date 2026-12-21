@@ -186,11 +186,12 @@ Prediction target, model/NLP specification and validation, explanation method, i
 
 ## Phase 10 — Skill Passport (development preview)
 
-**Status: implemented locally, not committed.**
+**Status: implementation checkpoint in local commit `cf47bba` (not pushed); closure corrections pending approval.**
 
 - Routes (DEV-guarded): `/dev/skill-passport-preview`, `/:participantRef`, `/:participantRef/profile`, `/:participantRef/evidence`, `/:participantRef/preview`. Code: `src/features/skill-passport/`.
 - Views: Overview, Individual Passport, Skill Profile & Progress, Evidence & History, Document Preview. Preview states: ready, loading, empty, error, no results, plus missing-data (P-1022), insufficient-evidence (P-1001) and partial-history (P-1009) participants.
-- Evidence rules (`model.ts`) are **illustrative, not a competency framework**: recorded = done with a score; a missing score is never zero; pre and post pair only within the same participant, program and cohort; more than one candidate for a slot is shown as unresolved and none is picked; duplicated or unmatched records are reported on screen.
+- Evidence rules (`model.ts`) are **approved for this development preview only, not a production assessment policy**: only recorded assessments (done with a score) fill or compete for a pre/post slot; scheduled, awaiting and unscored records stay in the history without blocking it; several recorded candidates stay unresolved (no latest or highest attempt is picked); a missing score is never zero and a real zero is evidence; pre and post pair only within the same participant, program and cohort; duplicated or unmatched records are reported on screen.
+- Program filters are keyed by program **and** cohort, so two cohorts of one program never merge. Test-only regression data: `fixtures/twoCohorts.ts`.
 - No ranking, levels, readiness, predictions, certificates, verification codes, sharing or export. PDF export is a disabled placeholder.
 - Data is the shared synthetic dataset; `fixtures/expectedMetrics.json` is used by tests only. UI strings of the `skillPassport` namespace are in the shared locale JSON, so strings (not data or routes) ship in the production bundle, like earlier dev-only modules.
 - Verified with automated tests and Chromium emulation. No real devices, Safari or screen readers; no WCAG conformance claim.

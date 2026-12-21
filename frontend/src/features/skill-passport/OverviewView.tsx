@@ -258,7 +258,7 @@ export function OverviewView({ data }: { data: AssessmentDataset }) {
               <div className={`${sp.kv} ${sp.num}`}>{k.value}</div>
               <div className={sp.ks}>{k.sub}</div>
               {k.bar !== null ? (
-                <div className={sp.kbar} role="img" aria-label={`${k.bar}%`}>
+                <div className={sp.kbar} role="img" aria-label={t('kpi_pct', { label: k.label, n: k.bar })}>
                   <i style={cssVars({ '--v': `${k.bar}%` })} />
                 </div>
               ) : null}

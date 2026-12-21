@@ -197,15 +197,44 @@ describe('duplicates and ambiguity', () => {
       expect.objectContaining({ kind: 'ambiguous-record', ids: ['pre-1', 'pre-2'] }),
     );
   });
-  it('treats a scheduled retake next to a recorded pre as ambiguous too (no retake policy invented)', () => {
+  // Development-preview rule (approved for the preview, not a production retake policy):
+  // only recorded assessments (done with a score) compete for a slot.
+  it.each([
+    ['scheduled', { status: 'sched' as const, score: null, date: null }],
+    ['awaiting', { status: 'wait' as const, score: null }],
+    ['done without a score', { status: 'done' as const, score: null }],
+  ])('a %s record does not invalidate the only recorded one, and stays in the history', (_n, other) => {
     const d = mini(
       [{}],
       [
         { id: 'a', type: 'pre' },
+        { id: 'b', type: 'pre', ...other },
+        { id: 'c', type: 'post', skills: sk(70, 70) },
+      ],
+    );
+    const p = buildPassport(d, 'P-1');
+    expect(p.enrolments[0].pre).toMatchObject({ kind: 'one', record: { id: 'a' } });
+    expect(p.pairCount).toBe(2);
+    expect(p.ambiguousCount).toBe(0);
+    expect(p.enrolments[0].records.map((r) => r.id)).toContain('b');
+    expect(p.recorded.map((r) => r.id)).not.toContain('b');
+    expect(dataIssues(d).filter((x) => x.kind === 'ambiguous-record')).toEqual([]);
+  });
+  it('keeps a genuine zero when a pending record shares its slot', () => {
+    const d = mini(
+      [{}],
+      [
+        { id: 'a', type: 'pre', score: 0, skills: sk(0, 0) },
         { id: 'b', type: 'pre', status: 'sched', score: null, date: null },
       ],
     );
-    expect(buildPassport(d, 'P-1').enrolments[0].pre.kind).toBe('ambiguous');
+    expect(buildPassport(d, 'P-1').slots.map((x) => x.pre)).toEqual([0, 0]);
+  });
+  it('leaves the slot empty when nothing recorded exists for it', () => {
+    const d = mini([{}], [{ id: 'b', type: 'pre', status: 'sched', score: null, date: null }]);
+    const p = buildPassport(d, 'P-1');
+    expect(p.enrolments[0].pre.kind).toBe('none');
+    expect(p.status).toBe('unavailable');
   });
   it('flags duplicate record ids and keeps the first only', () => {
     const d = mini(
@@ -302,5 +331,33 @@ describe('documented scenario participants', () => {
     const p = buildPassport(real, 'P-1002');
     expect(p.status).toBe('available');
     expect(p.enrolments.length).toBeGreaterThan(1);
+  });
+});
+
+describe('same program in two cohorts (separate regression fixture)', () => {
+  const two = mini(
+    [{ cohort: 'A' as CohortKey }, { cohort: 'B' as CohortKey }],
+    [
+      { id: 'a-pre', cohort: 'A', type: 'pre', skills: sk(10, 20) },
+      { id: 'a-post', cohort: 'A', type: 'post', skills: sk(30, 40), date: '2026-10-20' },
+      { id: 'b-pre', cohort: 'B', type: 'pre', skills: sk(50, 60), date: '2026-11-01' },
+    ],
+  );
+  it('keeps two enrolments with their own values and never pairs across cohorts', () => {
+    const p = buildPassport(two, 'P-1');
+    expect(p.enrolments.map((e) => e.cohort)).toEqual(['A', 'B']);
+    expect(p.pairCount).toBe(2);
+    expect(p.slots.filter((x) => x.cohort === 'B').map((x) => [x.pre, x.post])).toEqual([
+      [50, null],
+      [60, null],
+    ]);
+    expect(p.ambiguousCount).toBe(0);
+    expect(p.status).toBe('partial');
+  });
+  it('scopes evidence and counts to one cohort', () => {
+    const a = buildPassport(two, 'P-1', { programId: 'PRG-01', cohort: 'A' });
+    expect([a.status, a.recorded.length, a.latestRecordedDate]).toEqual(['available', 2, '2026-10-20']);
+    const b = buildPassport(two, 'P-1', { programId: 'PRG-01', cohort: 'B' });
+    expect([b.status, b.recorded.length, b.latestRecordedDate]).toEqual(['partial', 1, '2026-11-01']);
   });
 });

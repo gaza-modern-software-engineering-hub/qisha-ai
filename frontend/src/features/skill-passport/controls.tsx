@@ -8,6 +8,9 @@ import { an, tstyles, trainingPaths, assessmentPaths } from './shared';
 import { BackIcon, EvidenceBadge, Ltr, sp, useSp, type SpNames } from './ui';
 import { ctxText } from './parts';
 
+/** Distinct programs: one program taken in two cohorts is still one program. */
+const programCount = (p: PassportEvidence) => new Set(p.enrolments.map((e) => e.programId)).size;
+
 export function Sel({
   id,
   label,
@@ -58,7 +61,7 @@ export function ParticipantBar({
     const p = buildPassport(data, r);
     return [
       r,
-      `${r} · ${t(p.enrolments.length === 1 ? 'n_prog1' : 'n_prog', { n: p.enrolments.length })} · ${t(`ev_${p.status}`)}`,
+      `${r} · ${t(programCount(p) === 1 ? 'n_prog1' : 'n_prog', { n: programCount(p) })} · ${t(`ev_${p.status}`)}`,
     ];
   });
   return (
@@ -136,7 +139,7 @@ export function PassportHead({ evidence, names }: { evidence: PassportEvidence; 
         </div>
         <div>
           <dt>{t('m_pg')}</dt>
-          <dd className={sp.num}>{evidence.enrolments.length}</dd>
+          <dd className={sp.num}>{programCount(evidence)}</dd>
         </div>
       </dl>
       <div className={sp.acts}>

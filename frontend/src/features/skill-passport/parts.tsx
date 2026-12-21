@@ -1,7 +1,15 @@
 import { useState } from 'react';
 import { TIcon } from '../../components/icons/TIcon';
 import type { AssessmentRecord } from '../assessments/types';
-import { isRecorded, skillScore, type EnrolmentEvidence, type SkillSlot, type SlotPick } from './model';
+import {
+  isRecorded,
+  skillScore,
+  type EnrolmentEvidence,
+  type PassportEvidence,
+  type Scope,
+  type SkillSlot,
+  type SlotPick,
+} from './model';
 import { tipAttr } from './shared';
 import {
   DateRange,
@@ -28,10 +36,21 @@ const recordedId = (p: SlotPick) => {
   const r = one(p);
   return r && isRecorded(r) ? r.id : null;
 };
+const pending = (e: EnrolmentEvidence, type: 'pre' | 'post', status: 'wait' | 'sched') =>
+  e.records.find((r) => r.type === type && r.status === status) ?? null;
 export const sourceIds = (e: EnrolmentEvidence) =>
   [recordedId(e.pre), recordedId(e.post)].filter((x): x is string => !!x);
 export const sourceDates = (e: EnrolmentEvidence) =>
   [recordedDate(e.pre), recordedDate(e.post)].filter((x): x is string => !!x);
+
+/** Filter value of one enrolment. A program alone is not enough: it can be taken in more than one cohort. */
+export const ctxValue = (e: { programId: string; cohort: string }) => `${e.programId}|${e.cohort}`;
+
+/** The scope of a URL filter value; anything that is not one of the participant's enrolments means all. */
+export function ctxScope(all: PassportEvidence, value: string): { value: string; scope: Scope } {
+  const e = all.enrolments.find((x) => ctxValue(x) === value);
+  return e ? { value, scope: { programId: e.programId, cohort: e.cohort } } : { value: 'all', scope: {} };
+}
 
 export const ctxText = (names: SpNames, e: { programId: string; cohort: EnrolmentEvidence['cohort'] }) =>
   `${names.programById(e.programId)} · ${names.cohort(e.cohort)}`;
@@ -47,11 +66,10 @@ export function ContextLabel({ names, e }: { names: SpNames; e: EnrolmentEvidenc
 /** Why a slot is incomplete, stated plainly: never a guess, never a zero. */
 function whyText(t: ReturnType<typeof useSp>, e: EnrolmentEvidence, s: SkillSlot): string {
   if (s.ambiguous) return t('why_amb');
-  const pre = one(e.pre);
-  const post = one(e.post);
-  if (s.state === 'pre') return post && post.status === 'wait' ? t('why_wait') : t('why_nopost');
+  if (s.state === 'pre') return pending(e, 'post', 'wait') ? t('why_wait') : t('why_nopost');
   if (s.state === 'post') return t('why_nopre');
-  return pre && pre.status === 'sched' ? t('why_sched', { d: pre.date ?? '—' }) : t('why_none');
+  const sched = pending(e, 'pre', 'sched');
+  return sched ? t('why_sched', { d: sched.date ?? '—' }) : t('why_none');
 }
 
 /** Skill rows for one participant: `pair` lists complete pairs, `incomplete` lists everything else. */
@@ -64,7 +82,7 @@ export function SkillRows({
   enrolments: EnrolmentEvidence[];
   mode: 'pair' | 'incomplete';
   names: SpNames;
-  onEvidence: (programId: string, skill: string) => void;
+  onEvidence: (context: string, skill: string) => void;
 }) {
   const t = useSp();
   const multi = enrolments.length > 1;
@@ -82,7 +100,6 @@ export function SkillRows({
     }
     for (const s of rows) {
       const key = `${e.programId}-${e.cohort}-${s.skill}`;
-      const pre = one(e.pre);
       if (mode === 'pair') {
         items.push(
           <li key={key} className={sp.sr2}>
@@ -102,7 +119,7 @@ export function SkillRows({
               <button
                 type="button"
                 className={`${sp.ex}`}
-                onClick={() => onEvidence(e.programId, s.skill)}
+                onClick={() => onEvidence(ctxValue(e), s.skill)}
                 aria-label={`${t('b_ev')}: ${names.skill(s.skill)}`}
               >
                 <TIcon name="layers" />
@@ -126,12 +143,12 @@ export function SkillRows({
               <ScoreChip
                 kind="pre"
                 value={s.pre}
-                note={s.state === 'none' && pre?.status === 'sched' ? t('rs_sched') : null}
+                note={s.state === 'none' && pending(e, 'pre', 'sched') ? t('rs_sched') : null}
               />
               <ScoreChip
                 kind="post"
                 value={s.post}
-                note={one(e.post)?.status === 'wait' ? t('rs_wait') : null}
+                note={s.post === null && pending(e, 'post', 'wait') ? t('rs_wait') : null}
               />
             </div>
             <div>
@@ -413,7 +430,12 @@ export function EvidenceTimeline({
                   <TIcon name={isOpen ? 'up' : 'down'} />
                   {t('ev_sr', { n: skills.length })}
                 </button>
-                <button type="button" className={sp.ex} onClick={(ev) => onOpen(a, ev.currentTarget)}>
+                <button
+                  type="button"
+                  className={sp.ex}
+                  aria-label={`${t('b_rec')}: ${a.id}`}
+                  onClick={(ev) => onOpen(a, ev.currentTarget)}
+                >
                   <TIcon name="arrow" />
                   {t('b_rec')}
                 </button>

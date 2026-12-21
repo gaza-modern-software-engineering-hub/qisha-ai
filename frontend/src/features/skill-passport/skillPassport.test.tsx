@@ -15,6 +15,7 @@ import en from '../../locales/en.json';
 import ar from '../../locales/ar.json';
 import { PAGE_SIZE } from './OverviewView';
 import { SkillPassportPage } from './SkillPassportPage';
+import { twoCohorts } from './fixtures/twoCohorts';
 import { pathFor, SP_BASE, type SpView } from './paths';
 import type { SpSim } from './types';
 
@@ -261,7 +262,7 @@ describe('Record dialog', () => {
   it('has an accessible name, focuses its title, traps focus, closes on Escape and restores focus', async () => {
     const user = userEvent.setup();
     mount('evidence', 'P-1002');
-    const opener = screen.getAllByRole('button', { name: 'Assessment details' })[0];
+    const opener = screen.getAllByRole('button', { name: /^Assessment details/ })[0];
     opener.focus();
     await user.click(opener);
     const dlg = screen.getByRole('dialog', { name: /Assessment record preview/ });
@@ -285,7 +286,7 @@ describe('Record dialog', () => {
   it('shows a genuine missing skill score as not recorded, not zero', async () => {
     const user = userEvent.setup();
     mount('evidence', 'P-1009');
-    const scheduled = screen.getAllByRole('button', { name: 'Assessment details' }).at(-1)!;
+    const scheduled = screen.getAllByRole('button', { name: /^Assessment details/ }).at(-1)!;
     await user.click(scheduled);
     const dlg = screen.getByRole('dialog');
     expect(within(dlg).getAllByText('Not recorded').length).toBeGreaterThan(0);
@@ -296,7 +297,7 @@ describe('review follow-ups', () => {
   it('keeps Escape and focus inside the dialog after a click on non-interactive dialog text', async () => {
     const user = userEvent.setup();
     mount('evidence', 'P-1002');
-    await user.click(screen.getAllByRole('button', { name: 'Assessment details' })[0]);
+    await user.click(screen.getAllByRole('button', { name: /^Assessment details/ })[0]);
     const dlg = screen.getByRole('dialog');
     await user.click(within(dlg).getByText('Type'));
     expect(dlg.contains(document.activeElement)).toBe(true);
@@ -323,6 +324,121 @@ describe('review follow-ups', () => {
     expect(rules.match(/\.axis\s*\{[^}]*\}/)?.[0]).not.toMatch(/direction:\s*ltr/);
     expect(rules).not.toMatch(/margin:\s*-22px 0 0 -22px/);
     expect(rules).not.toMatch(/padding:\s*2px 4px 2px 12px/);
+  });
+});
+
+describe('same program in two cohorts', () => {
+  const labels = (name: string) =>
+    Array.from((screen.getByLabelText(name) as HTMLSelectElement).options).map((o) => [
+      o.value,
+      o.textContent,
+    ]);
+
+  (['profile', 'evidence'] as const).forEach((view) => {
+    it(`${view}: offers one filter value per enrolment, not one per program`, () => {
+      mount(view, 'P-1002', { data: twoCohorts });
+      const values = labels('Program').map(([v]) => v);
+      expect(new Set(values).size).toBe(values.length);
+      expect(labels('Program').filter(([, l]) => /Leadership Essentials/.test(l ?? ''))).toHaveLength(2);
+    });
+  });
+  it('profile: choosing one cohort shows only that enrolment', async () => {
+    const user = userEvent.setup();
+    mount('profile', 'P-1002', { data: twoCohorts });
+    await user.selectOptions(screen.getByLabelText('Program'), 'PRG-01|B');
+    const cards = screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent ?? '');
+    expect(cards.filter((c) => /Leadership Essentials/.test(c))).toEqual([
+      expect.stringContaining('Cohort B'),
+    ]);
+    expect(cards.join()).not.toMatch(/Cohort A/);
+  });
+  it('evidence: choosing one cohort lists only its records', async () => {
+    const user = userEvent.setup();
+    mount('evidence', 'P-1002', { data: twoCohorts });
+    await user.selectOptions(screen.getByLabelText('Program'), 'PRG-01|B');
+    const text = Array.from(document.querySelectorAll('ol > li time')).map(
+      (t) => t.closest('li')?.textContent ?? '',
+    );
+    expect(text).toHaveLength(2);
+    text.forEach((x) => expect(x).toContain('-second'));
+  });
+  it('labels time lanes by enrolment, not as several programs', () => {
+    mount('profile', 'P-1002', { data: twoCohorts, search: '' });
+    expect(document.body.textContent).not.toMatch(/3 programs/);
+  });
+});
+
+describe('closure corrections', () => {
+  it('wraps Shift+Tab from the first dialog control to the last, without leaving the dialog', async () => {
+    const user = userEvent.setup();
+    mount('evidence', 'P-1002');
+    await user.click(screen.getAllByRole('button', { name: /^Assessment details/ })[0]);
+    const dlg = within(screen.getByRole('dialog'));
+    dlg.getByRole('link').focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(dlg.getByRole('button', { name: 'Close' }));
+    await user.tab();
+    expect(document.activeElement).toBe(dlg.getByRole('link'));
+  });
+  (['passport', 'evidence'] as const).forEach((view) => {
+    it(`${view}: each record button is named after its record`, () => {
+      mount(view, 'P-1002');
+      const names = screen
+        .getAllByRole('button', { name: /^Assessment details/ })
+        .map((b) => b.getAttribute('aria-label'));
+      expect(names.every((n) => /A-1002-/.test(n ?? ''))).toBe(true);
+      expect(new Set(names).size).toBe(names.length);
+    });
+  });
+  it('describes each KPI bar with what the percentage is of', () => {
+    mount();
+    expect(
+      screen.getByRole('img', { name: 'Evidence available: 46% of participants in view' }),
+    ).toBeVisible();
+  });
+  it('reads a difference as text rather than an aria-label on a plain span', () => {
+    mount('passport', 'P-1002');
+    expect(document.querySelectorAll('span[aria-label]:not([role])')).toHaveLength(0);
+    expect(screen.getAllByText(/^difference \+23/).length).toBeGreaterThan(0);
+  });
+  it('counts completed assessments that have no recorded score', () => {
+    const unscored = {
+      ...data,
+      records: data.records.map((r) => (r.id === 'A-1002-01-post' ? { ...r, score: null } : r)),
+    };
+    mount('evidence', 'P-1002', { data: unscored });
+    expect(screen.getByText(/1 completed without a score/)).toBeInTheDocument();
+  });
+  it.each([
+    [1, 'نقطة'],
+    [2, 'نقطتان'],
+    [3, 'نقاط'],
+    [11, 'نقطة'],
+    [100, 'نقطة'],
+  ])('pluralises the Arabic unit for %i', (count, word) => {
+    expect(createI18n('ar').t('skillPassport.pts', { count })).toBe(word);
+  });
+  it('orders document records with equal dates by reference, whatever the source order', () => {
+    const sameDay = (r: (typeof data.records)[number]) =>
+      r.participantRef === 'P-1002' ? { ...r, date: '2026-10-01' } : r;
+    const ids = (records: typeof data.records) => {
+      const view = mount('preview', 'P-1002', { data: { ...data, records } });
+      const found = within(screen.getByRole('article'))
+        .getAllByText(/^A-1002-\d\d-(pre|post)$/)
+        .map((n) => n.textContent);
+      view.unmount();
+      rootEl = document.createElement('div');
+      rootEl.id = 'root';
+      document.body.append(rootEl);
+      return found;
+    };
+    const forward = ids(data.records.map(sameDay));
+    expect(forward).toEqual([...forward].sort());
+    expect(ids([...data.records].reverse().map(sameDay))).toEqual(forward);
+  });
+  it('does not word the timeline as improvement', () => {
+    mount('profile', 'P-1001');
+    expect(document.body.textContent).not.toMatch(/progress over time|improv/i);
   });
 });
 
@@ -461,7 +577,8 @@ describe('localisation parity', () => {
       const src: string = readFileSync(`${dir}/${f}`, 'utf8');
       for (const m of src.matchAll(/\bt\(\s*'([\w]+)'/g)) used.add(m[1]);
     });
-    expect([...used].filter((k) => !(k in a))).toEqual([]);
+    // Plural keys are stored with an i18next suffix.
+    expect([...used].filter((k) => !(k in a) && !(`${k}_other` in a))).toEqual([]);
   });
   it('avoids wording that implies credentials or verified competency', () => {
     const text = Object.values(b).join(' ');

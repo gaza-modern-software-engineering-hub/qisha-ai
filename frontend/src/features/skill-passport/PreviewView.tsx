@@ -49,7 +49,7 @@ export function PreviewView({ data, participantRef }: { data: AssessmentDataset;
         ) : (
           <span>
             <span className={sp.num}>{`${s.diff > 0 ? '+' : s.diff < 0 ? '−' : ''}${Math.abs(s.diff)}`}</span>{' '}
-            {t('pts')}
+            {t('pts', { count: Math.abs(s.diff) })}
           </span>
         ),
     },
@@ -60,7 +60,9 @@ export function PreviewView({ data, participantRef }: { data: AssessmentDataset;
       cell: ({ e }) => <DateRange dates={sourceDates(e)} />,
     },
   ];
-  const recorded = [...ev.recorded].sort((a, b) => ((a.date ?? '') < (b.date ?? '') ? -1 : 1));
+  const recorded = [...ev.recorded].sort(
+    (a, b) => (a.date ?? '').localeCompare(b.date ?? '') || a.id.localeCompare(b.id),
+  );
 
   return (
     <div className={sp.wrap}>

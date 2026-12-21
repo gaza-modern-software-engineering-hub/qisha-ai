@@ -30,9 +30,7 @@ export function PassportView({ data, participantRef }: { data: AssessmentDataset
 
   const rows = ev.enrolments
     .flatMap((e) => e.records.map((r) => ({ r, e })))
-    .sort((a, b) =>
-      (a.r.date ?? '9999') < (b.r.date ?? '9999') ? -1 : (a.r.date ?? '9999') > (b.r.date ?? '9999') ? 1 : 0,
-    );
+    .sort((a, b) => (a.r.date ?? '9999').localeCompare(b.r.date ?? '9999') || a.r.id.localeCompare(b.r.id));
 
   const columns: Column<(typeof rows)[number]>[] = [
     {
@@ -86,6 +84,7 @@ export function PassportView({ data, participantRef }: { data: AssessmentDataset
         <button
           type="button"
           className={`${tstyles.bt} ${tstyles.gh} ${tstyles.sm}`}
+          aria-label={`${t('b_rec')}: ${r.id}`}
           onClick={() => setDialog({ record: r, context: ctxText(names, e) })}
         >
           {t('b_rec')}
@@ -94,9 +93,9 @@ export function PassportView({ data, participantRef }: { data: AssessmentDataset
     },
   ];
 
-  const goEvidence = (programId: string, skill: string) =>
+  const goEvidence = (context: string, skill: string) =>
     void navigate(
-      `${spPaths.evidence(participantRef)}?prog=${encodeURIComponent(programId)}&skill=${encodeURIComponent(skill)}`,
+      `${spPaths.evidence(participantRef)}?prog=${encodeURIComponent(context)}&skill=${encodeURIComponent(skill)}`,
     );
   const incomplete = ev.slots.filter((s) => s.state !== 'pair');
 
