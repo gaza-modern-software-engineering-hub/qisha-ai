@@ -17,6 +17,7 @@ from qisha.modules.m10.ports import create_appeals_app, create_competency_app, c
 from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 from qisha.modules.m15.ports import create_i18n_app
+from qisha.modules.m14.ports import create_lifecycle_app
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -183,3 +184,13 @@ def create_i18n_profile(*, resolve_principal, check_unsafe,
     return create_i18n_app(
         resolve_principal=resolve_principal,
         check_unsafe=check_unsafe, preferences=preferences)
+
+
+def create_lifecycle_profile(*, service, resolve_principal, check_unsafe):
+    """Compose API-RT-01/02/04 from complete bindings."""
+    if service is None or not callable(resolve_principal) \
+            or not callable(check_unsafe):
+        raise ValueError("lifecycle_bindings_required")
+    return create_lifecycle_app(
+        service, resolve_principal=resolve_principal,
+        check_unsafe=check_unsafe)

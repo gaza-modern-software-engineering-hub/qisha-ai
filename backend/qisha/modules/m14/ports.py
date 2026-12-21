@@ -52,3 +52,10 @@ class OwnedDataDeletionHook(Protocol):
         mismatched receipt cannot be accepted as completion.
         """
         ...
+
+
+def create_lifecycle_app(service, **bindings):
+    """Construct the API-RT-01/02/04 surface from trusted bindings."""
+    from .lifecycle_http import create_lifecycle_app as _create
+
+    return _create(service, **bindings)
