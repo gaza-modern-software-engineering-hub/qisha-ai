@@ -6,9 +6,12 @@ from datetime import timedelta
 from hashlib import sha256
 from os import getenv
 from queue import Queue
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 from uuid import uuid4
+from wsgiref.simple_server import make_server
+import http.client
+import json
 import unittest
 
 import test_f05_03_postgres as postgres
@@ -77,19 +80,20 @@ class AuthorityFoundationTests(unittest.TestCase):
         with self.connect() as sql:
             sql.execute("SELECT f05_03_test.reset_fixture()")
 
-    def m01_runtime(self, verified_identity=None):
+    def m01_runtime(self, verified_identity=None, tenant=None):
         from test_f05_04_session import ORIGIN, POLICY
 
         from qisha.modules.m01.contracts import RequestProof, Role
         from qisha.modules.m01.session import Identity, MfaOption, SessionPolicy
         from qisha.modules.m01.session_postgres import PostgresSessionService
 
+        tenant = tenant or self.tenant
         broker_proof = str(uuid4())
         with self.connect() as sql:
             sql.execute("""
                 INSERT INTO f05_03_private.session_grant
                 VALUES (%s, %s, 'qisha_int001_m01', clock_timestamp() + interval '2 minutes', NULL)
-            """, (sha256(broker_proof.encode()).digest(), self.tenant))
+            """, (sha256(broker_proof.encode()).digest(), tenant))
 
         @contextmanager
         def open_credential():
@@ -100,7 +104,7 @@ class AuthorityFoundationTests(unittest.TestCase):
         @contextmanager
         def open_application(identifier):
             with self.connect(postgres.APP) as sql:
-                self.bind(sql)
+                self.bind(sql, tenant)
                 yield sql
 
         policy = SessionPolicy(**{**POLICY, "mfa_option": MfaOption.TOTP})
@@ -1044,3 +1048,166 @@ class AuthorityFoundationTests(unittest.TestCase):
                 finally:
                     writer.commit()
                 self.assertIsNone(pending.result(timeout=5))
+
+    def m01_http(self, verified_identity=None, tenant=None):
+        from qisha.composition import create_app
+        from test_f05_04_session import ORIGIN
+
+        factory, _, _ = self.m01_runtime(verified_identity, tenant)
+        server = make_server("127.0.0.1", 0, create_app(sessions=factory()))
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def call(method, path="", body=None, cookie=None, csrf=None):
+            headers = {"Origin": ORIGIN, "Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"}
+            if cookie is not None:
+                headers["Cookie"] = cookie
+            if csrf is not None:
+                headers["X-CSRF-Token"] = csrf
+            with closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as conn:
+                conn.request(method, "/api/v1/session" + path,
+                             json.dumps(body) if body is not None else None, headers)
+                response = conn.getresponse()
+                payload = json.loads(response.read() or b"{}")
+                response_headers = dict(response.getheaders())
+                response_headers["Cookie"] = "; ".join(
+                    value.split(";", 1)[0] for name, value in response.getheaders()
+                    if name.lower() == "set-cookie"
+                )
+                return response.status, response_headers, payload
+
+        return call
+
+    def m01_http_login(self, call):
+        status, headers, payload = call("GET", "/csrf")
+        self.assertEqual(status, 200)
+        status, headers, payload = call(
+            "POST", body={"login_handle": "l2-user", "password": SYNTHETIC_LOGIN_PROOF},
+            cookie=headers["Cookie"], csrf=payload["csrf_token"],
+        )
+        self.assertEqual((status, payload["state"]), (200, "mfa_pending"), payload)
+        status, headers, payload = call(
+            "POST", "/mfa", {"factor_type": "totp", "assertion": "l2-factor"},
+            headers["Cookie"], payload["csrf_token"],
+        )
+        self.assertEqual((status, payload["state"]), (200, "active"), payload)
+        return headers["Cookie"], payload["csrf_token"]
+
+    def m01_http_step_up(self, call, cookie, csrf):
+        status, headers, payload = call(
+            "POST", "/reauth",
+            {"password": SYNTHETIC_LOGIN_PROOF, "factor_type": "totp", "assertion": "l2-factor"},
+            cookie, csrf,
+        )
+        self.assertEqual(status, 200, payload)
+        return headers["Cookie"], payload["csrf_token"]
+
+    def test_http_pg_session_journey_s03_s05_s08(self):
+        # Sessions outside the requesting account and tenant must stay active.
+        from qisha.modules.m01.contracts import Role
+        from qisha.modules.m01.session import Identity
+
+        peer = uuid4()
+        with self.connect() as sql:
+            sql.execute("UPDATE core.tenant SET label = %s WHERE id = %s", ("Foreign fixture", self.foreign))
+            sql.execute("INSERT INTO core.user_account VALUES (%s, %s, 1, true)", (self.tenant, peer))
+            for tenant, user, role in (
+                (self.tenant, self.user, "Trainer"),
+                (self.tenant, peer, "TrainingManager"),
+                (self.foreign, self.user, "TrainingManager"),
+            ):
+                sql.execute("""
+                    INSERT INTO gov.role_assignment (tenant_id, id, user_id, role, program_id,
+                        cohort_id, group_id, validity, requested_by, approved_by, audit_ref)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s,
+                        tstzrange(clock_timestamp() - interval '1 minute', NULL), %s, %s, %s)
+                """, (tenant, uuid4(), user, role, self.program, self.cohort,
+                      self.group, self.requester, self.reviewer, uuid4()))
+
+        call = self.m01_http()
+        peer_call = self.m01_http(Identity(str(self.tenant), str(peer), Role.TRAINING_MANAGER, 1))
+        foreign_call = self.m01_http(
+            Identity(str(self.foreign), str(self.user), Role.TRAINING_MANAGER, 1), self.foreign
+        )
+        cookie, csrf = self.m01_http_login(call)
+        peer_cookie, _ = self.m01_http_login(peer_call)
+        foreign_cookie, _ = self.m01_http_login(foreign_call)
+        other_cookie, _ = self.m01_http_login(call)
+
+        status, headers, projection = call("GET", cookie=cookie)
+        self.assertEqual(status, 200, projection)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(projection["available_roles"], ["Trainer", "TrainingManager"])
+        self.assertEqual(projection["user_id"], str(self.user))
+        self.assertEqual(projection["tenant"], {
+            "display_name": "Authority fixture", "privacy_level": "L2", "synthetic": True,
+        })
+        self.assertEqual(projection["csrf_token"], csrf)
+        foreign_projection = foreign_call("GET", cookie=foreign_cookie)[2]
+        self.assertEqual(foreign_projection["tenant"]["display_name"], "Foreign fixture")
+        self.assertEqual(foreign_projection["available_roles"], ["TrainingManager"])
+        self.assertEqual(call("GET", cookie=foreign_cookie)[0], 401)
+        wrong_companion = cookie.split(";", 1)[0] + "; " + other_cookie.split(";", 1)[1].strip()
+        self.assertNotIn("csrf_token", call("GET", cookie=wrong_companion)[2])
+
+        status, _, _ = call("POST", "/role-switch", {"role": "OrgAdmin"}, cookie, csrf)
+        self.assertEqual(status, 403)
+        status, headers, payload = call("POST", "/role-switch", {"role": "Trainer"}, cookie, csrf)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["active_role"], "Trainer")
+        cookie, csrf = headers["Cookie"], payload["csrf_token"]
+        status, _, _ = call("POST", "/revoke-others", cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 403)
+        self.assertEqual(call("GET", cookie=other_cookie)[0], 200)
+
+        cookie, csrf = self.m01_http_step_up(call, cookie, csrf)
+        self.assertEqual(call("POST", "/revoke-others", cookie=cookie, csrf="invalid-csrf")[0], 403)
+        self.assertEqual(call("GET", cookie=other_cookie)[0], 200)
+        self.assertEqual(call("POST", "/revoke-others", cookie=cookie, csrf=csrf)[0], 204)
+        self.assertEqual(call("GET", cookie=cookie)[0], 200)
+        self.assertEqual(call("GET", cookie=other_cookie)[0], 401)
+        self.assertEqual(peer_call("GET", cookie=peer_cookie)[0], 200)
+        self.assertEqual(foreign_call("GET", cookie=foreign_cookie)[0], 200)
+        with self.connect() as sql:
+            sql.execute("UPDATE gov.role_assignment SET revoked_at = clock_timestamp() WHERE tenant_id=%s AND id=%s",
+                        (self.tenant, self.role))
+        status, _, projection = call("GET", cookie=cookie)
+        self.assertEqual(status, 200, projection)
+        self.assertEqual(projection["available_roles"], ["Trainer"])
+
+    def test_http_pg_revoke_others_rolls_back_when_audit_is_unavailable(self):
+        call = self.m01_http()
+        cookie, csrf = self.m01_http_login(call)
+        other_cookie, _ = self.m01_http_login(call)
+        cookie, csrf = self.m01_http_step_up(call, cookie, csrf)
+        with self.connect() as sql:
+            sql.execute("""
+                ALTER TABLE audit.session_authority_event
+                ADD CONSTRAINT reject_revoke_others_fixture CHECK (action <> 'revoke_others') NOT VALID
+            """)
+        try:
+            status, headers, payload = call("POST", "/revoke-others", cookie=cookie, csrf=csrf)
+            self.assertEqual(status, 503, payload)
+            self.assertEqual(headers["Content-Type"].split(";")[0], "application/problem+json")
+            self.assertEqual(call("GET", cookie=cookie)[0], 200)
+            self.assertEqual(call("GET", cookie=other_cookie)[0], 200)
+            with self.connect() as sql:
+                self.assertEqual(sql.execute("""
+                    SELECT count(*) FROM audit.session_authority_event
+                    WHERE tenant_id=%s AND action='revoke_others'
+                """, (self.tenant,)).fetchone()[0], 0)
+        finally:
+            with self.connect() as sql:
+                sql.execute("""
+                    ALTER TABLE audit.session_authority_event DROP CONSTRAINT reject_revoke_others_fixture
+                """)
+        self.assertEqual(call("POST", "/revoke-others", cookie=cookie, csrf=csrf)[0], 204)
+        self.assertEqual(call("GET", cookie=cookie)[0], 200)
+        self.assertEqual(call("GET", cookie=other_cookie)[0], 401)
+        with self.connect() as sql:
+            self.assertEqual(sql.execute("""
+                SELECT count(*) FROM audit.session_authority_event
+                WHERE tenant_id=%s AND action='revoke_others'
+            """, (self.tenant,)).fetchone()[0], 1)

@@ -981,6 +981,8 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
         if role is Role.ME_OFFICER and action is Action.CREATE:
             update = bundle.cell(role, "R08", Action.UPDATE)
             return replace(update, action=action, allowed_states=frozenset({"draft"})) if update else None
+    if (purpose, resource.resource_type, action) == ("import_discard", "R10", Action.CREATE):
+        return replace(cell, step_up=False) if cell is not None else None
     if (purpose, resource.resource_type, action) == ("P-10", "R03", Action.READ):
         return cell if cell is not None and cell.scope is Scope.ASSIGNED else None
     if (purpose, resource.resource_type, action) == ("P-11", "R03", Action.CREATE):
@@ -1048,7 +1050,29 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                      action=action, decision=Decision.DENY,
                      reason=ReasonCode.INVALID_REQUEST, recorder=record_event,
                      matched_rule_id=cell.rule_id)
-    if cell.scope is Scope.TENANT:
+    if purpose in ("skill_definition_group_review", "skill_definition_group_retire", "attempt_policy_review"):
+        attempt_policy = purpose == "attempt_policy_review"
+        retire = purpose == "skill_definition_group_retire"
+        if not (
+            resource.tenant_id == principal.tenant_id
+            and resource.resource_type == ("R08" if attempt_policy else "R07")
+            and action in ((Action.APPROVE,) if attempt_policy or retire else (Action.READ, Action.APPROVE))
+            and principal.active_role is Role.EXPERT_APPROVER
+            and cell.scope is Scope.ASSIGNED
+            and resource.state == ("approved" if retire else "submitted")
+            and all(_identified(value) for value in (
+                resource.resource_id, resource.program_id, resource.cohort_id, resource.created_by,
+            ))
+            and (_identified(resource.group_id) or (attempt_policy and resource.group_id is None))
+            and resource.created_by != principal.user_id
+            and callable(authority_current)
+            and authority_current(principal, resource, as_of) is True
+        ):
+            return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                         action=action, decision=Decision.NOT_FOUND,
+                         reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                         matched_rule_id=cell.rule_id)
+    elif cell.scope is Scope.TENANT:
         if resource.tenant_id != principal.tenant_id:
             return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                          action=action, decision=Decision.NOT_FOUND,
