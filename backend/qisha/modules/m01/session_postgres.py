@@ -248,9 +248,6 @@ class PostgresSessionService:
                 (identifier, self._csrf(proof)))
         return revoked
 
-    def revoke_session(self, identifier, *, actor=None):
-        return self.logout(identifier, None) == "revoked"
-
     def role_covers(self, actor, scope=None):
         identifier = getattr(actor, "session_id", None)
         if not _identified(identifier):

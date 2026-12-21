@@ -298,6 +298,10 @@ class SessionService:
         self._lock = RLock()
 
     @property
+    def policy(self):
+        return self._policy
+
+    @property
     def scoped_roles_enabled(self):
         """Whether the service can enforce live scoped role evidence."""
         return self._assigned_role_scopes is not None
@@ -903,6 +907,26 @@ class SessionService:
             return bool(status is SessionStatus.ACTIVE and record is not None
                         and self._fresh_step_up(record, self._clock()))
 
+    def logout(self, identifier, proof):
+        """Validate and revoke the current browser session under one lock."""
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return "unauthenticated"
+            if not self._valid_proof(record, proof):
+                return "csrf_rejected"
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED, action="auth.logout",
+                identity=record.identity, reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                raise OSError("Logout audit unavailable")
+            del self._sessions[key]
+            return "revoked"
+
     def revoke_session(self, identifier, *, actor=None):
         if actor is not None and not isinstance(actor, Identity):
             raise ValueError("A revocation actor must be a current identity")
@@ -928,8 +952,8 @@ class SessionService:
     def revoke_others(self, identifier, proof=None):
         """S-08: revoke all other sessions of the caller, keep current.
 
-        Requires an active session with fresh step-up. Returns the number
-        revoked, or None when unauthenticated / step-up is not fresh.
+        Requires an active session, valid CSRF proof and fresh step-up.
+        Returns the number revoked, or None when those checks fail.
         Idempotent: a repeat call revokes zero and still succeeds.
         """
         with self._lock:
@@ -938,7 +962,7 @@ class SessionService:
                 identifier, now, allow_scoped=True)
             if status is not SessionStatus.ACTIVE or record is None:
                 return None
-            if not self._fresh_step_up(record, now):
+            if not self._valid_proof(record, proof) or not self._fresh_step_up(record, now):
                 return None
             identity = record.identity
             others = [k for k, r in self._sessions.items()
@@ -952,7 +976,7 @@ class SessionService:
                 reason_code=AuthReasonCode.SESSION_REVOKED,
                 session_reference=self._reference(identifier),
             )):
-                return None
+                raise OSError("Revocation audit unavailable")
             for other in others:
                 self._sessions.pop(other, None)
             return len(others)
