@@ -10,7 +10,8 @@ from typing import Callable
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
-    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_feedback_authority,
+    create_canonical_roster_access, create_postgres_account_state_handler,
+    create_postgres_coordination_authority, create_postgres_feedback_authority,
     create_postgres_governance_handler, create_postgres_teach_results_handler,
 )
 from qisha.modules.m03.ports import (
@@ -19,6 +20,7 @@ from qisha.modules.m03.ports import (
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
 from qisha.modules.m08.ports import create_postgres_feedback_command
+from qisha.modules.m09.ports import create_postgres_coordination_command
 from qisha.modules.m12.ports import append_postgres_event, local_audit_binding
 
 
@@ -332,6 +334,23 @@ def create_postgres_recommendation_feedback_command(*, connect, prove_feedback):
     )
     return create_postgres_feedback_command(
         connect, authorize=authority, prove_feedback=prove_feedback,
+    )
+
+
+def create_postgres_reviewer_coordination(*, connect, resolve_context, prove_release, clock):
+    """Build unmounted C-05/C-07 commands for a trusted L2 binder.
+
+    The binder supplies a tenant-bound transaction, authoritative current
+    person/eligibility resolution and certified M11 release proof. Public
+    request payloads are never passed as credentials or resolver facts.
+    """
+    authority = create_postgres_coordination_authority(
+        reader_factory=create_postgres_staff_reader,
+        record_event=append_postgres_event,
+    )
+    return create_postgres_coordination_command(
+        connect, authorize=authority, resolve_context=resolve_context,
+        prove_release=prove_release, record_event=append_postgres_event, clock=clock,
     )
 
 

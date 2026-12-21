@@ -139,6 +139,10 @@ class EvidencePostgres:
                     db, principal, tenant, actor, recommendation_id,
                     receipt_request, idempotency_key, Jsonb,
                 )
+        except psycopg.errors.CheckViolation as exc:
+            if exc.diag.constraint_name == "recommendation_evidence_before_coordination":
+                raise RecommendationError(409, "state_conflict") from None
+            raise RecommendationError(503, "evidence_unavailable") from None
         except (OSError, psycopg.Error):
             raise RecommendationError(503, "evidence_unavailable") from None
 

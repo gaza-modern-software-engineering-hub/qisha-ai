@@ -22,6 +22,8 @@ POLICY_VERSION = "qisha-access-matrix-1.0.0"
 THRESHOLD_FLOOR = 5
 R15_AGGREGATE_PURPOSE = "API-F-04"
 R16_FEEDBACK_PURPOSE = "API-C-04"
+R16_REVIEWER_ASSIGNMENT_PURPOSE = "API-C-05"
+R16_ESCALATION_PURPOSE = "API-C-07"
 RESOURCE_TYPES = frozenset(f"R{number:02d}" for number in range(1, 26))
 
 
@@ -988,6 +990,17 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
             authority_required=True, suppress=True, allowed_states=frozenset({"draft"}),
             purpose_code=R16_FEEDBACK_PURPOSE,
         )
+    # PR40-PO-functional-approval: scoped TrainingManager commands only.
+    if resource.resource_type == "R16" and role is Role.TRAINING_MANAGER and (
+            (action, purpose) in (
+                (Action.UPDATE, R16_REVIEWER_ASSIGNMENT_PURPOSE),
+                (Action.CREATE, R16_ESCALATION_PURPOSE),
+            )):
+        return replace(
+            bundle.cell(role, "R16", Action.READ), action=action,
+            authority_required=True, suppress=True, purpose_code=purpose,
+            allowed_states=frozenset({"draft", "pending_review", "pending_reviewer"}),
+        )
     # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
     if resource.resource_type == "R08" and purpose == "attempt-policies":
         if role is Role.ME_OFFICER and action is Action.CREATE:
@@ -1060,8 +1073,13 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                          action=action, decision=Decision.DENY,
                          reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
                          matched_rule_id=cell.rule_id)
-    if cell.purpose_code == R16_FEEDBACK_PURPOSE and (
-            assignment_duty != "me" or individual is not False
+    r16_command_duty = {
+        R16_FEEDBACK_PURPOSE: "me",
+        R16_REVIEWER_ASSIGNMENT_PURPOSE: "manager",
+        R16_ESCALATION_PURPOSE: "manager",
+    }.get(cell.purpose_code)
+    if r16_command_duty is not None and (
+            assignment_duty != r16_command_duty or individual is not False
             or not all(_identified(value) for value in (
                 resource.resource_id, resource.program_id, resource.cohort_id))
             or resource.group_id is not None):

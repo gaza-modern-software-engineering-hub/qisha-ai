@@ -537,9 +537,14 @@ class RecommendationService:
         )
 
     def list_recommendations(self, principal, *, cohort_id=None,
-                             state=None):
+                             state=None, assigned_to=None):
         principal = self._principal(principal)
         self._require(principal, "R16", "R")
+        if assigned_to is not None:
+            if assigned_to != "me":
+                raise RecommendationError(422, "invalid_request")
+            # No authoritative current-assignment reader is composed.
+            return []
         with self._store.lock:
             items = [
                 self._project(rec) for rec in self._store.recommendations.values()
