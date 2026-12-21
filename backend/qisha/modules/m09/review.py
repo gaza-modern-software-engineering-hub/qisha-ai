@@ -1,20 +1,13 @@
-"""S2-BL-008 independent review, COI, escalation and re-review.
+"""M09 independent review policy. No route or persistence is provided here."""
 
-Reviewer assignment enforces separation of duties: the rule
-drafter, generation requester and cohort trainer are parties and
-can never review, whatever roles they also hold (multi-role and
-role-switching included, identity is the person). No eligible
-reviewer means pending_reviewer plus a recorded escalation; no
-state ever transitions on a timeout or without a recorded human
-act. Decisions bind the exact draft_sha256 reviewed, require a
-mandatory reason and step-up, and audit only a reason reference
-(hash), never free text or raw values. Material evidence
-correction marks needs_re_review while preserving the prior
-human decision unchanged. Per W04-03 P10 every mutation and its
-M12 event commit atomically; audit failure rolls back with 503.
-"""
-import hashlib
-import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+import re
+
+_STRONG_VERSION = re.compile(r'"([1-9][0-9]{0,18})"')
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_DECISION_STATES = {"accept": "accepted", "modify": "modified", "reject": "rejected"}
+_DELEGATED_ROLES = frozenset({"TrainingManager", "MEOfficer"})
 
 
 class ReviewError(Exception):
@@ -24,385 +17,250 @@ class ReviewError(Exception):
         self.code = code
 
 
-DECISIONS = frozenset({"accept", "modify", "reject"})
-ESCALATION_REASONS = frozenset(
-    {"reviewer_disagreement", "limited_evidence_publication",
-     "no_eligible_reviewer"})
+class ReviewDenied(ReviewError):
+    def __init__(self, code):
+        status = {
+            "review_authority_unavailable": 503,
+            "review_content_unavailable": 503,
+            "review_forbidden": 403,
+            "step_up_required": 403,
+            "state_conflict": 409,
+            "if_match_required": 428,
+            "version_conflict": 412,
+            "invalid_request": 422,
+            "invalid_review_content": 422,
+        }[code]
+        super().__init__(status, code)
 
 
-class ReviewService:
-    def __init__(self, store, *, permit, record_event, clock,
-                 cohort_trainer=None, eligible_reviewers=None):
-        self._store = store
-        self._permit = permit
-        self._record = record_event
-        self._clock = clock
-        self._cohort_trainer = cohort_trainer
-        self._eligible = eligible_reviewers
+@dataclass(frozen=True)
+class ReviewScope:
+    tenant_id: str
+    program_id: str
+    cohort_id: str
+    recommendation_id: str
 
-    @staticmethod
-    def _principal(principal):
-        if not isinstance(principal, dict) or not all(
-                isinstance(principal.get(k), str) and principal[k]
-                for k in ("tenant_id", "user_id", "role")):
-            raise ReviewError(403, "forbidden")
-        return principal
 
-    def _require(self, principal, resource, action, cohort_id=None):
-        if not self._permit(principal, resource, action,
-                            {"tenant_id": principal["tenant_id"],
-                             "cohort_id": cohort_id}):
-            raise ReviewError(403, "forbidden")
+@dataclass(frozen=True)
+class Reviewer:
+    person_id: str
+    user_id: str
+    role: str
 
-    def _rec(self, principal, recommendation_id):
-        rec = self._store.recommendations.get(recommendation_id)
-        if rec is None or rec.tenant_id != principal["tenant_id"]:
-            raise ReviewError(404, "not_found")
-        return rec
 
-    def _parties(self, rec, cohort_trainer_id=None):
-        rule = self._store.rules.get(rec.rule_id)
-        trainer = self._cohort_trainer(rec.cohort_id) \
-            if self._cohort_trainer else None
-        return {rec.generated_by, trainer,
-                rule.drafter_id if rule else None}
+@dataclass(frozen=True)
+class ReviewVersion:
+    """Identity of the exact draft and append-only effective evidence reviewed."""
 
-    def _audit(self, event, rollback):
-        try:
-            self._record(event)
-        except Exception:
-            rollback()
-            raise ReviewError(503, "audit_unavailable") from None
+    version: int
+    cycle: int
+    draft_sha256: str
+    evidence_sha256: str
 
-    @staticmethod
-    def _check_if_match(rec, if_match):
-        if not isinstance(if_match, str) or not if_match:
-            raise ReviewError(428, "if_match_required")
-        if if_match.strip('"') not in (str(rec.version),
-                                       rec.draft_sha256):
-            raise ReviewError(412, "version_conflict")
 
-    def assign(self, principal, recommendation_id, body, *,
-               if_match):
-        principal = self._principal(principal)
-        self._require(principal, "R16", "R")
-        if principal["role"] not in ("TrainingManager", "OrgAdmin"):
-            raise ReviewError(403, "forbidden")
-        rec = self._rec(principal, recommendation_id)
-        self._require(principal, "R16", "R",
-                      cohort_id=rec.cohort_id)
-        self._check_if_match(rec, if_match)
-        if rec.state not in ("draft", "pending_reviewer",
-                             "needs_re_review"):
-            raise ReviewError(409, "state_conflict")
-        if not isinstance(body, dict) or not set(body) <= {
-                "reviewer_id", "reviewer_role", "cohort_trainer_id"}:
-            raise ReviewError(422, "invalid_request")
-        reviewer_id = body.get("reviewer_id")
-        with self._store.lock:
-            self._check_if_match(rec, if_match)
-            if rec.state not in ("draft", "pending_reviewer",
-                                 "needs_re_review"):
-                raise ReviewError(409, "state_conflict")
-            if reviewer_id is None:
-                escalation_id = uuid.uuid4().hex
-                previous = (rec.state, rec.version)
-                rec.state = "pending_reviewer"
-                rec.version += 1
-                self._store.escalations[escalation_id] = {
-                    "id": escalation_id,
-                    "recommendation_id": rec.id,
-                    "tenant_id": rec.tenant_id,
-                    "reason_code": "no_eligible_reviewer",
-                    "state": "pending_reviewer",
-                    "raised_by": principal["user_id"]}
+@dataclass(frozen=True)
+class ReviewerAssignment:
+    scope: ReviewScope
+    cycle: int
+    reviewer: Reviewer
 
-                def rollback():
-                    rec.state, rec.version = previous
-                    del self._store.escalations[escalation_id]
-                self._audit(
-                    {"action": "review.pending_reviewer",
-                     "actor_id": principal["user_id"],
-                     "recommendation_id": rec.id}, rollback)
-                return {"id": rec.id, "state": rec.state,
-                        "version": rec.version,
-                        "escalation_id": escalation_id}
-            if not isinstance(reviewer_id, str) or not reviewer_id \
-                    or body.get("reviewer_role") not in (
-                        "TrainingManager", "MEOfficer",
-                        "ExpertApprover", "OrgAdmin"):
-                raise ReviewError(422, "invalid_request")
-            if self._cohort_trainer is None or self._eligible is None:
-                raise ReviewError(503, "audit_unavailable")
-            if reviewer_id == principal["user_id"] \
-                    or reviewer_id in self._parties(rec) \
-                    or reviewer_id not in self._eligible(rec):
-                raise ReviewError(422, "coi_violation")
-            previous = (rec.state, rec.version,
-                        rec.assigned_reviewer_id)
-            rec.state = "pending_review"
-            rec.assigned_reviewer_id = reviewer_id
-            rec.version += 1
-            self._store.status_events.append(
-                {"recommendation_id": rec.id,
-                 "from_state": previous[0],
-                 "to_state": "pending_review",
-                 "reason_code": None})
 
-            def rollback():
-                rec.state, rec.version, \
-                    rec.assigned_reviewer_id = previous
-                self._store.status_events.pop()
-            self._audit({"action": "review.assigned",
-                         "actor_id": principal["user_id"],
-                         "recommendation_id": rec.id,
-                         "reviewer_id": reviewer_id}, rollback)
-            return {"id": rec.id, "state": rec.state,
-                    "version": rec.version,
-                    "assigned_reviewer_id": reviewer_id}
+@dataclass(frozen=True)
+class ReviewContext:
+    """Locked recommendation and current parties from authoritative sources."""
 
-    def decide(self, principal, recommendation_id, body, *,
-               if_match):
-        principal = self._principal(principal)
-        if self._cohort_trainer is None or self._eligible is None:
-            raise ReviewError(503, "audit_unavailable")
-        self._require(principal, "R17", "A")
-        rec = self._rec(principal, recommendation_id)
-        self._require(principal, "R17", "A",
-                      cohort_id=rec.cohort_id)
-        self._check_if_match(rec, if_match)
-        if rec.state != "pending_review" \
-                or rec.assigned_reviewer_id != principal["user_id"]:
-            raise ReviewError(409, "state_conflict")
-        if not isinstance(body, dict) or not set(body) <= {
-                "decision", "reason", "draft_sha256", "step_up",
-                "modified_text", "cohort_trainer_id"}:
-            raise ReviewError(422, "invalid_request")
-        if body.get("decision") not in DECISIONS \
-                or not isinstance(body.get("reason"), str) \
-                or not body["reason"].strip() \
-                or principal.get("step_up") is not True:
-            raise ReviewError(422, "invalid_request")
-        if body["decision"] == "modify" and not (
-                isinstance(body.get("modified_text"), str)
-                and body["modified_text"].strip()):
-            raise ReviewError(422, "invalid_request")
-        if body.get("draft_sha256") != rec.draft_sha256:
-            raise ReviewError(412, "version_conflict")
-        if principal["role"] in ("TrainingManager", "MEOfficer") \
-                and "DELEGATED_REVIEW" not in principal.get(
-                    "grants", []):
-            raise ReviewError(403, "forbidden")
-        if principal["user_id"] in self._parties(rec):
-            raise ReviewError(422, "coi_violation")
-        with self._store.lock:
-            self._check_if_match(rec, if_match)
-            if rec.state != "pending_review" \
-                    or rec.assigned_reviewer_id != principal["user_id"]:
-                raise ReviewError(409, "state_conflict")
-            if principal["user_id"] in self._parties(rec):
-                raise ReviewError(422, "coi_violation")
-            review_id = uuid.uuid4().hex
-            previous = (rec.state, rec.version)
-            rec.state = {"accept": "accepted", "modify": "modified",
-                         "reject": "rejected"}[body["decision"]]
-            rec.version += 1
-            reason_ref = hashlib.sha256(
-                body["reason"].encode()).hexdigest()
-            self._store.reviews[review_id] = {
-                "id": review_id, "recommendation_id": rec.id,
-                "tenant_id": rec.tenant_id,
-                "reviewer_id": principal["user_id"],
-                "decision": body["decision"],
-                "reason_ref": reason_ref,
-                "draft_sha256": rec.draft_sha256,
-                "coi_result": "clear",
-                "review_cycle": rec.review_cycle,
-                "reason_text": body["reason"],
-                "modified_text": body.get("modified_text"),
-                "decided_at": self._clock().isoformat()}
+    scope: ReviewScope
+    state: str
+    version: ReviewVersion
+    assignment: ReviewerAssignment | None
+    rule_drafter: str
+    generation_requester: str
+    cohort_trainers: frozenset[str]
+    eligible_reviewers: frozenset[Reviewer]
 
-            def rollback():
-                rec.state, rec.version = previous
-                del self._store.reviews[review_id]
-            self._audit({"action": "review.decided",
-                         "actor_id": principal["user_id"],
-                         "recommendation_id": rec.id,
-                         "draft_sha256": rec.draft_sha256,
-                         "reason_ref": reason_ref,
-                         "coi_result": "clear"}, rollback)
-            return {"id": rec.id, "state": rec.state,
-                    "version": rec.version, "review_id": review_id}
 
-    def escalate(self, principal, recommendation_id, body, *,
-                 idempotency_key):
-        principal = self._principal(principal)
-        self._require(principal, "R16", "R")
-        if principal["role"] not in ("TrainingManager", "MEOfficer",
-                                     "ExpertApprover"):
-            raise ReviewError(403, "forbidden")
-        rec = self._rec(principal, recommendation_id)
-        self._require(principal, "R16", "R",
-                      cohort_id=rec.cohort_id)
-        if principal["user_id"] not in self._parties(rec) \
-                and principal["user_id"] != rec.assigned_reviewer_id:
-            raise ReviewError(403, "forbidden")
-        if rec.state not in ("draft", "pending_review",
-                             "pending_reviewer", "needs_re_review"):
-            raise ReviewError(409, "state_conflict")
-        if not isinstance(body, dict) or set(body) != {"reason_code"} \
-                or body["reason_code"] not in ESCALATION_REASONS:
-            raise ReviewError(422, "invalid_request")
-        if not isinstance(idempotency_key, str) or not idempotency_key:
-            raise ReviewError(428, "idempotency_key_required")
-        with self._store.lock:
-            if rec.state not in ("draft", "pending_review",
-                                 "pending_reviewer",
-                                 "needs_re_review"):
-                raise ReviewError(409, "state_conflict")
-            key = (principal["tenant_id"], principal["user_id"],
-                   "esc:" + idempotency_key)
-            replay = self._store.idempotency.get(key)
-            if replay is not None:
-                if replay[0] != (recommendation_id, body):
-                    raise ReviewError(409, "idempotency_conflict")
-                return dict(replay[1])
-            escalation_id = uuid.uuid4().hex
-            record = {"id": escalation_id,
-                      "recommendation_id": rec.id,
-                      "tenant_id": rec.tenant_id,
-                      "reason_code": body["reason_code"],
-                      "state": "open",
-                      "raised_by": principal["user_id"]}
-            self._store.escalations[escalation_id] = record
-            self._store.idempotency[key] = (
-                (recommendation_id, dict(body)), dict(record))
+@dataclass(frozen=True)
+class ReviewDelegation:
+    """References a grant verified against the current canonical M02 ledger."""
 
-            def rollback():
-                del self._store.escalations[escalation_id]
-                del self._store.idempotency[key]
-            self._audit({"action": "escalation.raised",
-                         "actor_id": principal["user_id"],
-                         "recommendation_id": rec.id,
-                         "reason_code": body["reason_code"]}, rollback)
-            return dict(record)
+    grant_id: str
+    reviewer: Reviewer
+    scope: ReviewScope
+    valid_from: datetime
+    valid_until: datetime
+    revoked_at: datetime | None
 
-    def list_escalations(self, principal):
-        principal = self._principal(principal)
-        self._require(principal, "R16", "R")
-        if principal["role"] not in ("ExpertApprover", "OrgAdmin"):
-            raise ReviewError(403, "forbidden")
-        out = []
-        for e in self._store.escalations.values():
-            if e["tenant_id"] != principal["tenant_id"]:
-                continue
-            rec = self._store.recommendations.get(
-                e["recommendation_id"])
-            if principal["role"] == "ExpertApprover" and (
-                    rec is None or not self._permit(
-                        principal, "R16", "R",
-                        {"tenant_id": principal["tenant_id"],
-                         "cohort_id": rec.cohort_id})):
-                continue
-            out.append(dict(e))
-        return out
 
-    def assign_escalation(self, principal, escalation_id, body, *,
-                          if_match):
-        principal = self._principal(principal)
-        self._require(principal, "R17", "A")
-        if principal["role"] not in ("ExpertApprover", "OrgAdmin"):
-            raise ReviewError(403, "forbidden")
-        record = self._store.escalations.get(escalation_id)
-        if record is None or record["tenant_id"] != \
-                principal["tenant_id"]:
-            raise ReviewError(404, "not_found")
-        rec = self._rec(principal, record["recommendation_id"])
-        self._require(principal, "R17", "A",
-                      cohort_id=rec.cohort_id)
-        self._check_if_match(rec, if_match)
-        if record["state"] not in ("open", "pending_reviewer") \
-                or rec.state not in ("draft", "pending_reviewer",
-                                     "needs_re_review"):
-            raise ReviewError(409, "state_conflict")
-        reviewer_id = body.get("reviewer_id") \
-            if isinstance(body, dict) else None
-        if self._cohort_trainer is None or self._eligible is None:
-            raise ReviewError(503, "audit_unavailable")
-        if not isinstance(reviewer_id, str) or not reviewer_id \
-                or reviewer_id == principal["user_id"] \
-                or reviewer_id in self._parties(rec) \
-                or reviewer_id not in self._eligible(rec):
-            raise ReviewError(422, "coi_violation")
-        if principal["user_id"] in self._parties(rec):
-            raise ReviewError(403, "forbidden")
-        with self._store.lock:
-            self._check_if_match(rec, if_match)
-            if record["state"] not in ("open", "pending_reviewer") \
-                    or rec.state not in ("draft", "pending_reviewer",
-                                         "needs_re_review"):
-                raise ReviewError(409, "state_conflict")
-            if reviewer_id == principal["user_id"] \
-                    or reviewer_id in self._parties(rec) \
-                    or reviewer_id not in self._eligible(rec):
-                raise ReviewError(422, "coi_violation")
-            previous = (rec.state, rec.version,
-                        rec.assigned_reviewer_id, record["state"])
-            rec.state = "pending_review"
-            rec.assigned_reviewer_id = reviewer_id
-            rec.version += 1
-            record["state"] = "assigned"
+@dataclass(frozen=True)
+class ReviewAuthority:
+    """Result of the canonical, current C-06 M01/M02 authorization binding.
 
-            def rollback():
-                rec.state, rec.version, rec.assigned_reviewer_id, \
-                    record["state"] = previous
-            self._audit({"action": "escalation.assigned",
-                         "actor_id": principal["user_id"],
-                         "recommendation_id": rec.id,
-                         "reviewer_id": reviewer_id}, rollback)
-            return dict(record)
+    Only a trusted adapter supplies this object, after verifying session,
+    CSRF, exact current staff authority, M02 policy and any institutional
+    grant. Protected evidence also requires certified M11 proof for this
+    reviewer and version, with the applicable projection and history
+    bindings. A step-up proof must identify the same session and auth epoch.
+    """
 
-    def mark_needs_re_review(self, principal, recommendation_id,
-                             body):
-        principal = self._principal(principal)
-        self._require(principal, "R16", "R")
-        rec = self._rec(principal, recommendation_id)
-        if principal["role"] not in ("TrainingManager", "MEOfficer",
-                                     "ExpertApprover"):
-            raise ReviewError(403, "forbidden")
-        if rec.state not in ("accepted", "modified", "rejected"):
-            raise ReviewError(409, "state_conflict")
-        if not isinstance(body, dict) \
-                or set(body) != {"correction_ref"} \
-                or not isinstance(body["correction_ref"], str) \
-                or not body["correction_ref"]:
-            raise ReviewError(422, "invalid_request")
-        self._require(principal, "R16", "R",
-                      cohort_id=rec.cohort_id)
-        if principal["user_id"] not in self._parties(rec) \
-                and principal["user_id"] != rec.assigned_reviewer_id:
-            raise ReviewError(403, "forbidden")
-        with self._store.lock:
-            if rec.state not in ("accepted", "modified",
-                                 "rejected"):
-                raise ReviewError(409, "state_conflict")
-            previous = (rec.state, rec.version, rec.review_cycle)
-            rec.state = "needs_re_review"
-            rec.review_cycle += 1
-            rec.version += 1
-            self._store.status_events.append(
-                {"recommendation_id": rec.id,
-                 "from_state": previous[0],
-                 "to_state": "needs_re_review",
-                 "reason_code": None})
+    scope: ReviewScope
+    reviewer: Reviewer
+    session_id: str = field(repr=False)
+    auth_epoch: int
+    step_up_session_id: str = field(repr=False)
+    step_up_epoch: int
+    step_up_valid_until: datetime
+    delegation: ReviewDelegation | None = None
 
-            def rollback():
-                rec.state, rec.version, rec.review_cycle = previous
-                self._store.status_events.pop()
-            self._audit({"action": "review.needs_re_review",
-                         "actor_id": principal["user_id"],
-                         "recommendation_id": rec.id,
-                         "correction_ref": body["correction_ref"]},
-                        rollback)
-            return {"id": rec.id, "state": rec.state,
-                    "version": rec.version}
+
+def _identified(value):
+    return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
+
+
+def _aware(value):
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+def _eligible_role(role):
+    return isinstance(role, str) and (role in _DELEGATED_ROLES or role == "ExpertApprover")
+
+
+def independent_reviewers(context):
+    """Filter an authoritative roster by person, including across account or role changes.
+
+    Missing or malformed resolution raises. An empty, resolved set means
+    there is no available independent reviewer.
+    """
+    if not isinstance(context, ReviewContext) or not isinstance(context.scope, ReviewScope) or not (
+        all(_identified(identifier) for identifier in (
+            context.scope.tenant_id, context.scope.program_id, context.scope.cohort_id,
+            context.scope.recommendation_id, context.rule_drafter, context.generation_requester,
+        ))
+        and isinstance(context.cohort_trainers, frozenset)
+        and all(_identified(person) for person in context.cohort_trainers)
+        and isinstance(context.eligible_reviewers, frozenset)
+        and all(
+            isinstance(reviewer, Reviewer) and _identified(reviewer.person_id)
+            and _identified(reviewer.user_id) and _eligible_role(reviewer.role)
+            for reviewer in context.eligible_reviewers
+        )
+    ):
+        raise ReviewDenied("review_authority_unavailable")
+    parties = context.cohort_trainers | {context.rule_drafter, context.generation_requester}
+    return frozenset(reviewer for reviewer in context.eligible_reviewers if reviewer.person_id not in parties)
+
+
+def validate_coordination(context, *, actor_person_id, operation, reviewer_user_id=None):
+    """Validate the requested command against a trusted, current roster.
+
+    The transaction owns session and scope authorization, the immutable
+    recommendation binding, and the resolver supplying stable person identities.
+    """
+    if not _identified(actor_person_id):
+        raise ReviewDenied("review_authority_unavailable")
+    candidates = independent_reviewers(context)
+    if not _valid_version(context.version):
+        raise ReviewDenied("review_authority_unavailable")
+    if context.state not in {"draft", "pending_review", "pending_reviewer"}:
+        raise ReviewDenied("state_conflict")
+    if operation == "API-C-07":
+        if reviewer_user_id is not None:
+            raise ReviewDenied("invalid_request")
+        if candidates:
+            raise ReviewDenied("state_conflict")
+        return None
+    if operation != "API-C-05" or not _identified(reviewer_user_id):
+        raise ReviewDenied("invalid_request")
+    selected = [reviewer for reviewer in candidates
+                if reviewer.user_id == reviewer_user_id and reviewer.person_id != actor_person_id]
+    if len(selected) != 1:
+        raise ReviewDenied("review_forbidden")
+    return selected[0]
+
+
+def _valid_version(version):
+    return (
+        isinstance(version, ReviewVersion)
+        and type(version.version) is int and 0 < version.version < 2**63
+        and type(version.cycle) is int and 0 < version.cycle < 2**63
+        and all(isinstance(digest, str) and _SHA256.fullmatch(digest)
+                for digest in (version.draft_sha256, version.evidence_sha256))
+    )
+
+
+def validate_review(context, *, session_proof, presented_version, if_match,
+                    decision, reason, modified_text, now, authorize, validate_content):
+    """Return the proposed state for a current, assigned human decision.
+
+    Supply a current locked context, resolve canonical C-06 authorization
+    for this exact scope and evidence, and validate reason/text with the
+    approved content provider. Call again with freshly resolved authority
+    and data before publication. Persist the reviewed version, private
+    justification, status event and M12 audit in the same transaction.
+    """
+    if not _aware(now) or not callable(authorize) or not _identified(session_proof):
+        raise ReviewDenied("review_authority_unavailable")
+    candidates = independent_reviewers(context)
+    try:
+        authority = authorize(session_proof, context.scope, context.version, now)
+    except Exception:
+        raise ReviewDenied("review_authority_unavailable") from None
+    assignment = context.assignment
+    if (
+        not isinstance(authority, ReviewAuthority) or authority.scope != context.scope
+        or not isinstance(authority.reviewer, Reviewer) or authority.reviewer not in candidates
+        or not isinstance(assignment, ReviewerAssignment) or assignment.scope != context.scope
+        or assignment.reviewer != authority.reviewer
+    ):
+        raise ReviewDenied("review_forbidden")
+    if (
+        not _identified(authority.session_id) or type(authority.auth_epoch) is not int
+        or authority.auth_epoch < 0 or authority.step_up_session_id != authority.session_id
+        or type(authority.step_up_epoch) is not int or authority.step_up_epoch != authority.auth_epoch
+        or not _aware(authority.step_up_valid_until) or now >= authority.step_up_valid_until
+    ):
+        raise ReviewDenied("step_up_required")
+    if authority.reviewer.role in _DELEGATED_ROLES:
+        grant = authority.delegation
+        if (
+            not isinstance(grant, ReviewDelegation) or not _identified(grant.grant_id)
+            or grant.reviewer != authority.reviewer or grant.scope != context.scope
+            or grant.revoked_at is not None
+            or not _aware(grant.valid_from) or not _aware(grant.valid_until)
+            or not grant.valid_from <= now < grant.valid_until
+        ):
+            raise ReviewDenied("review_forbidden")
+    if context.state != "pending_review":
+        raise ReviewDenied("state_conflict")
+    if not _valid_version(context.version) or type(assignment.cycle) is not int:
+        raise ReviewDenied("review_authority_unavailable")
+    if not isinstance(if_match, str) or not if_match:
+        raise ReviewDenied("if_match_required")
+    tag = _STRONG_VERSION.fullmatch(if_match)
+    if (
+        tag is None or int(tag[1]) != context.version.version
+        or not _valid_version(presented_version) or presented_version != context.version
+        or assignment.cycle != context.version.cycle
+    ):
+        raise ReviewDenied("version_conflict")
+    if (
+        not isinstance(decision, str) or decision not in _DECISION_STATES
+        or not isinstance(reason, dict) or reason.keys() - {"code", "note"}
+        or not _identified(reason.get("code"))
+        or ("note" in reason and (not isinstance(reason["note"], str) or len(reason["note"]) > 1000))
+        or (decision != "modify" and modified_text is not None)
+        or (decision == "modify" and (
+            not isinstance(modified_text, dict) or modified_text.keys() != {"ar", "en"}
+            or any(not isinstance(value, str) or not value.strip() or len(value) > 2000
+                   for value in modified_text.values())
+        ))
+    ):
+        raise ReviewDenied("invalid_request")
+    if not callable(validate_content):
+        raise ReviewDenied("review_content_unavailable")
+    try:
+        valid_content = validate_content(decision, reason, modified_text)
+    except Exception:
+        raise ReviewDenied("review_content_unavailable") from None
+    if valid_content is not True:
+        raise ReviewDenied("invalid_review_content")
+    return _DECISION_STATES[decision]

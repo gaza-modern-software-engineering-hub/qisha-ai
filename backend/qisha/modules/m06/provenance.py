@@ -1,128 +1,288 @@
-"""S1-BL-027 provenance, reproducibility and stale propagation.
-
-A calculation run pins its full input manifest (eligible roster,
-committed observations, target, bounds and definition/roster/instrument
-versions) by canonical SHA-256 digest, independent of row order.
-Reproduction recomputes from the pinned snapshot and compares exact
-fractions; a mismatch is reported, never silently published. When a
-source is corrected, the run becomes ``stale`` and dependents move to
-``needs_re_review`` — original results and human decisions are preserved,
-never overwritten.
-"""
+"""Pinned measurement inputs, exact reproduction and run lifecycle."""
 import hashlib
 import json
-import copy
-import secrets
-from types import MappingProxyType
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from fractions import Fraction
+from re import fullmatch
+from threading import RLock
+from uuid import uuid4
+
+from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
 from .engine import compute
+from .projection import project_metrics
+
+_INPUTS = {
+    "eligible", "observations", "target", "bounds", "applicability",
+    "universal_applicability", "policy_approved_at", "compatibility", "raw_unit",
+}
+_BINDINGS = {"source", "scope", "versions"}
+# A semantic engine change requires a new version and a retained handler to replay this one.
+_ENGINE_VERSION = "S1-BL-026/1"
+_REQUIRED_INPUTS = _BINDINGS | {"eligible", "observations"}
+_DEFINITIONS = {"skills", "skill-maps", "instruments", "targets", "attempt-policies"}
+_STATES = {"current", "stale", "superseded"}
+_EXACT_METRICS = (
+    "status", "E", "K", "V", "A", "improvement_pp", "improvement_raw",
+    "pair_coverage_pct", "evidence_coverage_pct", "mean_post_pct",
+    "mean_gap_pp", "attainment_pct", "sum_delta", "sum_post", "sum_gap",
+    "missing_or_insufficient",
+)
+_LIFECYCLE = RLock()
 
 
-def _canonical(value):
-    if isinstance(value, float):
-        raise TypeError("float_refused_in_manifest")
-    if isinstance(value, Fraction):
-        return {"__fraction__": str(value)}
-    if isinstance(value, dict):
-        return {"__dict__": {key: _canonical(value[key])
-                             for key in sorted(value)}}
-    if isinstance(value, tuple):
-        return {"tuple": [_canonical(item) for item in value]}
-    if isinstance(value, list):
-        items = [_canonical(item) for item in value]
-        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
-    return value
+def _encode(value):
+    kind = type(value)
+    if kind in (str, int, bool) or value is None:
+        return value
+    if kind is Fraction:
+        return ["fraction", value.numerator, value.denominator]
+    if kind is datetime:
+        if value.utcoffset() is None:
+            raise ValueError("naive_manifest_timestamp")
+        return ["datetime", value.astimezone(timezone.utc).isoformat()]
+    if kind is dict:
+        if any(type(key) is not str for key in value):
+            raise TypeError("manifest_keys_must_be_strings")
+        return ["dict", [[key, _encode(value[key])] for key in sorted(value)]]
+    if kind in (list, tuple):
+        return [kind.__name__, [_encode(item) for item in value]]
+    raise TypeError("unsupported_manifest_value")
+
+
+def _decode(value):
+    if not isinstance(value, list):
+        return value
+    tag, *parts = value
+    if tag == "fraction":
+        return Fraction(*parts)
+    if tag == "datetime":
+        return datetime.fromisoformat(parts[0])
+    if tag == "dict":
+        return {key: _decode(item) for key, item in parts[0]}
+    if tag == "list":
+        return [_decode(item) for item in parts[0]]
+    if tag == "tuple":
+        return tuple(_decode(item) for item in parts[0])
+    raise ValueError("unknown_manifest_type")
+
+
+def _payload(value):
+    return json.dumps(_encode(value), separators=(",", ":"), allow_nan=False)
+
+
+def _digest(payload):
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _identifier(value):
+    return type(value) is str and bool(value) and value == value.strip()
+
+
+def _sha256(value):
+    return type(value) is str and fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _reference(value):
+    return (type(value) is dict and set(value) == {"id", "sha256"}
+            and canonical_id(value["id"]) is not None and _sha256(value["sha256"]))
+
+
+def _manifest(snapshot):
+    if type(snapshot) is not dict or not _REQUIRED_INPUTS <= set(snapshot):
+        raise ValueError("snapshot_inputs_required")
+    if set(snapshot) - _INPUTS - _BINDINGS - {"engine_version"}:
+        raise ValueError("unknown_snapshot_input")
+    if snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION:
+        raise ValueError("engine_version_unavailable")
+    scope, source, versions = (snapshot[key] for key in ("scope", "source", "versions"))
+    if roster_scope_key(scope) is None:
+        raise ValueError("snapshot_scope_required")
+    if (type(source) is not dict or set(source) != {"batch", "destination_sha256"}
+            or canonical_id(source["batch"]) is None or not _sha256(source["destination_sha256"])):
+        raise ValueError("committed_source_required")
+    if type(versions) is not dict or set(versions) != {"roster", "definitions", "instrument"}:
+        raise ValueError("version_set_required")
+    definitions = versions["definitions"]
+    if (versions["roster"] != scope["roster_version_id"]
+            or not _identifier(versions["roster"])
+            or type(definitions) is not dict or not _DEFINITIONS <= set(definitions)
+            or any(not _identifier(kind) or not _reference(ref)
+                   for kind, ref in definitions.items())
+            or not _reference(versions["instrument"])
+            or definitions.get("instruments") != versions["instrument"]):
+        raise ValueError("invalid_version_reference")
+    eligible, observations = snapshot["eligible"], snapshot["observations"]
+    if (type(eligible) not in (list, tuple) or any(not _identifier(member) for member in eligible)
+            or type(observations) not in (list, tuple)
+            or any(type(row) is not dict for row in observations)):
+        raise ValueError("invalid_roster_or_observations")
+    applicability = snapshot.get("applicability")
+    if (applicability is not None and (type(applicability) is not dict or any(
+            not _identifier(member) or type(applies) is not bool
+            for member, applies in applicability.items()))):
+        raise ValueError("invalid_applicability")
+    if type(snapshot.get("universal_applicability", False)) is not bool:
+        raise ValueError("invalid_applicability")
+    return _payload({
+        **snapshot,
+        "engine_version": _ENGINE_VERSION,
+        "eligible": sorted(eligible),
+        "observations": sorted(observations, key=_payload),
+    })
 
 
 def manifest_digest(snapshot):
-    payload = json.dumps(_canonical(snapshot), sort_keys=True,
-                         separators=(",", ":")).encode()
-    return hashlib.sha256(payload).hexdigest()
+    """Hash the typed manifest used to create a calculation run."""
+    return _digest(_manifest(snapshot))
 
 
+def _calculate(snapshot_payload):
+    snapshot = _decode(json.loads(snapshot_payload))
+    return compute(**{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
+
+
+@dataclass(frozen=True, slots=True)
 class CalculationRun:
-    def __init__(self, *, run_id, digest, versions, result):
-        self.id = run_id
-        self.input_manifest_sha256 = digest
-        self.versions = dict(versions)
-        self.result = MappingProxyType(copy.deepcopy(dict(result)))
-        self.state = "current"
+    id: str
+    input_manifest_sha256: str = field(repr=False)
+    _snapshot_payload: str = field(repr=False)
+    _result_payload: str = field(repr=False)
+    state: str = field(default="current", compare=False)
+    stale_reason: str | None = field(default=None, compare=False)
+    _successor: tuple[str, bool] | None = field(default=None, compare=False, repr=False)
 
     @classmethod
-    def create(cls, *, snapshot, result):
-        versions = snapshot.get("versions")
-        if not isinstance(versions, dict) or not {
-                "roster", "definitions", "instrument"} <= set(versions):
-            raise ValueError("version_set_required")
-        return cls(run_id=secrets.token_hex(16),
-                   digest=manifest_digest(snapshot),
-                   versions=snapshot.get("versions", {}), result=result)
+    def create(cls, *, snapshot):
+        payload = _manifest(snapshot)
+        return cls(str(uuid4()), _digest(payload), payload, _payload(_calculate(payload)))
+
+    @classmethod
+    def from_storage(cls, run_id, *, snapshot_payload, result_payload, manifest_sha256,
+                     state="current"):
+        """Load an internal record; reproduction verifies it before release."""
+        if canonical_id(run_id) is None or not _sha256(manifest_sha256) or state not in _STATES:
+            raise ValueError("invalid_calculation_run_record")
+        return cls(run_id, manifest_sha256, snapshot_payload, result_payload, state)
+
+    def storage_payload(self):
+        """Internal record containing private measurement inputs and results."""
+        return {
+            "snapshot_payload": self._snapshot_payload,
+            "result_payload": self._result_payload,
+            "manifest_sha256": self.input_manifest_sha256,
+        }
+
+    @property
+    def result(self):
+        """A detached copy of the original exact result."""
+        return _decode(json.loads(self._result_payload))
+
+    @property
+    def versions(self):
+        return _decode(json.loads(self._snapshot_payload))["versions"]
+
+    @property
+    def scope(self):
+        return _decode(json.loads(self._snapshot_payload))["scope"]
 
 
-def reproduce(run, snapshot):
-    """Recompute from the pinned snapshot; exact comparison only."""
-    if manifest_digest(snapshot) != run.input_manifest_sha256:
-        return {"match": False, "state": "mismatch",
-                "reason": "input_manifest_changed"}
-    result = compute(eligible=snapshot["eligible"],
-                     observations=snapshot["observations"],
-                     target=snapshot.get("target"),
-                     bounds=snapshot.get("bounds", ("0", "100")),
-                     applicability=snapshot.get("applicability"),
-                     universal_applicability=snapshot.get(
-                         "universal_applicability", False))
-    keys = ("status", "E", "K", "V", "A", "improvement_pp",
-            "improvement_raw", "pair_coverage_pct",
-            "evidence_coverage_pct", "mean_post_pct", "mean_gap_pp",
-            "attainment_pct", "sum_delta", "sum_post", "sum_gap",
-            "exclusions")
-    match = dict(result) == dict(run.result)
-    return {"match": match,
-            "state": run.state if match else "mismatch",
-            "result": result}
+    @property
+    def source(self):
+        return _decode(json.loads(self._snapshot_payload))["source"]
+
+
+def reproduce(run, snapshot=None):
+    """Recompute the pinned inputs, returning a result only on an exact match."""
+    with _LIFECYCLE:
+        try:
+            payload = run._snapshot_payload
+            if (run.input_manifest_sha256 != _digest(payload)
+                    or snapshot is not None and payload != _manifest(snapshot)
+                    or payload != _manifest(_decode(json.loads(payload)))):
+                return {"match": False, "state": "mismatch", "reason": "input_manifest_changed"}
+            result = _calculate(payload)
+            if _payload(result) != run._result_payload:
+                return {"match": False, "state": "mismatch", "reason": "exact_result_changed"}
+        except (ArithmeticError, AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            return {"match": False, "state": "unavailable", "reason": "reproduction_failed"}
+        return {"match": True, "state": run.state, "result": result}
+
+
+def project_current(run, *, min_cell=5, language="en"):
+    """Format an internal candidate from a verified current run."""
+    with _LIFECYCLE:
+        outcome = reproduce(run)
+        if not outcome["match"] or outcome["state"] != "current":
+            raise ValueError("current_reproduction_required")
+        return project_metrics(outcome["result"], floor=min_cell, language=language)
 
 
 def mark_stale(runs, dependents, *, reason, record_event=None):
-    """Mark runs stale and dependents needs_re_review; preserve history."""
-    stale = []
-    for run in runs:
-        if run.state == "current":
-            if record_event is not None:
-                record_event({"action": "calculation_run.stale",
-                              "run_id": run.id, "reason": reason})
-            run.state = "stale"
-            run.stale_reason = reason
-            stale.append(run.id)
-    stale_ids = {run.id for run in runs if run.state == "stale"}
-    for dependent in dependents:
-        if dependent.get("run_id") in stale_ids:
-            # Flag exposure to a stale run; BR-072 state change to
-            # needs_re_review happens only in reconcile() after the
-            # exact-metric comparison.
-            dependent["stale"] = True
-    return stale
+    """Flag current runs after audit succeeds; use one DB transaction for durable writes."""
+    with _LIFECYCLE:
+        runs = {run.id: run for run in runs}
+        dependents = tuple(dependents)
+        changing = [run for run in runs.values() if run.state == "current"]
+        if record_event is not None:
+            for run in changing:
+                record_event({"action": "calculation_run.stale", "run_id": run.id, "reason": reason})
+        for run in changing:
+            object.__setattr__(run, "state", "stale")
+            object.__setattr__(run, "stale_reason", reason)
+        stale_ids = {run.id for run in runs.values() if run.state == "stale"}
+        for dependent in dependents:
+            if dependent.get("run_id") in stale_ids:
+                dependent["stale"] = True
+        return [run.id for run in changing]
+
+
+def _relink(dependent, successor):
+    run_id, differs = successor
+    dependent.setdefault("original_run_id", dependent["run_id"])
+    dependent["run_id"] = run_id
+    dependent["stale"] = False
+    if differs:
+        dependent.setdefault("original_state", dependent.get("state"))
+        dependent["state"] = "needs_re_review"
+
+
+def register_dependent(run, dependent):
+    """Apply the run's current stale status to a dependent attached later."""
+    with _LIFECYCLE:
+        if dependent.get("run_id") != run.id:
+            raise ValueError("dependent_run_mismatch")
+        if run.state == "superseded":
+            if run._successor is None:
+                raise ValueError("successor_unavailable")
+            _relink(dependent, run._successor)
+        else:
+            dependent["stale"] = run.state == "stale"
 
 
 def reconcile(old_run, new_run, dependents):
-    """BR-072: dependents need re-review only if exact metrics differ.
+    """Preserve approvals when exact metrics are equal after correction.
 
-    Equal metrics relink dependents to the new current run and preserve
-    their state (including approvals); the old run becomes superseded.
+    The caller supplies the approved successor of the corrected source.
     """
-    keys = ("status", "E", "K", "V", "A", "improvement_pp",
-            "improvement_raw", "pair_coverage_pct",
-            "evidence_coverage_pct", "mean_post_pct", "mean_gap_pp",
-            "attainment_pct", "sum_delta", "sum_post", "sum_gap")
-    if old_run.state != "stale" or new_run.state != "current":
-        raise ValueError("reconcile_requires_stale_old_current_new")
-    differ = any(old_run.result.get(k) != new_run.result.get(k)
-                 for k in keys)
-    old_run.state = "superseded"
-    for dependent in dependents:
-        if dependent.get("run_id") == old_run.id:
-            dependent["run_id"] = new_run.id
-            dependent["stale"] = False
-            if differ:
-                dependent["state"] = "needs_re_review"
-    return {"metrics_differ": differ}
+    with _LIFECYCLE:
+        if (old_run.state != "stale" or new_run.state != "current"
+                or old_run.id == new_run.id):
+            raise ValueError("reconcile_requires_matching_stale_and_current_runs")
+        previous, replacement = reproduce(old_run), reproduce(new_run)
+        if not previous["match"] or not replacement["match"]:
+            raise ValueError("reconcile_requires_verified_runs")
+        if (roster_scope_key(old_run.scope)[:4] != roster_scope_key(new_run.scope)[:4]
+                or old_run.versions["definitions"] != new_run.versions["definitions"]
+                or previous["result"]["target"] != replacement["result"]["target"]):
+            raise ValueError("reconcile_successor_lineage_mismatch")
+        differ = any(_payload(previous["result"][key]) != _payload(replacement["result"][key])
+                     for key in _EXACT_METRICS)
+        successor = (new_run.id, differ)
+        for dependent in dependents:
+            if dependent.get("run_id") == old_run.id:
+                _relink(dependent, successor)
+        object.__setattr__(old_run, "_successor", successor)
+        object.__setattr__(old_run, "state", "superseded")
+        return {"metrics_differ": differ}
