@@ -4,6 +4,7 @@ param(
     [switch]$Green,
     [switch]$Skills,
     [switch]$Imports,
+    [switch]$Triage,
     [string]$DriverPath,
     [switch]$LinkReads,
     [switch]$ReadMigrationLast,
@@ -18,13 +19,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $IsolationProfile = $IsolationProfile.ToLowerInvariant()
 $PSNativeCommandUseErrorActionPreference = $false
-if ($Imports) { $Skills = $true }
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+if ($Triage) { $Imports = $true }
+if ($Imports) { $Skills = $true }
 if ($Skills) {
-    if ($LinkReads -or $ReadMigrationLast -or $Roster -or $AuthorityFoundation -or $IsolationProfile -ne 'off') {
-        throw 'The skills schema requires its own disposable cluster.'
+    if ($ReadMigrationLast -or $IsolationProfile -eq 'original') {
+        throw 'Skills require the canonical post-006 migration order.'
     }
     $Green = $true
+    $LinkReads = $true
+    $Roster = $true
+    $AuthorityFoundation = $true
+    $IsolationProfile = 'post-006'
 }
 $Python = (Resolve-Path -LiteralPath $Python).Path
 $PgBin = (Resolve-Path -LiteralPath $PgBin).Path
@@ -53,14 +59,14 @@ if ($Full -and -not $Skills -and $IsolationProfile -ne 'post-006') {
 if ($AuthorityFoundation -and $IsolationProfile -ne 'post-006') {
     throw 'The INT-001 authority tests require the post-006 profile.'
 }
-if ($Roster -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
+if ($Roster -and -not $Skills -and ([bool]$AuthorityFoundation -ne [bool]$Full)) {
     throw 'Use both Full and AuthorityFoundation for combined roster regression, or neither for roster-only tests.'
 }
 
 if (-not $LogDir) { $LogDir = Join-Path $checkout '.qisha-local/test-logs' }
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 $mode = if ($Green) { 'green' } else { 'red' }
-$tag = if ($Imports) { 's1-bl-025' } elseif ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
+$tag = if ($Triage) { 's2-bl-015' } elseif ($Imports) { 's1-bl-025' } elseif ($Skills) { 's1-bl-004-batch-2' } elseif ($Roster) { 's1-bl-002-roster' } else { 's1-bl-001-batch-2' }
 $log = Join-Path $logDir ($tag + '-' + $mode + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 $versionLine = & $Python -VV
 "Python: $versionLine" | Tee-Object -FilePath $log
@@ -92,7 +98,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL015_PG', 'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
     'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
@@ -183,10 +189,7 @@ try {
     if ($LinkReads -and -not $ReadMigrationLast) {
         $schema += @('-f', 'infra/local/005_s1_bl_024_program_read.sql')
     }
-    if ($Skills) {
-        $schema += @('-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
-        if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql') }
-    } elseif ($Green) {
+    if ($Green) {
         $schema += @('-c', 'SELECT f05_03_test.reset_fixture()', '-f', 'infra/local/006_s1_bl_001_program_create.sql')
     }
     if ($LinkReads -and $ReadMigrationLast) {
@@ -194,8 +197,16 @@ try {
     }
     if ($AuthorityFoundation -or $Roster) { $schema += @('-f', 'infra/local/007_qisha_int001_authority.sql',
         '-f', 'infra/local/008_qisha_int001_staff_commands.sql', '-f', 'infra/local/009_qisha_int001_session_commands.sql',
-        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql', '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql') }
+        '-f', 'infra/local/010_qisha_int001_governance_commands.sql', '-f', 'infra/local/011_qisha_int001_account_commands.sql',
+        '-f', 'infra/local/012_qisha_int001_institutional_delegation.sql', '-f', 'infra/local/014_s08_revoke_others.sql',
+        '-f', 'infra/local/015_s04_session_description.sql') }
     if ($Roster) { $schema += @('-f', 'infra/local/007_s1_bl_002_roster.sql') }
+    if ($Skills) {
+        $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
+                     '-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
+    }
+    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql', '-f', 'infra/local/016_s1_bl_027_provenance.sql') }
+    if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -211,7 +222,7 @@ try {
         )
     }
 
-    if ($Imports -or $IsolationProfile -ne 'off') {
+    if ($IsolationProfile -ne 'off') {
         $workerPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
         "ALTER ROLE qisha_worker PASSWORD '$workerPassword';" | & $psql @connection -f -
         if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable worker login.' }
@@ -224,18 +235,20 @@ try {
     $env:QISHA_BL002_POSTGRES = if ($Roster) { '1' } else { '0' }
     $env:QISHA_F05_03_TEST = if ($IsolationProfile -ne 'off') { '1' } else { '0' }
     $env:QISHA_F05_03_PROFILE = if ($Roster) { 'roster-007' } elseif ($IsolationProfile -ne 'off') { $IsolationProfile } else { $null }
-    $env:QISHA_BL024_POSTGRES = if ($Full -and -not $Skills) { '1' } else { '0' }
-    $pattern = if ($Imports) { 'test_s1_bl_025*.py' }
-               elseif ($Full) { 'test*.py' }
+    $env:QISHA_BL024_POSTGRES = if ($Full) { '1' } else { '0' }
+    $pattern = if ($Full) { 'test*.py' }
+               elseif ($Triage) { 'test_s2_bl_015_postgres.py' }
+               elseif ($Imports) { 'test_s1_bl_0[02][357]*.py' }
                elseif ($Skills) { 'test_s1_bl_004*.py' }
                elseif ($Roster) { 'test_s1_bl_002_roster*.py' }
                elseif ($AuthorityFoundation) { 'test_qisha_int001_authority.py' }
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
+    $env:QISHA_BL015_PG = if ($Triage) { '1' } else { '0' }
     $env:QISHA_BL025_POSTGRES = if ($Imports) { '1' } else { '0' }
     $env:QISHA_BL004_POSTGRES = if ($Skills) { '1' } else { '0' }
-    $env:QISHA_BL001_POSTGRES = if ($Skills) { '0' } else { '1' }
+    $env:QISHA_BL001_POSTGRES = '1'
     $env:QISHA_BL001_LINK_READS = if ($LinkReads) { '1' } else { '0' }
     $env:QISHA_F05_03_PSQL = $psql
     $env:QISHA_F05_03_PORT = "$port"
@@ -252,14 +265,28 @@ try {
     "unittest exit=$runExit" | Tee-Object -FilePath $log -Append
     if ($runExit -eq 0 -and ($IsolationProfile -ne 'off' -or $Roster)) {
         $expectedCounts = @{}
+        if ($Triage) { $expectedCounts['test_s2_bl_015_postgres'] = 8 }
+        if ($Imports -and ($Full -or -not $Triage)) {
+            $expectedCounts['test_s1_bl_003_statuses'] = 5
+            $expectedCounts['test_s1_bl_025_postgres'] = 19
+            $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
+        }
+        if ($Skills -and ($Full -or -not $Imports)) {
+            $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
+            $expectedCounts['test_s1_bl_004_skill_definitions_outages'] = 4
+            $expectedCounts['test_s1_bl_004_skill_definitions_red'] = 26
+            $expectedCounts['test_s1_bl_004_snapshot'] = 12
+        }
         if ($Full -or (-not $AuthorityFoundation -and -not $Roster)) { $expectedCounts['test_f05_03_postgres'] = 11 }
-        if ($Roster) {
+        if ($Roster -and (-not $Skills -or $Full)) {
             $expectedCounts['test_s1_bl_002_roster_application_writers'] = 5
             $expectedCounts['test_s1_bl_002_roster_batch1'] = 20
             $expectedCounts['test_s1_bl_002_roster_canonical'] = 8
             $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
         }
-        if ($AuthorityFoundation) { $expectedCounts['test_qisha_int001_authority'] = 13 }
+        if ($AuthorityFoundation -and (-not $Skills -or $Full)) {
+            $expectedCounts['test_qisha_int001_authority'] = 15
+        }
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22

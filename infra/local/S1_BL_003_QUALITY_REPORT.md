@@ -1,66 +1,51 @@
-# S1-BL-003 Quality Report (S1 thin cut)
+# S1-BL-003 trainee statuses and quarantine
 
-Scope delivered: trainee/record status separation and scoped reads only.
-Quarantine resolution and escalation writes remain S2 work (after BL-008);
-no resolve/escalate endpoint exists in this slice, and AC-109 stays tracked
-separately. This slice does not claim full BL-003 closure.
+PR #32 integrates main at `33662fc2718c5cf75228c194dc94379f0dc38fb0`. The
+integration carries the S1-BL-003 delta over the merged PR29–PR31 code and
+its guarded PostgreSQL profiles.
 
-## Implemented
-- Five record states stay distinct (`accepted`, `rejected`,
-  `quarantined_conflict`, `missing_incomplete`, `corrected`), each with a
-  reason code and provenance on `import.record_status_event`.
-  `duplicate_collapsed` remains a diagnostic fate, not a sixth state.
-- Missing is never zero: a missing pre-measurement with a valid post leaves
-  the trainee `incomplete` and preserves the post record; quarantined
-  records never enter measurement linkage at commit.
-- Validation opens one `import.quarantine_case` per conflicting conceptual
-  key (hash only, no values), linked to the involved records; commit keeps
-  the case open. Pre-commit revalidation replaces initial events/cases;
-  committed history is append-only.
-- Scoped reads: API-I-10 quarantine cases of a batch, API-I-11 single case,
-  API-P-15 pseudonymous trainees with separated status summary
-  (pseudo-ID prefix >= 3, no name search).
+## Scope and contract
 
-## Documented contract check: R11 vs API-I-12
-API-I-12 assigns resolution to ME with APPROVE in scope, independent of the
-uploader/requester, with step-up. Canonical R11 grants MEOfficer
-READ/UPDATE/CREATE/APPROVE and ExpertApprover APPROVE, with person-based
-separation of duties and step-up already enforced by policy tests. No
-permission was widened in S1; when S2 implements resolution it must bind
-I-12 to R11 APPROVE (not CREATE/UPDATE) and keep the competency-impact
-escalation to Expert. Recorded for the module owner; not silently changed.
+- Validation records the five-state vocabulary. `duplicate_collapsed`
+  stays diagnostic-only. Missing measurements stay missing and a valid
+  record for another occasion remains eligible. Quarantined rows stay
+  outside measurement linkage. The S1 worker does not create corrections.
+- M15 release 1.1.0 preserves the import command reason bindings in PR31.
+  Validation uses the existing W04 import diagnostics, including
+  `EX-CONFLICT-QUARANTINE`, `EX-MISSING-PRE` and `EX-MISSING-POST`.
+- I-10 gives assigned Training Managers case status only. Assigned ME
+  Officers receive the case projection. I-11 returns the scoped case,
+  involved opaque record IDs, the conceptual-key digest and an ETag.
+  An Expert case read requires the escalated S2 workflow.
+- P-15 returns the OpenAPI pseudonymous identity fields from frozen
+  rosters in the current scope. The closed TraineeInProgram schema has no
+  fields for status counts, occasions or eligibility. Import status
+  and diagnostics remain available through their scoped import reads.
+  Publishing a trainee summary on P-15 requires a contract extension.
+- I-12 resolution and escalation stay in S2 after BL-008. AC-109 remains
+  tracked there under the existing separation-of-duties and step-up rules.
 
-## QG-001
-- QG-01 PASS: stacked on S1-BL-025 head; prior corrections preserved.
-- QG-02/03 PASS: status events and cases share the worker transaction;
-  rollback leaves no partial events (regression test updated to assert
-  commit-provenance events specifically).
-- QG-04/06 PASS: reads bind the current session/scope per request through
-  the existing authority port; denial audit reused.
-- QG-05 PASS: M05 owns quarantine/status; M03 roster read only; M06
-  boundary unchanged (quarantined rows excluded from ingest).
-- QG-07/08 NOT APPLICABLE in S1 (no resolution write); R11 SoD/step-up
-  verified at policy level for S2.
-- QG-09 PASS: five-state separation, missing-never-zero, conflict-only
-  quarantine.
-- QG-10 PASS: reads are safe/idempotent; no new write commands.
-- QG-11 PASS: worker lease fence triggers cover case/event writes.
-- QG-12 PASS: tenant RLS on new tables; hash-only conceptual key; no
-  values in diagnostics or case reads.
-- QG-13 PASS: I-10/I-11/P-15 shapes follow the contract; prefix rule.
-- QG-14 PASS: chained import audit unchanged; denial audit on reads.
-- QG-15: see PR evidence (disposable PostgreSQL + full regression,
-  preliminary Python 3.12.3; reference 3.14.10 outstanding).
+## Integration review
 
-## Documented deferrals
-- Pre-commit quarantine cases are ephemeral: revalidation replaces initial
-  events/cases (case IDs from before revalidation no longer resolve);
-  committed history is append-only.
-- The trainees read joins M03 roster tables in SQL (existing SQL-level
-  boundary debt, as in BL-025); an M03 port is follow-up work.
-- Trainee status reflects the most recent validated/committed batch in
-  scope and the latest frozen roster version.
+- New reads check the canonical session and exact staff duty in the
+  database transaction. Scope comes from trusted bindings and is checked
+  against the resource. Case and trainee lists use bounded keyset reads.
+- Validation events, case links and audit publish together under the
+  PR31 worker lease and state/version fences. Revalidation replaces the
+  pre-commit generation. Prior case IDs no longer resolve. Commit keeps
+  cases open and refuses prior conflict evidence without case links.
+- Existing committed history stays immutable. The migration adds no
+  app write grants on quarantine tables and no worker update grant.
+- The guarded import profile includes the status tests and applies
+  migration 009 after 008. See the PR description for run results.
 
-## Remaining gates
-S2 resolution/escalation after BL-008 (AC-109), Python 3.14.10 reference
-verification, human review (two qualified reviewers, one module owner).
+## Follow-ups and gates
+
+The M03 roster read still uses a local SQL join. A module port is follow-up
+work. Reconciliation compares rows within the current batch. The PR31
+linkage model has no persisted normalized observation key/value comparison
+across batches. Close that part of BR-055/056 before claiming full coverage.
+
+Two qualified independent human reviews, including the responsible module
+owner, remain required. The inherited PR31 destination readers and
+assessment-context deployment verification remain activation gates.
