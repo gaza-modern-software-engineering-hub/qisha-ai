@@ -10,9 +10,9 @@ from typing import Callable
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
-    create_canonical_roster_access, create_postgres_account_state_handler,
+    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_audit_authority,
     create_postgres_coordination_authority, create_postgres_feedback_authority,
-    create_postgres_governance_handler, create_postgres_teach_results_handler,
+    create_postgres_governance_handler, create_postgres_teach_results_handler, postgres_request_context,
 )
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
@@ -21,7 +21,9 @@ from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
 from qisha.modules.m08.ports import create_postgres_feedback_command
 from qisha.modules.m09.ports import create_postgres_coordination_command
-from qisha.modules.m12.ports import append_postgres_event, local_audit_binding
+from qisha.modules.m12.ports import (
+    append_postgres_event, create_audit_http_app, create_postgres_audit_service, local_audit_binding,
+)
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -151,7 +153,7 @@ def _valid_factor(data):
             and isinstance(assertion, str) and 1 <= len(assertion) <= 4096)
 
 
-def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=None):
+def create_app(*, sessions, import_app=None, audit_app=None, allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
     A trusted optional limiter returns a positive Retry-After delay or None.
@@ -197,6 +199,10 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
                                        ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")])
         if route is None:
+            if audit_app is not None and (
+                    path in ("/api/v1/audit-events", "/api/v1/audit/chain-status")
+                    or path.startswith("/api/v1/audit-events/")):
+                return audit_app(env, start_response)
             if import_app is not None and (
                     path in ("/api/v1/import-batches", "/api/v1/quarantine-cases")
                     or path.startswith(("/api/v1/import-batches/", "/api/v1/quarantine-cases/"))
@@ -362,3 +368,27 @@ def serve(app, host="127.0.0.1", port=8000):
 
     with make_server(host, port, app) as server:
         server.serve_forever()
+
+
+def create_postgres_audit_profile(*, application_dsn, open_application,
+                                  session_policy, cursor_key, retry_after=None):
+    """Compose R24 reads with the current M01/M02/M03 PostgreSQL authority."""
+    checked = check_postgres_authority_binding(
+        open_application, application_dsn, "qisha_app",
+    )
+    authority = create_postgres_audit_authority(
+        staff_reader=create_postgres_staff_reader, record_event=append_postgres_event,
+    )
+    service = create_postgres_audit_service(
+        open_application=checked, authority=authority, cursor_key=cursor_key,
+    )
+
+    def resolve_proof(environ):
+        headers = {
+            key[5:].lower().replace("_", "-"): value
+            for key, value in environ.items() if key.startswith("HTTP_")
+        }
+        _, proof, _, _ = postgres_request_context(headers, session_policy)
+        return proof
+
+    return create_audit_http_app(service=service, resolve_principal=resolve_proof, retry_after=retry_after)
