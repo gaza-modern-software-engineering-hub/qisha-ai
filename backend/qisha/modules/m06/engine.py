@@ -79,6 +79,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
 
     exclusions = Counter()
     first_result = None
+    raw_pre = set()
     attempts = defaultdict(lambda: defaultdict(set))
     for obs in observations:
         member, occasion = obs.get("member"), obs.get("occasion")
@@ -90,16 +91,29 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
         if obs.get("score") is None:
             continue
         value = _exact(obs["score"], separator=obs.get("separator", "."))
+        kind = obs.get("value_kind")
+        if kind not in (None, "raw", "normalized"):
+            raise ValueError("invalid_value_kind")
+        if not raw_only and kind == "raw":
+            if occasion == "pre":
+                raw_pre.add(member)
+            else:
+                exclusions["EX-NO-BOUNDS"] += 1
+            continue
+        if raw_only and kind == "normalized":
+            exclusions["EX-PRE-INCOMPATIBLE" if occasion == "pre"
+                       else "EX-POST-VERSION-MISMATCH"] += 1
+            continue
         when, seq = obs.get("assessed_at"), obs.get("attempt_seq", 1)
         if ((when is not None and (not isinstance(when, datetime) or when.utcoffset() is None))
                 or type(seq) is not int or not 1 <= seq <= 2**31 - 1):
             raise ValueError("invalid_attempt")
         if when is not None and (first_result is None or when < first_result):
             first_result = when
-        if not raw_only and not low <= value <= high:
+        if not raw_only and not (0 <= value <= 100 if kind == "normalized" else low <= value <= high):
             exclusions["EX-INVALID-RANGE"] += 1
             continue
-        normalized = value if raw_only else 100 * (value - low) / (high - low)
+        normalized = value if raw_only or kind == "normalized" else 100 * (value - low) / (high - low)
         attempts[member, occasion][when, seq].add(normalized)
 
     if first_result is None or (policy_approved_at is not None
@@ -114,7 +128,9 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
             if (member, "post") not in attempts:
                 exclusions["EX-MISSING-POST"] += 1
             continue
-        if pre is not None:
+        if member in raw_pre:
+            exclusions["EX-PRE-INCOMPATIBLE"] += 1
+        elif pre is not None:
             pairs.append(post - pre)
         elif (member, "pre") not in attempts:
             exclusions["EX-MISSING-PRE"] += 1

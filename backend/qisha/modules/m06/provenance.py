@@ -11,6 +11,7 @@ from uuid import uuid4
 from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
 from .engine import compute
+from .engine_v1 import compute as compute_v1
 from .projection import project_metrics
 
 _INPUTS = {
@@ -19,7 +20,8 @@ _INPUTS = {
 }
 _BINDINGS = {"source", "scope", "versions"}
 # A semantic engine change requires a new version and a retained handler to replay this one.
-_ENGINE_VERSION = "S1-BL-026/1"
+_ENGINE_VERSION = "S1-BL-026/2"
+_ENGINE_HANDLERS = {"S1-BL-026/1": compute_v1, _ENGINE_VERSION: compute}
 _REQUIRED_INPUTS = _BINDINGS | {"eligible", "observations"}
 _DEFINITIONS = {"skills", "skill-maps", "instruments", "targets", "attempt-policies"}
 _STATES = {"current", "stale", "superseded"}
@@ -94,7 +96,7 @@ def _manifest(snapshot):
         raise ValueError("snapshot_inputs_required")
     if set(snapshot) - _INPUTS - _BINDINGS - {"engine_version"}:
         raise ValueError("unknown_snapshot_input")
-    if snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION:
+    if snapshot.get("engine_version", _ENGINE_VERSION) not in _ENGINE_HANDLERS:
         raise ValueError("engine_version_unavailable")
     scope, source, versions = (snapshot[key] for key in ("scope", "source", "versions"))
     if roster_scope_key(scope) is None:
@@ -127,7 +129,7 @@ def _manifest(snapshot):
         raise ValueError("invalid_applicability")
     return _payload({
         **snapshot,
-        "engine_version": _ENGINE_VERSION,
+        "engine_version": snapshot.get("engine_version", _ENGINE_VERSION),
         "eligible": sorted(eligible),
         "observations": sorted(observations, key=_payload),
     })
@@ -140,7 +142,8 @@ def manifest_digest(snapshot):
 
 def _calculate(snapshot_payload):
     snapshot = _decode(json.loads(snapshot_payload))
-    return compute(**{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
+    return _ENGINE_HANDLERS[snapshot["engine_version"]](
+        **{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
 
 
 @dataclass(frozen=True, slots=True)
