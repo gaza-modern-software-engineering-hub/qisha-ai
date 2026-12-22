@@ -23,6 +23,16 @@ _ROLES = {"OrgAdmin", "TrainingManager", "Trainer", "MEOfficer",
           "ExpertApprover"}
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _SHA = re.compile(r"[0-9a-fA-F]{64}\Z")
+# AC-274/NFR-021: secret-shaped values must not appear in report
+# projections or rendered exports.  The pattern lives in m11
+# because module boundaries forbid importing m14's scanner here;
+# matched values are never echoed in errors or audit events.
+SECRET_PATTERN = re.compile(
+    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|"
+    r"token\s*[:=]|bearer\s|-----BEGIN|eyJ[A-Za-z0-9_-]{8,}\.|"
+    r"AKIA[0-9A-Z]{16}|(?:postgres|mysql)://[^\s]+:[^\s]+@|"
+    r"ghp_[A-Za-z0-9]{20,}|authorization:\s*basic\s|"
+    r"private[_-]?key\s*[:=])")
 _EXCLUSIONS = {
     "EX-AMBIGUOUS-DECIMAL", "EX-APPLICABILITY-INVALID",
     "EX-APPLICABILITY-MISSING", "EX-ATTEMPT-TIE-SUSPENDED",
@@ -50,6 +60,17 @@ def _text(value):
 def _safe(value):
     return _text(value) and _SAFE.fullmatch(value) \
         and not _SHA.fullmatch(value)
+
+
+def contains_secret(value):
+    if isinstance(value, str):
+        return bool(SECRET_PATTERN.search(value))
+    if isinstance(value, dict):
+        return any(contains_secret(key) or contains_secret(item)
+                   for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_secret(item) for item in value)
+    return False
 
 
 def _valid_key(key):
@@ -318,6 +339,8 @@ class ReportService:
                 candidate["decision_traces"] = traces
         elif source.get("decision_traces"):
             raise ReportError(422, "validation_failed")
+        if contains_secret(candidate):
+            raise ReportError(422, "validation_failed")
         return candidate
 
     def create(self, principal, request, *, idempotency_key=None):
@@ -461,6 +484,8 @@ class ReportService:
         projection = copy.deepcopy(record["projection"])
         if principal["role"] == "OrgAdmin":
             projection.pop("decision_traces", None)
+        if contains_secret(projection):
+            return None
         if projection.get("state") == "withheld":
             if principal["user_id"] == record.get("creator_id"):
                 return projection
@@ -546,7 +571,8 @@ class ReportService:
         principal = self._principal(principal)
         if principal["role"] != "MEOfficer":
             raise ReportError(403, "forbidden")
-        if not _safe(run_id) or not _text(idempotency_key):
+        if not _safe(run_id) or contains_secret(run_id) \
+                or not _text(idempotency_key):
             raise ReportError(422, "validation_failed")
         idem = (principal["tenant_id"], principal["user_id"],
                 idempotency_key)

@@ -219,10 +219,10 @@ class RtmVerificationTests(unittest.TestCase):
                     if r["status"] == "verified_local"}
         blocked = {r["nfr"] for r in rows
                    if r["status"] == "blocked_institutional"}
-        self.assertEqual(verified, {"NFR-026"})
+        self.assertEqual(verified, {"NFR-021", "NFR-026"})
         partial = {r["nfr"] for r in rows
                    if r["status"] == "partial_local"}
-        self.assertEqual(partial, {"NFR-021", "NFR-027"})
+        self.assertEqual(partial, {"NFR-027"})
         self.assertEqual(blocked, {"NFR-020", "NFR-025", "NFR-028",
                                    "NFR-029", "NFR-031", "NFR-032",
                                    "NFR-033", "NFR-034"})

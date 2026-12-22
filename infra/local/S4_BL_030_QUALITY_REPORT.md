@@ -21,9 +21,11 @@ hosting and pilot remain BLOCKED pending institutional authorization
   calculation-result surface failure case is untested.
 - AC-231: L3 gate refuses without a complete GOV-07 record and
   remains closed in this release even with one.
-- NFR-021 (partial): formula neutralization runs in the export
-  renderer; `scan_output` secret scan has no production caller
-  yet, so secret-in-logs is unproven end to end.
+- NFR-021 / AC-274: formula neutralization and a secret-pattern
+  scan run at the m11 report/export boundary; a secret-shaped
+  projection or label fails closed, and the export denial audit
+  never echoes the matched value.
+  Evidence: tests/test_s4_batch2_verification.py.
 - Migration 030 `core.job` forced tenant RLS, SELECT-only app role,
   state/attempt/error guards, unique idempotency grain.
 - API-I-04, API-RT-04 and API-RP-04 were delivered in earlier cards
@@ -34,7 +36,7 @@ hosting and pilot remain BLOCKED pending institutional authorization
 | NFR | Status | Basis |
 | --- | --- | --- |
 | NFR-020 | BLOCKED institutional | L3 encryption evidence before L3 gate |
-| NFR-021 | Partial local | Formula verified in export; scan_output no production caller, AC-274 |
+| NFR-021 | Verified local | Formula + secret scan at report/export boundary, AC-274 |
 | NFR-026 | Verified local | Job/import atomicity, AC-275 |
 | NFR-027 | Partial local | Job unavailable+reason; calc-result surface untested, AC-276 |
 | NFR-028 | BLOCKED institutional | Restore drill on staging, AC-259 |

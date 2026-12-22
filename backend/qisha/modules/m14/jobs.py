@@ -299,7 +299,7 @@ def scan_output(text):
 # Per-NFR readiness: local evidence vs institutional blockers.
 READINESS = (
     ("NFR-020", "blocked_institutional", "AC-231 L3 gate closed"),
-    ("NFR-021", "partial_local", "AC-274 formula verified in export renderer; scan_output has no production caller, secret-in-logs unproven"),
+    ("NFR-021", "verified_local", "AC-274 formula neutralization and secret-pattern scan at m11 report/export boundary; denial audit carries no matched value"),
     ("NFR-026", "verified_local", "AC-275 job/import atomicity"),
     ("NFR-027", "partial_local", "AC-276 job failure unavailable+reason; calculation-result surface failure untested"),
     ("NFR-028", "blocked_institutional", "AC-259 restore drill"),

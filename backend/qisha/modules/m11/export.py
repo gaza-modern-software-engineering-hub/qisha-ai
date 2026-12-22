@@ -43,7 +43,7 @@ import uuid
 from datetime import datetime, timezone
 from fractions import Fraction
 
-from .report import ReportError, _EXCLUSIONS, _SAFE
+from .report import ReportError, SECRET_PATTERN, _EXCLUSIONS, _SAFE
 
 
 _DENOMINATORS = ("E", "K", "V", "A")
@@ -77,6 +77,8 @@ _DISPLAY = re.compile(r"[0-9]+\.[0-9]{2}\Z")
 _EXACT = re.compile(r"[0-9]+(/[0-9]+)?\Z")
 _MAX_LOADED = 5000
 _MAX_LISTED = 200
+# AC-274/NFR-021: rendered output is scanned at the export
+# boundary with the shared m11 secret pattern and fails closed.
 
 
 def _leading_ignorable(char):
@@ -392,7 +394,7 @@ def render_csv(projection):
         "display_text", "label")
     if projection["state"] == "withheld":
         row("report", "", "withheld", "", "", "", "", "")
-        return buffer.getvalue().encode("utf-8")
+        return _release(buffer)
 
     context = projection["context"]
     labels = projection["labels"]
@@ -460,7 +462,14 @@ def render_csv(projection):
             if field in trace:
                 row("decision_traces", trace["draft_id"],
                     trace["state"], field, trace[field], "", "", "")
-    return buffer.getvalue().encode("utf-8")
+    return _release(buffer)
+
+
+def _release(buffer):
+    text = buffer.getvalue()
+    if SECRET_PATTERN.search(text):
+        _fail()
+    return text.encode("utf-8")
 
 
 def _parse_moment(value):

@@ -111,9 +111,21 @@ contracts are not in the supplied sources. Implementing it needs
 the contract owner to supply those contracts or decide the
 reviewer ETag retrieval flow; substituting the roster-version
 ETag or inventing a route would break the sealed contract.
-NFR-001..036: 1 verified_local (NFR-026), 2 partial_local
-(NFR-021 scan_output has no production caller; NFR-027
-calculation-result failure surface untested), 8
-blocked_institutional, 25 not_run.
+Batch 2 verify-first follow-up: AC-210 TR-001 collision returns
+only the scoped institution on trainees/records prefix surfaces
+(no new search endpoint), proved on disposable PostgreSQL 18.7
+as qisha_app through real Store.trainees SQL/RLS with
+L2-PSEUDO-TR-001 (roster schema prefix) 1/1 PASS; AC-228
+identity-bearing feedback without verified external-redaction
+evidence is rejected before the body is read, zero writes,
+original absent from response/write ports/policy events; AC-248
+machine-tag file and API-F-03 provenance keys rejected, no label
+created, no tag-import function added; AC-274 secret-shaped
+report projection and export label fail closed at the m11
+report/export boundary, no matched value in error/denial audit.
+Interim count after Batch 2: 47 VERIFIED, 1 IMPLEMENTATION_MISSING
+(AC-005 only). Evidence: tests/test_s4_batch2_verification.py.
+NFR-001..036: 2 verified_local (NFR-021, NFR-026), 1
+partial_local (NFR-027), 8 blocked_institutional, 25 not_run.
 
 Evidence: BL-032 focused 7/7 preliminary Python 3.12.3.
