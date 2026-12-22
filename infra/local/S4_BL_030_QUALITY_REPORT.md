@@ -13,7 +13,9 @@ hosting and pilot remain BLOCKED pending institutional authorization
   fencing, heartbeat, expired-lease reaper, bounded retries to
   `dead`, poison failure without retry, reauthorization before
   execution with `authorization_lost` cancellation, audit failure
-  fails the operation with 503 and no state change.
+  fails the operation with 503 and no state change. Job state is
+  in-memory until the binder persists core.job in the same
+  transaction; restart loses it until then (binder obligation).
 - NFR-027: failed/dead/cancelled jobs project
   `result.state=unavailable` with a reason code; no stale value is
   presented as current.
@@ -53,3 +55,7 @@ audit, or touching non-L2 data stops immediately.
 Recovery lifecycle and account-review states as text plus indicator,
 safe failure presentation without values, no restore/backup trigger
 control, no performance or SLA claim in UI copy.
+
+Evidence: focused incl. actual HTTP 5/5, disposable PostgreSQL
+18.7 1/1 as non-owner qisha_app (cluster cleaned), regression
+recorded in the PR body. Preliminary Python 3.12.3.

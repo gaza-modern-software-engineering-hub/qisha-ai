@@ -231,6 +231,8 @@ def create_assessment_profile(*, assessment, survey=None, resolve_principal,
 
 def create_jobs_profile(*, service, resolve_principal):
     """Compose API-M-10 from complete bindings."""
-    if service is None or not callable(resolve_principal):
+    if service is None or not callable(resolve_principal) \
+            or getattr(service, "permit", None) is None \
+            or getattr(service, "record_event", None) is None:
         raise ValueError("jobs_bindings_required")
     return create_jobs_app(service, resolve_principal=resolve_principal)

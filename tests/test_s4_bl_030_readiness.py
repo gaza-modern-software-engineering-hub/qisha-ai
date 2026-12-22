@@ -15,7 +15,7 @@ P = {"user_id": "me-1", "tenant_id": "tenant-a", "role": "MEOfficer"}
 class ReadinessTests(unittest.TestCase):
     def service(self, **kw):
         events = []
-        svc = JobService(record_event=events.append, **kw)
+        svc = JobService(record_event=events.append, permit=lambda *a: True, **kw)
         svc.enqueue(P, job_id="job-1", job_type="calc.run",
                     resource_ref="run-1", idempotency_key="k-1")
         return svc, events
@@ -23,15 +23,17 @@ class ReadinessTests(unittest.TestCase):
     def test_lease_failure_unavailable_and_reaper(self):
         now = [1000.0]
         svc, _ = self.service(clock=lambda: now[0])
-        svc.lease("job-1", worker_id="w-1", ttl=10,
-                  reauthorize=lambda job: True)
+        leased = svc.lease("job-1", worker_id="w-1", ttl=10,
+                           reauthorize=lambda job: True)
         with self.assertRaises(JobError):  # lease fence
             svc.complete("job-1", worker_id="w-2")
         now[0] += 11
         self.assertEqual(svc.reap_expired(), ["job-1"])
-        svc.lease("job-1", worker_id="w-1", reauthorize=lambda j: True)
+        leased = svc.lease("job-1", worker_id="w-1",
+                           reauthorize=lambda j: True)
         view = svc.fail("job-1", worker_id="w-1",
-                        error_code="calc_failed", retryable=False)
+                        error_code="calc_failed", retryable=False,
+                        lease_epoch=leased["lease_epoch"])
         self.assertEqual(view["state"], "failed")
         self.assertEqual(view["result"]["state"], "unavailable")
         self.assertEqual(view["result"]["reason_code"], "calc_failed")
@@ -59,6 +61,29 @@ class ReadinessTests(unittest.TestCase):
         matrix = {r["nfr"]: r["status"] for r in readiness_matrix()}
         self.assertEqual(matrix["NFR-028"], "blocked_institutional")
         self.assertEqual(matrix["NFR-027"], "verified_local")
+
+    def test_heartbeat_ttl_and_dead_and_audit_failure(self):
+        svc, events = self.service()
+        leased = svc.lease("job-1", worker_id="w-1",
+                           reauthorize=lambda j: True)
+        for bad in (-1, True, "x"):
+            with self.assertRaises(JobError):
+                svc.heartbeat("job-1", worker_id="w-1", ttl=bad,
+                              lease_epoch=leased["lease_epoch"])
+        view = svc.fail("job-1", worker_id="w-1",
+                        error_code="boom",
+                        lease_epoch=leased["lease_epoch"])
+        self.assertEqual(view["state"], "ready")
+        def deny(event):
+            raise RuntimeError("audit down")
+        svc2 = JobService(record_event=deny, permit=lambda *a: True)
+        with self.assertRaises(JobError) as ctx:
+            svc2.enqueue(P, job_id="j", job_type="t",
+                         resource_ref="r", idempotency_key="k")
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn('"=2+2', scan_output('"=2+2"'))
+        with self.assertRaises(JobError):
+            scan_output("token=abc123")
 
     def test_http_job_status(self):
         svc, _ = self.service()

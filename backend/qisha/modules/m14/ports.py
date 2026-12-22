@@ -66,3 +66,18 @@ def create_jobs_app(service, **bindings):
     from .jobs_http import create_jobs_app as _create
 
     return _create(service, **bindings)
+
+
+def readiness_matrix():
+    from .jobs import readiness_matrix as _matrix
+    return _matrix()
+
+
+def acceptance_matrix():
+    from .verification import acceptance_matrix as _matrix
+    return _matrix()
+
+
+def owner_gate(matrix, **bindings):
+    from .verification import owner_gate as _gate
+    return _gate(matrix, **bindings)

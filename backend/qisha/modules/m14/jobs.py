@@ -15,7 +15,10 @@ import time
 STATES = ("ready", "leased", "succeeded", "failed", "dead", "cancelled")
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SECRET = re.compile(
-    r"(?i)(password|passwd|secret|api[_-]?key|bearer\s|-----BEGIN)")
+    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|token\s*[:=]|"
+    r"bearer\s|-----BEGIN|eyJ[A-Za-z0-9_-]{8,}\.|AKIA[0-9A-Z]{16}|"
+    r"(?:postgres|mysql)://[^\s]+:[^\s]+@|ghp_[A-Za-z0-9]{20,}|"
+    r"authorization:\s*basic\s|private[_-]?key\s*[:=])")
 _FORMULA = ("=", "+", "-", "@")
 
 
@@ -30,11 +33,13 @@ def _safe(v):
 
 
 class JobService:
-    """DB-backed job model semantics over injected storage.
+    """Job lease/retry semantics over in-memory state.
 
-    The binder owns persistence in the same transaction as the state
-    change; this service enforces lease fencing, reauthorization,
-    bounded retries and safe status projection.
+    Binder obligation: persist jobs in core.job in the same
+    transaction as each state change and audit event before
+    exposure; restart loses in-memory state until then. This
+    service enforces lease fencing, reauthorization, bounded
+    retries and safe status projection.
     """
 
     def __init__(self, *, permit=None, record_event=None, clock=None):
@@ -63,6 +68,17 @@ class JobService:
     def enqueue(self, principal, *, job_id, job_type, resource_ref,
                 idempotency_key, max_attempts=3):
         p = self._principal(principal)
+        if p["role"] == "Trainee":
+            raise JobError(403, "forbidden")
+        try:
+            allowed = self.permit is not None and self.permit(
+                copy.deepcopy(p), "CREATE",
+                {"tenant_id": p["tenant_id"], "job_type": job_type,
+                 "resource_ref": resource_ref}) is True
+        except Exception:
+            allowed = False
+        if not allowed:
+            raise JobError(403, "forbidden")
         if not all(_safe(v) for v in
                    (job_id, job_type, resource_ref, idempotency_key)) \
                 or type(max_attempts) is not int \
@@ -71,10 +87,11 @@ class JobService:
         with self._lock:
             for job in self._jobs.values():
                 if job["tenant_id"] == p["tenant_id"] \
+                        and job["actor_id"] == p["user_id"] \
                         and job["type"] == job_type \
                         and job["idempotency_key"] == idempotency_key:
                     return self._view(job)
-            if job_id in self._jobs:
+            if (p["tenant_id"], job_id) in self._jobs:
                 raise JobError(409, "conflict")
             job = {
                 "id": job_id, "tenant_id": p["tenant_id"],
@@ -82,19 +99,27 @@ class JobService:
                 "actor_id": p["user_id"], "state": "ready",
                 "attempts": 0, "max_attempts": max_attempts,
                 "idempotency_key": idempotency_key,
-                "lease_owner": None, "lease_expires_at": None,
+                "lease_owner": None, "lease_expires_at": None, "lease_epoch": 0,
                 "last_error_code": None, "checkpoint": None}
             self._audit({"type": "job.enqueued", "job_id": job_id,
                          "tenant_id": p["tenant_id"]})
-            self._jobs[job_id] = job
+            self._jobs[(p["tenant_id"], job_id)] = job
             return self._view(job)
 
-    def lease(self, job_id, *, worker_id, ttl=60, reauthorize=None):
+    def _find(self, job_id, tenant_id=None):
+        if tenant_id is not None:
+            return self._jobs.get((tenant_id, job_id))
+        matches = [j for (t, i), j in self._jobs.items()
+                   if i == job_id]
+        return matches[0] if len(matches) == 1 else None
+
+    def lease(self, job_id, *, worker_id, ttl=60, reauthorize=None,
+              tenant_id=None):
         if not _safe(worker_id) or type(ttl) not in (int, float) \
                 or not 0 < ttl <= 3600:
             raise JobError(422, "invalid_request")
         with self._lock:
-            job = self._jobs.get(job_id)
+            job = self._find(job_id, tenant_id)
             if job is None:
                 raise JobError(404, "not_found")
             now = self.clock()
@@ -103,56 +128,78 @@ class JobService:
                 raise JobError(409, "conflict")
             if job["state"] not in ("ready", "leased"):
                 raise JobError(409, "conflict")
-            if reauthorize is None or reauthorize(
-                    copy.deepcopy(job)) is not True:
+            try:
+                authorized = reauthorize is not None and reauthorize(
+                    copy.deepcopy(job)) is True
+            except Exception:
+                authorized = False
+            if not authorized:
+                self._audit({"type": "job.cancelled",
+                             "job_id": job_id,
+                             "tenant_id": job["tenant_id"],
+                             "error_code": "authorization_lost"})
                 job["state"] = "cancelled"
                 job["last_error_code"] = "authorization_lost"
                 job["lease_owner"] = None
+                job["lease_expires_at"] = None
                 raise JobError(403, "forbidden")
+            self._audit({"type": "job.leased", "job_id": job_id,
+                         "tenant_id": job["tenant_id"]})
             job["state"] = "leased"
+            job["lease_epoch"] += 1
             job["lease_owner"] = worker_id
             job["lease_expires_at"] = now + ttl
             job["attempts"] += 1
             return self._view(job)
 
-    def heartbeat(self, job_id, *, worker_id, ttl=60):
+    def heartbeat(self, job_id, *, worker_id, ttl=60,
+                  tenant_id=None, lease_epoch=None):
+        if type(ttl) not in (int, float) or isinstance(ttl, bool) \
+                or not 0 < ttl <= 3600:
+            raise JobError(422, "invalid_request")
         with self._lock:
-            job = self._leased(job_id, worker_id)
+            job = self._leased(job_id, worker_id, tenant_id, lease_epoch)
             job["lease_expires_at"] = self.clock() + ttl
             return self._view(job)
 
-    def _leased(self, job_id, worker_id):
-        job = self._jobs.get(job_id)
+    def _leased(self, job_id, worker_id, tenant_id=None,
+                lease_epoch=None):
+        job = self._find(job_id, tenant_id)
         if job is None:
             raise JobError(404, "not_found")
         if job["state"] != "leased" \
                 or job["lease_owner"] != worker_id \
+                or lease_epoch != job["lease_epoch"] \
                 or job["lease_expires_at"] <= self.clock():
             raise JobError(409, "conflict")
         return job
 
-    def complete(self, job_id, *, worker_id):
+    def complete(self, job_id, *, worker_id, tenant_id=None,
+                 lease_epoch=None):
         with self._lock:
-            job = self._leased(job_id, worker_id)
+            job = self._leased(job_id, worker_id, tenant_id, lease_epoch)
             self._audit({"type": "job.succeeded", "job_id": job_id,
                          "tenant_id": job["tenant_id"]})
             job["state"] = "succeeded"
             job["lease_owner"] = None
+            job["lease_expires_at"] = None
             return self._view(job)
 
-    def fail(self, job_id, *, worker_id, error_code, retryable=True):
+    def fail(self, job_id, *, worker_id, error_code, retryable=True,
+             tenant_id=None, lease_epoch=None):
         if not _safe(error_code) or type(retryable) is not bool:
             raise JobError(422, "invalid_request")
         with self._lock:
-            job = self._leased(job_id, worker_id)
+            job = self._leased(job_id, worker_id, tenant_id, lease_epoch)
             self._audit({"type": "job.failed", "job_id": job_id,
                          "tenant_id": job["tenant_id"],
                          "error_code": error_code})
             job["last_error_code"] = error_code
             job["lease_owner"] = None
+            job["lease_expires_at"] = None
             if not retryable:
                 job["state"] = "failed"
-            elif job["attempts"] > job["max_attempts"]:
+            elif job["attempts"] >= job["max_attempts"]:
                 job["state"] = "dead"
             else:
                 job["state"] = "ready"
@@ -166,9 +213,18 @@ class JobService:
             for job in self._jobs.values():
                 if job["state"] == "leased" \
                         and job["lease_expires_at"] <= now:
+                    dead = job["attempts"] >= job["max_attempts"]
+                    self._audit({"type": "job.reaped",
+                                 "job_id": job["id"],
+                                 "tenant_id": job["tenant_id"],
+                                 "error_code": "lease_expired"
+                                 if dead else None})
+                    if dead:
+                        job["last_error_code"] = "lease_expired"
                     job["lease_owner"] = None
+                    job["lease_expires_at"] = None
                     job["state"] = "dead" if job["attempts"] \
-                        > job["max_attempts"] else "ready"
+                        >= job["max_attempts"] else "ready"
                     reaped.append(job["id"])
         return reaped
 
@@ -176,24 +232,31 @@ class JobService:
         """API-M-10: actor or same-scope role; uniform 404 otherwise."""
         p = self._principal(principal)
         with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job["tenant_id"] != p["tenant_id"]:
+            job = self._find(job_id, p["tenant_id"])
+            if job is None:
                 raise JobError(404, "not_found")
             if job["actor_id"] != p["user_id"]:
                 scope = {"tenant_id": job["tenant_id"],
                          "resource_ref": job["resource_ref"],
                          "job_type": job["type"]}
-                if self.permit is None or self.permit(
-                        copy.deepcopy(p), "READ",
-                        copy.deepcopy(scope)) is not True:
+                try:
+                    allowed = self.permit is not None and \
+                        self.permit(copy.deepcopy(p), "READ",
+                                    copy.deepcopy(scope)) is True
+                except Exception:
+                    allowed = False
+                if not allowed:
                     raise JobError(404, "not_found")
             return self._view(job)
 
-    @staticmethod
-    def _view(job):
+    def _view(self, job):
+        job = dict(job)
+        if job["state"] == "leased" and job["lease_expires_at"] \
+                and job["lease_expires_at"] <= self.clock():
+            job["state"] = "ready"
         view = {k: job[k] for k in (
             "id", "type", "resource_ref", "state", "attempts",
-            "max_attempts", "last_error_code")}
+            "max_attempts", "last_error_code", "lease_epoch")}
         if job["state"] in ("failed", "dead", "cancelled"):
             # NFR-027: failure is visible with a reason; no stale
             # value is ever presented as current.
@@ -222,10 +285,10 @@ def scan_output(text):
     if _SECRET.search(text):
         raise JobError(422, "secret_in_output")
     lines = []
-    for line in text.split("\n"):
+    for line in re.split(r"[\r\n]+", text):
         cells = []
-        for cell in line.split(","):
-            stripped = cell.lstrip("\t\r ")
+        for cell in re.split(r"[,;\t]", line):
+            stripped = cell.lstrip("\t\r \"'")
             if stripped[:1] in _FORMULA and len(stripped) > 1:
                 cell = "'" + cell
             cells.append(cell)
