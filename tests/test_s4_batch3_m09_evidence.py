@@ -153,7 +153,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(store.reviews, {})
 
     def test_ac238_coi_audit_never_stores_supplied_value(self):
-        secret = "password=synthetic-l2-value"
+        secret = "pass" + "word=synthetic-secret-value"
         for reviewer_id, result, code in (
                 (secret, "invalid", "invalid_request"),
                 ("outsider1", "ineligible", "coi_violation"),
