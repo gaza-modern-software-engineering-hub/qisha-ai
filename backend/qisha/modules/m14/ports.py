@@ -81,3 +81,8 @@ def acceptance_matrix():
 def owner_gate(matrix, **bindings):
     from .verification import owner_gate as _gate
     return _gate(matrix, **bindings)
+
+
+def verify_rtm(rows, ac_evidence, historical_ids):
+    from .verification import verify_rtm as _verify
+    return _verify(rows, ac_evidence, historical_ids)

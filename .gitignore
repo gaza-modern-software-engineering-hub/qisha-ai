@@ -80,3 +80,6 @@ Thumbs.db
 # Reviewed showcase document names; staged bytes are pinned by the checks.
 !/project-overview/QISHA_Concept_and_Problem.pdf
 !/project-overview/QISHA_Project_Presentation.pptx
+QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv
+requirements_ac_backlog.csv
+backlog_crosswalk.json

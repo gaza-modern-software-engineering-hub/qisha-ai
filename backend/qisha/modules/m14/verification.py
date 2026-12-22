@@ -8,6 +8,7 @@ deployment, or performance value is authorized here.
 """
 import copy
 import json
+import re
 
 STATUSES = ("verified_local", "windows_verified", "blocked",
             "not_run", "historical_reference", "owner_decision")
@@ -129,3 +130,110 @@ def owner_gate(matrix, *, reviewer, author, lock_present):
             "s5_authorized": False,
             "open_items": blocked,
             "matrix": copy.deepcopy(matrix)}
+
+
+# --- Detailed RTM / AC verification (S4-BL-032 completion) ---
+# The approved source matrix (368 rows: 156 FR/NFR + 180 AC + 32 BL)
+# is a private design record and is never stored in Git. This verifier
+# runs against rows supplied by the holder of that source; without the
+# source it reports BLOCKED instead of claiming completion.
+RTM_EXPECTED = {"requirement": 156, "ac": 180, "backlog": 32}
+RTM_TOTAL = 368
+HISTORICAL_EXPECTED = 19
+AC_STATUSES = ("verified", "blocked", "not_run", "owner_decision")
+SOURCE_FILES = (
+    "QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv",
+    "requirements_ac_backlog.csv",
+    "verification/backlog_crosswalk.json",
+)
+
+
+def verify_rtm(rows, ac_evidence, historical_ids):
+    """Verify completeness/uniqueness and per-AC evidence.
+
+    rows: iterable of {"id", "kind"} with kind in RTM_EXPECTED.
+    ac_evidence: {ac_id: {"status", "evidence", "reason"}} covering
+    exactly the AC ids in rows. A verified AC needs a per-AC evidence
+    reference; card-suite success alone is refused. Blocked/not-run
+    need a reason. historical_ids: exactly 19 ids kept separate and
+    never counted as live evidence.
+    """
+    if rows is None:
+        return {"status": "blocked", "reason": "source_unavailable",
+                "required_files": list(SOURCE_FILES),
+                "rtm_rows": 0, "ac_rows": 0, "historical": 0}
+    if not isinstance(rows, (list, tuple)):
+        raise VerificationError(422, "rtm_rows_invalid")
+    rows = list(rows)
+    if len(rows) != RTM_TOTAL:
+        raise VerificationError(422, "rtm_row_count")
+    ids = [r.get("id") if isinstance(r, dict) else None for r in rows]
+    if any(not isinstance(i, str) or not i.strip() for i in ids):
+        raise VerificationError(422, "rtm_id_invalid")
+    norm = [i.strip().upper() for i in ids]
+    if len(set(norm)) != len(norm):
+        raise VerificationError(422, "rtm_duplicate_id")
+    for r, nid in zip(rows, norm):
+        prefix = nid.split("-", 1)[0]
+        if r.get("kind") == "ac" and prefix != "AC":
+            raise VerificationError(422, "rtm_kind_prefix")
+        if r.get("kind") == "backlog" and prefix not in ("BL", "S1", "S2", "S3", "S4", "S5"):
+            raise VerificationError(422, "rtm_kind_prefix")
+        if r.get("kind") == "requirement" and prefix not in ("FR", "NFR"):
+            raise VerificationError(422, "rtm_kind_prefix")
+    kinds = {}
+    for r in rows:
+        kinds[r.get("kind")] = kinds.get(r.get("kind"), 0) + 1
+    if kinds != RTM_EXPECTED:
+        raise VerificationError(422, "rtm_kind_counts")
+    ac_ids = {r["id"] for r in rows if r["kind"] == "ac"}
+    if not isinstance(ac_evidence, dict) \
+            or set(ac_evidence) != ac_ids:
+        raise VerificationError(422, "ac_evidence_incomplete")
+    if not isinstance(historical_ids, (list, tuple)):
+        raise VerificationError(422, "historical_invalid")
+    hist = list(historical_ids)
+    if any(not isinstance(h, str) or not h.strip() for h in hist):
+        raise VerificationError(422, "historical_invalid")
+    hist_norm = [h.strip().upper() for h in hist]
+    if len(hist) != HISTORICAL_EXPECTED \
+            or len(set(hist_norm)) != len(hist_norm) \
+            or set(hist_norm) & set(norm):
+        raise VerificationError(422, "historical_count")
+    counts = {s: 0 for s in AC_STATUSES}
+    seen_evidence = set()
+    for ac_id, entry in ac_evidence.items():
+        if not isinstance(entry, dict) \
+                or entry.get("status") not in AC_STATUSES:
+            raise VerificationError(422, "ac_status_invalid")
+        counts[entry["status"]] += 1
+        if entry["status"] == "verified":
+            ev = entry.get("evidence")
+            # Structured per-AC evidence naming the AC itself;
+            # card-suite or generic references are refused, and one
+            # evidence reference cannot prove two ACs.
+            if not isinstance(ev, str) \
+                    or not ev.strip().lower().startswith(
+                        ("test:", "evidence:", "report:")) \
+                    or not re.search(
+                        r"(?<![A-Z0-9-])"
+                        + re.escape(ac_id.strip().upper())
+                        + r"(?![A-Z0-9-])", ev.upper()):
+                raise VerificationError(422, "ac_evidence_required")
+            canon = re.sub(r"[^a-z0-9]+", " ",
+                           ev.lower()).strip()
+            if canon in seen_evidence:
+                raise VerificationError(422, "ac_evidence_duplicate")
+            seen_evidence.add(canon)
+        elif not isinstance(entry.get("reason"), str) \
+                or not entry["reason"].strip():
+            raise VerificationError(422, "ac_reason_required")
+    # Shape/evidence consistency only: binding to the approved
+    # source requires its canonical digest held outside Git, so the
+    # verdict is shape_ok/incomplete, never source-verified.
+    complete = counts["verified"] == len(ac_ids)
+    return {"status": "shape_ok" if complete else "incomplete",
+            "source_bound": False, "rtm_rows": len(rows),
+            "ac_rows": len(ac_ids), "historical": len(hist),
+            "ac_counts": counts,
+            "live_historical": len(set(hist_norm) & set(norm))}

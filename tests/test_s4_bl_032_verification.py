@@ -47,5 +47,88 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("restore_drill", gate["open_items"])
 
 
+
+
+class RtmVerificationTests(unittest.TestCase):
+    def _fixture(self):
+        rows = ([{"id": "FR-%03d" % i, "kind": "requirement"}
+                 for i in range(120)]
+                + [{"id": "NFR-%03d" % i, "kind": "requirement"}
+                   for i in range(36)]
+                + [{"id": "AC-%03d" % i, "kind": "ac"}
+                   for i in range(180)]
+                + [{"id": "BL-%03d" % i, "kind": "backlog"}
+                   for i in range(32)])
+        evidence = {"AC-%03d" % i: {
+            "status": "verified", "evidence": "test:AC-%03d" % i}
+            for i in range(180)}
+        historical = ["HIST-%02d" % i for i in range(19)]
+        return rows, evidence, historical
+
+    def test_complete_rtm_and_source_blocked(self):
+        from qisha.modules.m14.verification import verify_rtm
+        rows, evidence, historical = self._fixture()
+        result = verify_rtm(rows, evidence, historical)
+        self.assertEqual(result["rtm_rows"], 368)
+        self.assertEqual(result["ac_counts"]["verified"], 180)
+        blocked = verify_rtm(None, None, None)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertTrue(any("Traceability_Matrix" in f
+                            for f in blocked["required_files"]))
+
+    def test_missing_duplicate_and_unevidenced_refused(self):
+        from qisha.modules.m14.verification import verify_rtm
+        rows, evidence, historical = self._fixture()
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows[:-1], evidence, historical)
+        dup = rows[:-1] + [dict(rows[0])]
+        with self.assertRaises(VerificationError):
+            verify_rtm(dup, evidence, historical)
+        missing = dict(evidence); del missing["AC-000"]
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, missing, historical)
+        card_only = dict(evidence)
+        card_only["AC-000"] = {"status": "verified",
+                               "evidence": "card:BL-011 suite"}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, card_only, historical)
+        no_reason = dict(evidence)
+        no_reason["AC-000"] = {"status": "blocked"}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, no_reason, historical)
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, evidence, historical[:-1])
+        shared = dict(evidence)
+        shared["AC-000"] = {"status": "verified",
+                            "evidence": "test:shared AC-000 AC-001"}
+        shared["AC-001"] = {"status": "verified",
+                            "evidence": "test:shared  AC-000 AC-001."}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, shared, historical)
+        substring = dict(evidence)
+        substring["AC-001"] = {"status": "verified",
+                               "evidence": "test:AC-0010"}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, substring, historical)
+
+    def test_nfr_matrix_complete_001_036(self):
+        from qisha.modules.m14.jobs import readiness_matrix
+        rows = readiness_matrix()
+        self.assertEqual([r["nfr"] for r in rows],
+                         ["NFR-%03d" % i for i in range(1, 37)])
+        self.assertTrue(all(r["evidence"] for r in rows))
+        verified = {r["nfr"] for r in rows
+                    if r["status"] == "verified_local"}
+        blocked = {r["nfr"] for r in rows
+                   if r["status"] == "blocked_institutional"}
+        self.assertEqual(verified,
+                         {"NFR-021", "NFR-026", "NFR-027"})
+        self.assertEqual(blocked, {"NFR-020", "NFR-025", "NFR-028",
+                                   "NFR-029", "NFR-031", "NFR-032",
+                                   "NFR-033", "NFR-034"})
+        self.assertEqual(sum(r["status"] == "not_run" for r in rows),
+                         25)
+
+
 if __name__ == "__main__":
     unittest.main()

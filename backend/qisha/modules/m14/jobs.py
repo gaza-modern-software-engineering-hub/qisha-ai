@@ -310,6 +310,38 @@ READINESS = (
 )
 
 
+# Complete NFR-001..036 disposition. Only NFRs with per-NFR card
+# evidence are verified_local; institutional targets stay blocked and
+# the rest are honestly not_run at per-NFR level (card-suite success
+# is not per-NFR proof).
+_NFR_BLOCKED = {
+    "NFR-020": "AC-231 L3 gate closed",
+    "NFR-025": "retention durations TUA",
+    "NFR-028": "AC-259 restore drill",
+    "NFR-029": "AC-259 deletion replay",
+    "NFR-031": "retention durations TUA",
+    "NFR-032": "AC-277 targets TUA",
+    "NFR-033": "AC-277 capacity TUA",
+    "NFR-034": "AC-277 availability TUA",
+}
+_NFR_VERIFIED = {n: e for n, s, e in READINESS
+                 if s == "verified_local"}
+
+
 def readiness_matrix():
-    return [{"nfr": n, "status": s, "evidence": e}
-            for n, s, e in READINESS]
+    rows = []
+    for i in range(1, 37):
+        nfr = "NFR-%03d" % i
+        if nfr in _NFR_VERIFIED:
+            rows.append({"nfr": nfr, "status": "verified_local",
+                         "evidence": _NFR_VERIFIED[nfr]})
+        elif nfr in _NFR_BLOCKED:
+            rows.append({"nfr": nfr,
+                         "status": "blocked_institutional",
+                         "evidence": _NFR_BLOCKED[nfr]})
+        else:
+            rows.append({"nfr": nfr, "status": "not_run",
+                         "evidence": "no per-NFR evidence recorded; "
+                                     "card evidence is not per-NFR "
+                                     "proof"})
+    return rows

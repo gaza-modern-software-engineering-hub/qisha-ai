@@ -57,5 +57,24 @@ production binder, PostgreSQL repositories, M11 proof provider,
 audit-chain unification) with Ahmed, and the timing of BL-021.
 Until that decision: no pilot, no deployment, no S5.
 
-Evidence: BL-032 focused 2/2; group focused 7/7 preliminary
+## Detailed RTM/AC verification
+
+`verify_rtm()` enforces the official shape exactly (ids, trace links, and evidence authenticity are not verified without the source; verdict is shape_ok/incomplete, never source-verified): 368 rows
+(156 FR/NFR + 180 AC + 32 BL), unique ids, per-AC status with
+per-AC evidence for verified (card-suite success alone refused),
+a reason for blocked/not-run, and exactly 19 historical references
+kept separate and never live. Permanent tests cover missing,
+duplicate, unevidenced, and historical-count refusals, and the
+NFR matrix now dispositions all NFR-001..036 (verified only with
+per-NFR evidence, institutional targets blocked, rest not_run).
+
+BLOCKED source: the original matrix files are private design
+records not present in this environment, so the actual 368-row /
+180-AC verification against source is NOT RUN and not claimed.
+Required files, held outside Git:
+`QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv`,
+`requirements_ac_backlog.csv`,
+`verification/backlog_crosswalk.json`.
+
+Evidence: BL-032 focused 5/5; group focused 10/10 preliminary
 Python 3.12.3.
