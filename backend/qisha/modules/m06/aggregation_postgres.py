@@ -72,7 +72,7 @@ def _verified_evidence(requests, rows):
             if (member != observation.get("member")
                     or source_row["row_locator"] != observation.get("row_locator")
                     or cells.get("occasion") != observation.get("occasion")
-                    or cells.get("raw_score") != observation.get("score")
+                    or (None if cells.get("raw_score") == "" else cells.get("raw_score")) != observation.get("score")
                     or cells.get("result_status") != "submitted"):
                 raise PermissionError("aggregate_unavailable")
         values = run.result

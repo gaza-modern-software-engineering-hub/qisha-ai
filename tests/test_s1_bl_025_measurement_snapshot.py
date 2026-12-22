@@ -165,6 +165,14 @@ class MeasurementSnapshotTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 service.aggregate(fixture.proof, [request])
 
+            self.assertEqual(db.execute("SELECT count(*) FROM measure.aggregate_read_context").fetchone()[0], 0)
+            self.assertGreaterEqual(db.execute(
+                "SELECT count(*) FROM audit.audit_event WHERE actor_id=%s "
+                "AND event_type='measurement.aggregate_access' AND outcome='denied' "
+                "AND resource_id IS NULL", (fixture.actor,)).fetchone()[0], 2)
+            with connect(pg.APP) as unprivileged:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    unprivileged.execute("SELECT * FROM measure.aggregate_read_context")
             persisted = load_run(db, scope, run.id)
             self.assertTrue(reproduce(persisted)["match"])
             self.assertEqual(tuple(result[k] for k in ("E", "K", "V", "A")), (3, 2, 2, 1))

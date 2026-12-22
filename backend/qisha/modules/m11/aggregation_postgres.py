@@ -16,6 +16,15 @@ class PostgresAggregationService:
         self._open = open_application
 
     def aggregate(self, session_proof, requests, *, language="en"):
+        failure = None
         with self._open(session_proof) as sql:
             rows = read_postgres_aggregate_inputs(sql, session_proof, requests)
-            return aggregate_authorized_rows(requests, rows, language=language)
+            try:
+                result = aggregate_authorized_rows(requests, rows, language=language)
+            except (PermissionError, ValueError, TypeError, KeyError):
+                # Commit the concrete SQL access decision before uniform denial.
+                # No exception may roll back the durable denial audit event.
+                failure = PermissionError("aggregate_unavailable")
+        if failure is not None:
+            raise failure
+        return result
