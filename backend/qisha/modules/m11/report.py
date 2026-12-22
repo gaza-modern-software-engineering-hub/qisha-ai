@@ -35,11 +35,7 @@ _EXCLUSIONS = {
 }
 
 
-class ReportError(Exception):
-    def __init__(self, status, code):
-        super().__init__(code)
-        self.status = status
-        self.code = code
+from .contracts import ReportError
 
 
 def _text(value):

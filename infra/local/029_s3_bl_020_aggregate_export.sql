@@ -164,6 +164,7 @@ SET search_path = pg_catalog, gov AS $$
 DECLARE
     snapshot gov.report_snapshot%ROWTYPE;
     actor record;
+    assignment_record core.staff_assignment%ROWTYPE;
     canonical gov.scoped_grant%ROWTYPE;
     new_audit_id text := 'export-audit-'
         || replace(gen_random_uuid()::text, '-', '');
@@ -200,7 +201,6 @@ BEGIN
        OR canonical.revoked_at IS NOT NULL
        OR NOT canonical.validity @> clock_timestamp()
        OR canonical.approved_by IN (canonical.subject_user_id, canonical.requested_by)
-       OR canonical.program_id IS DISTINCT FROM actor.program_id
        OR lower(canonical.validity) IS DISTINCT FROM p_valid_from
        OR upper(canonical.validity) IS DISTINCT FROM p_valid_to
        OR jsonb_strip_nulls(jsonb_build_object(
@@ -208,7 +208,7 @@ BEGIN
             'group_id',canonical.group_id)) IS DISTINCT FROM p_grant_scope
        -- Current report snapshots identify cohorts, not groups.
        -- A group grant cannot authorize a cohort-wide projection.
-       OR canonical.group_id IS NOT NULL OR actor.group_id IS NOT NULL THEN
+       OR canonical.group_id IS NOT NULL THEN
         RAISE EXCEPTION 'canonical export authority required'
             USING ERRCODE = '42501';
     END IF;
@@ -224,8 +224,7 @@ BEGIN
           AND c.program_id=canonical.program_id)
        OR (canonical.cohort_id IS NOT NULL
            AND canonical.cohort_id::text IS DISTINCT FROM snapshot.cohort_id)
-       OR (actor.cohort_id IS NOT NULL
-           AND actor.cohort_id::text IS DISTINCT FROM snapshot.cohort_id) THEN
+ THEN
         RAISE EXCEPTION 'export report scope mismatch'
             USING ERRCODE = '42501';
     END IF;
@@ -249,6 +248,37 @@ BEGIN
        OR NOT (p_valid_from <= committed_at
                AND committed_at < p_valid_to) THEN
         RAISE EXCEPTION 'export grant fields invalid or window closed'
+            USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM int001_private.session_scope(
+        actor.tenant_id,actor.session_id,canonical.program_id,
+        snapshot.cohort_id::uuid,NULL)) THEN
+        RAISE EXCEPTION 'export role scope no longer covers report'
+            USING ERRCODE = '42501';
+    END IF;
+    SELECT a.* INTO assignment_record FROM core.staff_assignment a
+      WHERE (a.tenant_id,a.user_id,a.program_id,a.cohort_id,a.duty)
+        = (actor.tenant_id,actor.user_id,canonical.program_id,
+           snapshot.cohort_id::uuid,'me')
+        AND a.group_id IS NULL AND a.revoked_at IS NULL
+        AND a.validity @> clock_timestamp()
+      FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'current cohort ME assignment required'
+            USING ERRCODE = '42501';
+    END IF;
+    -- Time is sampled again after every authority lock has been acquired.
+    SELECT * INTO actor FROM app.lock_int001_session(p_session_proof);
+    IF NOT FOUND OR actor.user_id IS DISTINCT FROM p_actor_id
+       OR actor.active_role IS DISTINCT FROM 'MEOfficer'
+       OR actor.tenant_id IS DISTINCT FROM p_tenant_id
+       OR actor.fresh_step_up IS DISTINCT FROM true
+       OR NOT canonical.validity @> clock_timestamp()
+       OR NOT assignment_record.validity @> clock_timestamp()
+       OR NOT EXISTS (SELECT 1 FROM int001_private.session_scope(
+           actor.tenant_id,actor.session_id,canonical.program_id,
+           snapshot.cohort_id::uuid,NULL)) THEN
+        RAISE EXCEPTION 'export authority expired while acquiring locks'
             USING ERRCODE = '42501';
     END IF;
     INSERT INTO gov.export_request (

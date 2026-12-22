@@ -227,3 +227,33 @@ def create_assessment_profile(*, assessment, survey=None, resolve_principal,
     return create_assessment_app(
         assessment, survey, resolve_principal=resolve_principal,
         check_unsafe=check_unsafe)
+
+def create_postgres_export_profile(*, open_application, **report_bindings):
+    """Bind report routes to canonical database exports for each HTTP session."""
+    from contextvars import ContextVar
+    from qisha.modules.m02.ports import request_session_id
+    from qisha.modules.m11.ports import create_postgres_export_commit
+    from qisha.modules.m11.contracts import ReportError
+
+    if not callable(open_application) or 'commit_export' in report_bindings:
+        raise ValueError('canonical_export_transaction_required')
+    request_proof = ContextVar('qisha_export_session_proof', default=None)
+
+    def commit(record, event):
+        proof = request_proof.get()
+        if not proof:
+            raise ReportError(401, 'unauthenticated')
+        return create_postgres_export_commit(open_application=open_application,
+                                    session_proof=proof)(record, event)
+
+    app = create_report_profile(commit_export=commit, **report_bindings)
+
+    def bound_app(environ, start_response):
+        cookie = environ.get('HTTP_COOKIE', '') if isinstance(environ, dict) else ''
+        token = request_proof.set(request_session_id(cookie))
+        try:
+            # Consume the finite report response within its request authority.
+            return list(app(environ, start_response))
+        finally:
+            request_proof.reset(token)
+    return bound_app

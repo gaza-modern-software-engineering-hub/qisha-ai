@@ -106,3 +106,9 @@ def create_canonical_roster_access(**bindings):
     from .roster_canonical_adapter import CanonicalRosterAccess
 
     return CanonicalRosterAccess(**bindings)
+
+
+def request_session_id(cookie_header):
+    """Parse only the established unambiguous host session cookie."""
+    from .http_request import session_id
+    return session_id(cookie_header)

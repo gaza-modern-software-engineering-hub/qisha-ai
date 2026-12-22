@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
 
-from qisha.modules.m11.export_postgres import create_postgres_export_profile
+from qisha.composition import create_postgres_export_profile
 from qisha.modules.m11.report import ReportError
 
 
@@ -21,7 +21,7 @@ class RequestExportBindingTests(unittest.TestCase):
         class Commit:
             def __init__(self, **kwargs): self.proof = kwargs['session_proof']
             def __call__(self, record, event): return self.proof.encode()
-        with patch('qisha.composition.create_report_profile', compose), patch('qisha.modules.m11.export_postgres.PostgresExportCommit', Commit):
+        with patch('qisha.composition.create_report_profile', compose), patch('qisha.modules.m11.ports.create_postgres_export_commit', Commit):
             app = create_postgres_export_profile(open_application=lambda proof: None)
             def invoke(proof):
                 return app({'HTTP_COOKIE': '__Host-qisha_session='+proof}, lambda *args: None)
@@ -34,7 +34,7 @@ class RequestExportBindingTests(unittest.TestCase):
         def compose(**bindings):
             def app(environ, start): return [bindings['commit_export']({}, {})]
             return app
-        with patch('qisha.composition.create_report_profile', compose), patch('qisha.modules.m11.export_postgres.PostgresExportCommit') as adapter:
+        with patch('qisha.composition.create_report_profile', compose), patch('qisha.modules.m11.ports.create_postgres_export_commit') as adapter:
             app = create_postgres_export_profile(open_application=lambda proof: None)
             with self.assertRaises(ReportError):
                 app({'HTTP_COOKIE':'__Host-qisha_session=a; __Host-qisha_session=b'}, lambda *args:None)

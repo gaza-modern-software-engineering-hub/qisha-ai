@@ -23,6 +23,11 @@ class AggregateExportPostgresTests(unittest.TestCase):
         with f.connect() as sql:
             sql.execute("UPDATE gov.role_assignment SET role='MEOfficer',group_id=NULL WHERE tenant_id=%s AND id=%s", (f.tenant, f.role))
             sql.execute("UPDATE core.session SET step_up_expires_at=clock_timestamp()+interval '1 minute',step_up_factor_verified=true WHERE tenant_id=%s AND id=%s", (f.tenant, f.session))
+            self.assignment = uuid4()
+            sql.execute("""INSERT INTO core.staff_assignment
+                (tenant_id,id,user_id,program_id,cohort_id,duty,validity)
+                VALUES (%s,%s,%s,%s,%s,'me',tstzrange(clock_timestamp()-interval '1 minute',NULL))""",
+                (f.tenant,self.assignment,f.user,f.program,f.cohort))
             self.begins, self.ends = sql.execute("SELECT clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour'").fetchone()
             sql.execute("""INSERT INTO gov.authority_request (tenant_id,id,kind,subject_id,requester_id,role,grant_type,program_id,cohort_id,validity,replay_digest,payload_digest,decision,request_ref,version)
                 VALUES (%s,%s,'grant',%s,%s,'MEOfficer','aggregate_export',%s,%s,tstzrange(%s,%s),%s,%s,'approved',%s,2)""", (f.tenant,self.grant,f.user,f.requester,f.program,f.cohort,self.begins,self.ends,b'a'*32,b'b'*32,self.request_ref))
@@ -91,3 +96,13 @@ class AggregateExportPostgresTests(unittest.TestCase):
         with self.support.connect() as sql:
             sql.execute("UPDATE core.session SET step_up_expires_at=clock_timestamp()-interval '1 second' WHERE id=%s", (self.support.session,))
         with self.assertRaises(Exception): self.adapter()(self.record,self.event)
+
+    def test_live_grant_cannot_survive_assignment_revocation(self):
+        with self.support.connect() as sql:
+            sql.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),revocation_reason='scope_removed',version=version+1 WHERE id=%s", (self.assignment,))
+        with self.assertRaises(Exception): self.adapter()(self.record,self.event)
+
+    def test_tenant_wide_role_with_scoped_grant_and_assignment_is_valid(self):
+        with self.support.connect() as sql:
+            sql.execute("UPDATE gov.role_assignment SET program_id=NULL,cohort_id=NULL,group_id=NULL WHERE id=%s", (self.support.role,))
+        self.assertEqual(self.adapter()(self.record,self.event)[0], self.record['id'])
