@@ -70,6 +70,7 @@ class LocalImportStorage:
     def staging(
         self, *, batch_id, template_version_id, template_sha256, source_sha256,
         rows, rows_read, trailing_blanks, expected_review=None,
+        header_order=None,
     ):
         if (
             type(rows) not in (list, tuple)
@@ -80,6 +81,12 @@ class LocalImportStorage:
             or type(batch_id) is not str or type(template_version_id) is not str
         ):
             raise ValueError("Invalid staging row contract")
+        if header_order is not None and (
+                type(header_order) not in (list, tuple)
+                or any(type(h) is not str or not _CODE.fullmatch(h)
+                       for h in header_order)
+                or len(set(header_order)) != len(header_order)):
+            raise ValueError("Invalid staging header order")
         rows = self._serialize_rows(tuple(rows))
         if expected_review is not None:
             if (type(expected_review) is not dict

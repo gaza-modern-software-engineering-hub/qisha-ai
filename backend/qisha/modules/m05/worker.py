@@ -22,19 +22,34 @@ DIAGNOSTIC_COLUMNS = (
     "assessor_ref", "assessment_occurrence_id", "grain")
 
 
-def diagnostic_rows(findings, result, codes):
-    """Value-free API-I-05 rows: row/column/header/reason/fate."""
+def diagnostic_rows(findings, result, codes, header_order=None):
+    """Value-free API-I-05 rows: row/column/header/reason/fate.
+
+    Column position is the original uploaded-file position when the
+    preserved header order is available; otherwise the canonical
+    T-08 position.  A duplicate row is identified by its trainee
+    identity column when that header was uploaded.
+    """
+    order = [h for h in (header_order or [])
+             if isinstance(h, str)]
     rows = []
     for locator, (finding, fate, code) in enumerate(
             zip(findings, result.fates, codes), 1):
         if fate == "accepted":
             continue
         header = getattr(finding, "column", None)
+        if header is None and fate == "duplicate_collapsed" \
+                and (not order or "trainee_pseudo_id" in order):
+            header = "trainee_pseudo_id"
+        if header in order:
+            position = order.index(header) + 1
+        elif header in DIAGNOSTIC_COLUMNS:
+            position = DIAGNOSTIC_COLUMNS.index(header) + 1
+        else:
+            position = None
         rows.append({
             "row_locator": locator,
-            "column_position": (DIAGNOSTIC_COLUMNS.index(header) + 1
-                                if header in DIAGNOSTIC_COLUMNS
-                                else None),
+            "column_position": position,
             "permitted_header": header,
             "reason_code": code,
             "fate": fate,
@@ -55,7 +70,7 @@ def _load(db, proof, job):
     tenant = target[0]
     item = db.execute("""
         SELECT id::text,state,version,rows_read,trailing_blanks,validation,
-               requested_by::text,destination
+               requested_by::text,destination,header_order
         FROM "import".import_batch WHERE tenant_id=%s AND job_id=%s
     """, (tenant, job)).fetchone()
     if not item:
@@ -112,7 +127,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
         raise Conflict
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination = item
+        batch, state, version, read, trailing, prior, actor, destination, header_order = item
         pinned = (state, version)
         if current(db, tenant, actor, batch, state) is not True:
             raise PermissionError
@@ -131,7 +146,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
         findings, snapshot, failure = None, None, True
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination = item
+        batch, state, version, read, trailing, prior, actor, destination, header_order = item
         locked = db.execute("""
             SELECT state,version FROM "import".import_batch
             WHERE tenant_id=%s AND id=%s AND job_id=%s FOR UPDATE
@@ -159,7 +174,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
                 raise Conflict
             evidence = {"result": asdict(result), "snapshot": snapshot,
                         "reasons": codes,
-                        "diagnostics": diagnostic_rows(findings, result, codes)}
+                        "diagnostics": diagnostic_rows(findings, result, codes, header_order)}
             if state == "validating":
                 # Refresh diagnostics: stale codes never survive revalidation.
                 db.execute('DELETE FROM "import".row_diagnostic '

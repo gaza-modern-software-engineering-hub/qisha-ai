@@ -245,8 +245,10 @@ class Store:
                                      for i, row in enumerate(data["rows"], 1)])
                 changed = db.execute("""
                     UPDATE "import".import_batch SET state='staged', version=version+1,
-                    source_sha256=%s, rows_read=%s, trailing_blanks=%s WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
-                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"], tenant, batch))
+                    source_sha256=%s, rows_read=%s, trailing_blanks=%s, header_order=%s
+                    WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
+                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"],
+                      Jsonb(data.get("header_order") or []), tenant, batch))
                 if changed.rowcount != 1:
                     raise Conflict
                 return True

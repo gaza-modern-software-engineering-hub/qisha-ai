@@ -123,8 +123,19 @@ class ImportEvidenceTests(unittest.TestCase):
              for d in diagnostics],
             [(2, 6, "raw_score", "EX-INVALID-RANGE", "rejected"),
              (3, 6, "raw_score", "EX-MISSING-POST", "missing_incomplete"),
-             (4, None, None, "EX-DUP-IDENTICAL", "duplicate_collapsed"),
+             (4, 1, "trainee_pseudo_id", "EX-DUP-IDENTICAL",
+              "duplicate_collapsed"),
              (5, 1, "trainee_pseudo_id", "EX-NOT-ELIGIBLE", "rejected")])
+        shuffled = diagnostic_rows(
+            findings, result, codes,
+            header_order=["raw_score", "trainee_pseudo_id",
+                          "occasion"])
+        self.assertEqual(
+            [(d["row_locator"], d["column_position"],
+              d["permitted_header"]) for d in shuffled],
+            [(2, 1, "raw_score"), (3, 1, "raw_score"),
+             (4, 2, "trainee_pseudo_id"),
+             (5, 2, "trainee_pseudo_id")])
         batch = str(uuid.UUID(int=107))
 
         class Store:
@@ -668,12 +679,12 @@ class ImportPostgresEvidenceTests(unittest.TestCase):
                                  "duplicate_collapsed"]},
             "reasons": [None, "EX-INVALID-RANGE", "EX-DUP-IDENTICAL"],
             "diagnostics": [
-                {"row_locator": 2, "column_position": 6,
+                {"row_locator": 2, "column_position": 1,
                  "permitted_header": "raw_score",
                  "reason_code": "EX-INVALID-RANGE",
                  "fate": "rejected", "severity": "error"},
-                {"row_locator": 3, "column_position": None,
-                 "permitted_header": None,
+                {"row_locator": 3, "column_position": 2,
+                 "permitted_header": "trainee_pseudo_id",
                  "reason_code": "EX-DUP-IDENTICAL",
                  "fate": "duplicate_collapsed", "severity": "error"}]}
         pg = self.pg
@@ -682,13 +693,15 @@ class ImportPostgresEvidenceTests(unittest.TestCase):
             INSERT INTO "import".import_batch
                 (tenant_id, id, program_id, cohort_id, template_id,
                  template_digest, creator, replay_key, request_digest,
-                 state, version, validation, rows_read, trailing_blanks)
+                 state, version, validation, rows_read, trailing_blanks,
+                 header_order)
             VALUES ('{pg.TENANT_A}', '{batch}',
                     '{scope["program_id"]}', '{scope["cohort_id"]}',
                     '{self.fixture.template["id"]}',
                     '{self.fixture.digest}', '{self.fixture.actor}',
                     'ac107', '{self.fixture.digest}', 'validated', 3,
-                    '{dumps(validation)}'::jsonb, 3, 0);
+                    '{dumps(validation)}'::jsonb, 3, 0,
+                    '["raw_score","trainee_pseudo_id"]'::jsonb);
             INSERT INTO "import".source_record
                 (tenant_id, batch_id, row_locator, cells) VALUES
                 ('{pg.TENANT_A}', '{batch}', 1, '{{}}'),

@@ -294,7 +294,7 @@ def _inspect_csv(body, template, batch, session_codes):
             return (), [_reason("IMP-REJ-FORMAT")]
     if row_number != len(rows) + trailing_blanks:
         return (), [_reason("IMP-REJ-ROW-COUNT-MISMATCH")]
-    return (tuple(rows), row_number, trailing_blanks), []
+    return (tuple(rows), row_number, trailing_blanks, tuple(headers)), []
 
 
 def _review_binding(reference, batch, template_id, purpose, submitter_id):
@@ -422,11 +422,12 @@ def upload_file(
     if reasons:
         return _rejection(digest, reasons)
 
-    rows, rows_read, trailing_blanks = inspected
+    rows, rows_read, trailing_blanks, header_order = inspected
     stage_args = {
         "batch_id": batch.resource_id, "template_version_id": template_version_id,
         "template_sha256": template_sha256, "source_sha256": digest, "rows": rows,
         "rows_read": rows_read, "trailing_blanks": trailing_blanks,
+        "header_order": list(header_order),
     }
     if review_required:
         expected_review = {**binding, "content_sha256": digest, "custodian_id": review["custodian_id"]}

@@ -136,15 +136,21 @@ contract-review item, not an AC-002 blocker), AC-108/AC-305
 (disposable PostgreSQL 18.7 as qisha_app: duplicate reimport
 collapses, same file in distinct institution scopes authorized
 separately), and AC-244 (Batch 1 notification now in-tree).
-12 B criteria remain partial: AC-107 (duplicate diagnostic
-position/original header order; real-PostgreSQL Store.read
-diagnostics proved), AC-201/AC-260 (OD-05), AC-011 (internal
-AUD-01 calculation proved and external withholding tested
-independently; display conflict documented, withholding kept
-without exception), AC-246 (cross-module section 9.2 linkage),
-and frontend/institutional remainders AC-040/230/232/247/249/
-256/265. Final classification after Batches 1-3: 106 VERIFIED,
-12 TEST_EVIDENCE_PARTIAL, 16 INTEGRATION_PENDING,
+10 B criteria remain partial: AC-201/AC-260 (OD-05), AC-011
+(internal AUD-01 calculation proved and external withholding
+tested independently; display conflict documented, withholding
+kept without exception), and frontend/institutional remainders
+AC-040/230/232/247/249/256/265. AC-107 closed by preserving the
+original uploaded header order (migration 032, permitted header
+names only) so diagnostics report actual uploaded column
+positions including duplicates, proved on disposable
+PostgreSQL 18.7 as qisha_app. AC-246 closed for all nine
+section 9.2 backend points (A-14, C-06, C-10, C-11, D-06, I-12,
+I-17, PP-03, PP-09): automated/system/self/no-step-up/timeout
+bypass attempts cause no transition and no decision event; the
+session-to-principal binder remainder is shared integration.
+Final classification: 108 VERIFIED,
+10 TEST_EVIDENCE_PARTIAL, 16 INTEGRATION_PENDING,
 1 IMPLEMENTATION_MISSING (AC-005, contract-blocked),
 45 OUTSIDE_BACKEND_OR_BLOCKED including 19 historical_reference.
 Detailed updated matrix is retained outside Git.
