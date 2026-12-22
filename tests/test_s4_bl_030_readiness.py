@@ -85,6 +85,47 @@ class ReadinessTests(unittest.TestCase):
         with self.assertRaises(JobError):
             scan_output("token=abc123")
 
+    def test_expired_lease_cannot_bypass_retry_limit_without_reaper(self):
+        now = [1000.0]
+        svc, events = self.service(clock=lambda: now[0])
+        for attempt in range(3):
+            leased = svc.lease("job-1", worker_id="w-1", ttl=1,
+                               reauthorize=lambda job: True)
+            self.assertEqual(leased["attempts"], attempt + 1)
+            now[0] += 2
+        with self.assertRaises(JobError) as ctx:
+            svc.lease("job-1", worker_id="w-2", ttl=1,
+                      reauthorize=lambda job: True)
+        self.assertEqual(ctx.exception.status, 409)
+        view = svc.status(P, "job-1")
+        self.assertEqual(view["attempts"], 3)
+        self.assertEqual(view["state"], "dead")
+        self.assertEqual(view["result"], {"state": "unavailable", "reason_code": "lease_expired"})
+        self.assertEqual(events[-1]["type"], "job.reaped")
+
+    def test_retry_exhaustion_audit_failure_preserves_lease(self):
+        now = [1000.0]
+        svc, events = self.service(clock=lambda: now[0])
+        for _ in range(3):
+            svc.lease("job-1", worker_id="w-1", ttl=1,
+                      reauthorize=lambda job: True)
+            now[0] += 2
+        before = dict(svc._jobs[(P["tenant_id"], "job-1")])
+        def fail(event):
+            raise OSError("audit unavailable")
+        svc.record_event = fail
+        with self.assertRaises(JobError) as ctx:
+            svc.lease("job-1", worker_id="w-2", ttl=1,
+                      reauthorize=lambda job: True)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(svc._jobs[(P["tenant_id"], "job-1")], before)
+
+    def test_job_identifiers_reject_trailing_line_break(self):
+        svc, _ = self.service()
+        with self.assertRaises(JobError):
+            svc.enqueue(P, job_id="job-2\n", job_type="calc.run",
+                        resource_ref="run-1", idempotency_key="key-2")
+
     def test_http_job_status(self):
         svc, _ = self.service()
         app = create_jobs_profile(

@@ -29,7 +29,7 @@ class JobError(Exception):
 
 
 def _safe(v):
-    return isinstance(v, str) and bool(_SAFE.match(v))
+    return isinstance(v, str) and bool(_SAFE.fullmatch(v))
 
 
 class JobService:
@@ -127,6 +127,17 @@ class JobService:
                     and job["lease_expires_at"] > now:
                 raise JobError(409, "conflict")
             if job["state"] not in ("ready", "leased"):
+                raise JobError(409, "conflict")
+            # An expired lease may be acquired without running the reaper.
+            # Enforce the same terminal retry bound on this path as on reaping.
+            if job["attempts"] >= job["max_attempts"]:
+                self._audit({"type": "job.reaped", "job_id": job_id,
+                             "tenant_id": job["tenant_id"],
+                             "error_code": "lease_expired"})
+                job["state"] = "dead"
+                job["last_error_code"] = "lease_expired"
+                job["lease_owner"] = None
+                job["lease_expires_at"] = None
                 raise JobError(409, "conflict")
             try:
                 authorized = reauthorize is not None and reauthorize(
