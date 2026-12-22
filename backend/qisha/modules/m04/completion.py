@@ -54,11 +54,16 @@ def resolve_applicability(*, assertion=None, universal_rule=None,
 
 def weighted_skill_score(items, *, coverage_threshold):
     """Exact weighted score; coverage denominator is all mapped weights."""
-    if not isinstance(items, list) or not items:
+    if not isinstance(items, list):
         _err()
     threshold = _exact(coverage_threshold)
     if not 0 <= threshold <= 100:
         _err()
+    if not items:
+        # AC-312: no valid items is insufficient evidence, even at
+        # coverage threshold 0; never a zero score or an exception.
+        return {"state": "insufficient_evidence",
+                "coverage_pct": Fraction(0)}
     total = Fraction(0); valid_w = Fraction(0); weighted = Fraction(0)
     seen = set()
     for item in items:

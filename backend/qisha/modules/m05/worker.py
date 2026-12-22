@@ -13,6 +13,36 @@ from inspect import signature
 from .lifecycle import Batch, Conflict, Result, finish, reconcile
 
 
+# Canonical T-08 observation field order for diagnostic column
+# positions; permitted_header carries the exact field name.
+DIAGNOSTIC_COLUMNS = (
+    "trainee_pseudo_id", "occasion", "instrument_code",
+    "instrument_version", "attempt_seq", "raw_score",
+    "result_status", "assessment_timestamp", "item_code",
+    "assessor_ref", "assessment_occurrence_id", "grain")
+
+
+def diagnostic_rows(findings, result, codes):
+    """Value-free API-I-05 rows: row/column/header/reason/fate."""
+    rows = []
+    for locator, (finding, fate, code) in enumerate(
+            zip(findings, result.fates, codes), 1):
+        if fate == "accepted":
+            continue
+        header = getattr(finding, "column", None)
+        rows.append({
+            "row_locator": locator,
+            "column_position": (DIAGNOSTIC_COLUMNS.index(header) + 1
+                                if header in DIAGNOSTIC_COLUMNS
+                                else None),
+            "permitted_header": header,
+            "reason_code": code,
+            "fate": fate,
+            "severity": "error",
+        })
+    return rows
+
+
 def _load(db, proof, job):
     try:
         db.execute("SELECT app.bind_worker_lease(%s)", (proof,))
@@ -127,7 +157,9 @@ def perform(db, proof, job, current, validate, ingest_committed, audit):
             if any(fate != "accepted" and not code
                    for fate, code in zip(result.fates, codes)):
                 raise Conflict
-            evidence = {"result": asdict(result), "snapshot": snapshot, "reasons": codes}
+            evidence = {"result": asdict(result), "snapshot": snapshot,
+                        "reasons": codes,
+                        "diagnostics": diagnostic_rows(findings, result, codes)}
             if state == "validating":
                 # Refresh diagnostics: stale codes never survive revalidation.
                 db.execute('DELETE FROM "import".row_diagnostic '

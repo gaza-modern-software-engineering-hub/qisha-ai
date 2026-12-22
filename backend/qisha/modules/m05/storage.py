@@ -416,6 +416,10 @@ class Store:
                 data = []
                 if state not in ("discarded", "expired", "rejected", "validating") and validation:
                     fates = validation["result"]["fates"]
+                    stored_diagnostics = {
+                        row.get("row_locator"): row
+                        for row in validation.get("diagnostics", [])
+                        if isinstance(row, dict)}
                     for rid, locator, cells in db.execute("""
                         SELECT id::text,row_locator,cells FROM "import".source_record
                         WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
@@ -424,8 +428,16 @@ class Store:
                         if view == "records" and fate != "duplicate_collapsed":
                             data.append(dict(id=rid, row_locator=locator, permitted_cells=cells, status=fate))
                         if view == "diagnostics" and fate != "accepted":
-                            reason = validation["reasons"][locator-1]
-                            data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
+                            diagnostic = stored_diagnostics.get(
+                                locator, {})
+                            data.append(dict(
+                                row_locator=locator,
+                                column_position=diagnostic.get(
+                                    "column_position"),
+                                permitted_header=diagnostic.get(
+                                    "permitted_header"),
+                                reason_code=validation["reasons"][locator-1],
+                                fate=fate, severity="error"))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
 

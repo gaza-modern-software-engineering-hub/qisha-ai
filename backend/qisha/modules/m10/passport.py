@@ -184,6 +184,8 @@ class PassportService:
             "program_id": raw["program_id"],
             "pseudonym": raw["pseudonym"],
             "synthetic": raw.get("synthetic") is True,
+            "data_label": "SYNTHETIC L2"
+            if raw.get("synthetic") is True else None,
             "notice": _NOTICE[language],
             "download_available": False,
             "share_available": False,
@@ -223,7 +225,11 @@ class PassportService:
         principal = self._principal(principal)
         if language not in _NOTICE or not _safe(trainee_in_program_id):
             raise PassportError(404, "not_found")
-        if principal["role"] in {"OrgAdmin", "Trainee"}:
+        if principal["role"] == "Trainee":
+            # AC-205: another trainee's passport is indistinguishable
+            # from a missing record (no name/count/existence detail).
+            raise PassportError(404, "not_found")
+        if principal["role"] == "OrgAdmin":
             raise PassportError(403, "forbidden")
         grant = {
             "Trainer": "teaching_minimal",

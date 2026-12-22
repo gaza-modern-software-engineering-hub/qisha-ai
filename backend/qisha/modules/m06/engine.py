@@ -62,13 +62,19 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
         except (TypeError, ValueError):
             exclusions["EX-INVALID-VALUE"] = exclusions.get("EX-INVALID-VALUE", 0) + 1
             continue
+        kind = obs.get("value_kind")
+        if kind is not None and kind not in ("raw", "normalized"):
+            exclusions["EX-INVALID-VALUE"] = \
+                exclusions.get("EX-INVALID-VALUE", 0) + 1
+            continue
         key = (member, occasion)
-        if key in scores and scores[key] != value:
+        entry = (value, kind)
+        if key in scores and scores[key] != entry:
             scores[key] = None  # conflicting duplicate: occasion quarantined
             exclusions["EX-CONFLICT-QUARANTINE"] = \
                 exclusions.get("EX-CONFLICT-QUARANTINE", 0) + 1
         elif key not in scores:
-            scores[key] = value
+            scores[key] = entry
     raw_only = bounds is None
     if raw_only:
         low = high = None
@@ -89,10 +95,28 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
         raise ValueError("invalid_target")
     pairs, posts = {}, {}
     for member in members:
-        pre = scores.get((member, "pre"))
-        post = scores.get((member, "post"))
-        pre_n = normalize(pre) if pre is not None else None
-        post_n = normalize(post) if post is not None else None
+        pre_entry = scores.get((member, "pre"))
+        post_entry = scores.get((member, "post"))
+        pre = pre_entry[0] if pre_entry else None
+        post = post_entry[0] if post_entry else None
+        pre_kind = pre_entry[1] if pre_entry else None
+        post_kind = post_entry[1] if post_entry else None
+        # AC-313: a raw-only pre and a normalized post are not a
+        # comparable pair; the independent valid post is retained.
+        incompatible_pair = (
+            pre is not None and post is not None
+            and pre_kind is not None and post_kind is not None
+            and pre_kind != post_kind)
+        if incompatible_pair:
+            exclusions["EX-PRE-INCOMPATIBLE"] = \
+                exclusions.get("EX-PRE-INCOMPATIBLE", 0) + 1
+        pre_n = normalize(pre) if pre is not None \
+            and not incompatible_pair else None
+        post_n = normalize(post) if post is not None \
+            and post_kind != "raw" else None
+        if post is not None and post_kind == "raw" and not raw_only:
+            exclusions["EX-INVALID-VALUE"] = \
+                exclusions.get("EX-INVALID-VALUE", 0) + 1
         if pre is not None and pre_n is None:
             exclusions["EX-INVALID-RANGE"] = exclusions.get("EX-INVALID-RANGE", 0) + 1
         if post is not None and post_n is None:
@@ -101,7 +125,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
             pairs[member] = post_n - pre_n
         if post_n is not None:
             posts[member] = post_n
-        if pre_n is None and post_n is not None:
+        if pre_n is None and post_n is not None and not incompatible_pair:
             exclusions["EX-MISSING-PRE"] = exclusions.get("EX-MISSING-PRE", 0) + 1
         if post_n is None:
             exclusions["EX-MISSING-POST"] = exclusions.get("EX-MISSING-POST", 0) + 1

@@ -66,7 +66,7 @@ _LABEL_KEYS = ("pair_coverage_pct", "evidence_coverage_pct",
                "withheld", "unavailable")
 _CONTEXT_KEYS = {"calculation_run_id", "cohort_id", "skill_code",
                  "period", "result_status", "temporal_state"}
-_PROJECTION_KEYS = {"id", "state", "report_type", "context",
+_PROJECTION_KEYS = {"id", "state", "data_label", "report_type", "context",
                     "versions", "source_refs", "denominators",
                     "metrics", "exclusions", "labels", "rows",
                     "decision_traces"}
@@ -289,6 +289,8 @@ def _validate_projection(projection):
             or not set(projection) <= _PROJECTION_KEYS \
             or projection.get("state") not in {
                 "available", "unavailable", "withheld"}:
+        _fail()
+    if projection.get("data_label") not in (None, "SYNTHETIC L2"):
         _fail()
     if projection["state"] == "withheld":
         if not set(projection) <= {"id", "state"}:

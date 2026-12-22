@@ -291,6 +291,7 @@ class ReportService:
 
         candidate = {
             "state": dashboard["state"],
+            "data_label": "SYNTHETIC L2",
             "report_type": request["report_type"],
             "context": dashboard["context"],
             "versions": copy.deepcopy(versions),

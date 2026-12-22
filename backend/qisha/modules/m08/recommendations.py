@@ -44,7 +44,7 @@ BANNED_WORDING = ("caus", "because", "certif", "qualif", "predict",
                   "trainer failed", "trainee failed", "punish",
                   "responsible for", "due to", "incompeten", "hurt",
                   "led to", "discipline",
-                  "بسبب", "يسبب", "يتنبأ", "سيتحسن", "مؤهل", "معتمد",
+                  "بسبب", "يسبب", "يتنبأ", "تنبؤ", "تنبأ", "سيتحسن", "مؤهل", "معتمد",
                   "إناث", "ذكور", "جنس", "لوم", "تقصير", "إهمال",
                   "عقاب", "مسؤول", "ضعف", "أدى إلى", "نتيجة ل")
 

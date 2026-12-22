@@ -14,6 +14,7 @@ human decision unchanged. Per W04-03 P10 every mutation and its
 M12 event commit atomically; audit failure rolls back with 503.
 """
 import hashlib
+import re
 import uuid
 
 
@@ -25,6 +26,7 @@ class ReviewError(Exception):
 
 
 DECISIONS = frozenset({"accept", "modify", "reject"})
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ESCALATION_REASONS = frozenset(
     {"reviewer_disagreement", "limited_evidence_publication",
      "no_eligible_reviewer"})
@@ -73,6 +75,53 @@ class ReviewService:
         except Exception:
             rollback()
             raise ReviewError(503, "audit_unavailable") from None
+
+    def _coi_blocked(self, principal, rec, reviewer_id,
+                     result="party"):
+        """Record a COI refusal; audit failure fails closed (503).
+
+        Only a genuine party with a safe identifier is recorded by
+        ID.  Ineligible or malformed supplied values are never
+        stored verbatim in the audit trail (hash reference only),
+        and are not falsely labelled as conflict parties.
+        """
+        safe = isinstance(reviewer_id, str) and bool(
+            _SAFE_ID.match(reviewer_id))
+        event = {
+            "action": "review.coi_blocked",
+            "actor_id": principal["user_id"],
+            "tenant_id": rec.tenant_id,
+            "cohort_id": rec.cohort_id,
+            "recommendation_id": rec.id,
+            "reviewer_id": reviewer_id if safe and result == "party"
+            else None,
+            "reason_code": "alternate_reviewer_required",
+            "coi_result": result,
+            "occurred_at": self._clock().isoformat()}
+        if isinstance(reviewer_id, str) and result != "party":
+            try:
+                event["reviewer_ref"] = hashlib.sha256(
+                    reviewer_id.encode()).hexdigest()
+            except UnicodeEncodeError:
+                event["reviewer_ref"] = None
+        try:
+            self._record(event)
+        except Exception:
+            raise ReviewError(503, "audit_unavailable") from None
+        raise ReviewError(
+            422, "invalid_request" if result == "invalid"
+            else "coi_violation")
+
+    def _check_reviewer(self, principal, rec, reviewer_id):
+        if not isinstance(reviewer_id, str) or not _SAFE_ID.match(
+                reviewer_id):
+            self._coi_blocked(principal, rec, reviewer_id, "invalid")
+        if reviewer_id == principal["user_id"] \
+                or reviewer_id in self._parties(rec):
+            self._coi_blocked(principal, rec, reviewer_id, "party")
+        if reviewer_id not in self._eligible(rec):
+            self._coi_blocked(principal, rec, reviewer_id,
+                              "ineligible")
 
     @staticmethod
     def _check_if_match(rec, if_match):
@@ -134,10 +183,7 @@ class ReviewService:
                 raise ReviewError(422, "invalid_request")
             if self._cohort_trainer is None or self._eligible is None:
                 raise ReviewError(503, "audit_unavailable")
-            if reviewer_id == principal["user_id"] \
-                    or reviewer_id in self._parties(rec) \
-                    or reviewer_id not in self._eligible(rec):
-                raise ReviewError(422, "coi_violation")
+            self._check_reviewer(principal, rec, reviewer_id)
             previous = (rec.state, rec.version,
                         rec.assigned_reviewer_id)
             rec.state = "pending_review"
@@ -194,14 +240,15 @@ class ReviewService:
                     "grants", []):
             raise ReviewError(403, "forbidden")
         if principal["user_id"] in self._parties(rec):
-            raise ReviewError(422, "coi_violation")
+            self._coi_blocked(principal, rec, principal["user_id"])
         with self._store.lock:
             self._check_if_match(rec, if_match)
             if rec.state != "pending_review" \
                     or rec.assigned_reviewer_id != principal["user_id"]:
                 raise ReviewError(409, "state_conflict")
             if principal["user_id"] in self._parties(rec):
-                raise ReviewError(422, "coi_violation")
+                self._coi_blocked(principal, rec,
+                                  principal["user_id"])
             review_id = uuid.uuid4().hex
             previous = (rec.state, rec.version)
             rec.state = {"accept": "accepted", "modify": "modified",
@@ -209,6 +256,7 @@ class ReviewService:
             rec.version += 1
             reason_ref = hashlib.sha256(
                 body["reason"].encode()).hexdigest()
+            decided_at = self._clock().isoformat()
             self._store.reviews[review_id] = {
                 "id": review_id, "recommendation_id": rec.id,
                 "tenant_id": rec.tenant_id,
@@ -220,17 +268,25 @@ class ReviewService:
                 "review_cycle": rec.review_cycle,
                 "reason_text": body["reason"],
                 "modified_text": body.get("modified_text"),
-                "decided_at": self._clock().isoformat()}
+                "decided_at": decided_at}
 
             def rollback():
                 rec.state, rec.version = previous
                 del self._store.reviews[review_id]
             self._audit({"action": "review.decided",
                          "actor_id": principal["user_id"],
+                         "tenant_id": rec.tenant_id,
+                         "cohort_id": rec.cohort_id,
                          "recommendation_id": rec.id,
+                         "review_id": review_id,
+                         "decision": body["decision"],
+                         "reason_code": body["decision"],
                          "draft_sha256": rec.draft_sha256,
                          "reason_ref": reason_ref,
-                         "coi_result": "clear"}, rollback)
+                         "coi_result": "clear",
+                         "review_cycle": rec.review_cycle,
+                         "version": rec.version,
+                         "occurred_at": decided_at}, rollback)
             return {"id": rec.id, "state": rec.state,
                     "version": rec.version, "review_id": review_id}
 
@@ -329,11 +385,7 @@ class ReviewService:
             if isinstance(body, dict) else None
         if self._cohort_trainer is None or self._eligible is None:
             raise ReviewError(503, "audit_unavailable")
-        if not isinstance(reviewer_id, str) or not reviewer_id \
-                or reviewer_id == principal["user_id"] \
-                or reviewer_id in self._parties(rec) \
-                or reviewer_id not in self._eligible(rec):
-            raise ReviewError(422, "coi_violation")
+        self._check_reviewer(principal, rec, reviewer_id)
         if principal["user_id"] in self._parties(rec):
             raise ReviewError(403, "forbidden")
         with self._store.lock:
@@ -342,10 +394,7 @@ class ReviewService:
                     or rec.state not in ("draft", "pending_reviewer",
                                          "needs_re_review"):
                 raise ReviewError(409, "state_conflict")
-            if reviewer_id == principal["user_id"] \
-                    or reviewer_id in self._parties(rec) \
-                    or reviewer_id not in self._eligible(rec):
-                raise ReviewError(422, "coi_violation")
+            self._check_reviewer(principal, rec, reviewer_id)
             previous = (rec.state, rec.version,
                         rec.assigned_reviewer_id, record["state"])
             rec.state = "pending_review"

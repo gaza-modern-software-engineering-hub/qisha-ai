@@ -590,6 +590,12 @@ def _build_cells():
         for role, entries in roles.items():
             for action, scope in entries:
                 grant_type = _GRANTS.get((resource_type, role))
+                if resource_type in {"R12", "R20"} \
+                        and action is not Action.READ:
+                    # Individual-data grants cover reads only; the
+                    # R20 approve cell is governed by assigned scope,
+                    # SoD and step-up, not a read grant.
+                    grant_type = None
                 if resource_type in {"R07", "R08"} and role is Role.TRAINER:
                     allowed_states = ({"draft"} if action in (Action.CREATE, Action.UPDATE)
                                       else None)

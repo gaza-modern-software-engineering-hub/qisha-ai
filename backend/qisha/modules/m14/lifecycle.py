@@ -93,8 +93,8 @@ class LifecycleService:
             proposals = list(self._proposals.values())
         for prop in proposals:
             if prop["tenant_id"] == p["tenant_id"]:
-                items.append({k: prop[k] for k in (
-                    "category", "period", "state",
+                items.append({k: prop.get(k) for k in (
+                    "category", "period", "state", "version",
                     "automatic_deletion", "justification_ref")})
         return {"items": items}
 
@@ -134,15 +134,21 @@ class LifecycleService:
         if (p["tenant_id"], payload["category"],
                 idempotency_key) in self._proposals:
             raise LifecycleError(409, "conflict")
+        version = 1 + sum(
+            1 for prop in self._proposals.values()
+            if prop["tenant_id"] == p["tenant_id"]
+            and prop["category"] == payload["category"])
         record = {"tenant_id": p["tenant_id"],
                   "category": payload["category"], "period": payload["period"],
-                  "state": "proposed", "automatic_deletion": False,
+                  "state": "proposed", "version": version,
+                  "automatic_deletion": False,
                   "justification_ref": payload["justification_ref"],
                   "proposed_by": p["user_id"]}
         self._audit({"event_type": "retention.proposed",
                      "tenant_id": p["tenant_id"],
                      "actor_id": p["user_id"],
-                     "resource_ref": payload["category"]})
+                     "resource_ref": payload["category"],
+                     "version": version})
         key = (p["tenant_id"], payload["category"], idempotency_key)
         if key in self._proposals:
             raise LifecycleError(409, "conflict")

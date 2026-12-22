@@ -26,11 +26,15 @@ def attainment(score, target):
             or isinstance(target, (float, bool, str)):
         raise MeasurementError(422, "validation_failed")
     try:
-        score, target = Fraction(score), Fraction(target)
+        target = Fraction(target)
+        score = None if score is None else Fraction(score)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         raise MeasurementError(422, "validation_failed")
-    if score < 0 or target < 0 or target > 100:
+    if target < 0 or target > 100 \
+            or (score is not None and score < 0):
         raise MeasurementError(422, "validation_failed")
+    if score is None:
+        return {"state": "unavailable"}
     return {"state": "available", "met": score >= target,
             "gap": target - score if score < target else Fraction(0)}
 
@@ -73,6 +77,22 @@ def _aggregate(groups, disclosure_proof):
     versions = {g.get("instrument_version") for g in groups}
     if len(versions) != 1 or None in versions:
         raise MeasurementError(409, "incompatible_versions")
+    # AC-302: identical version labels do not make different full
+    # tool/skill/scale/target identities comparable.  Optional
+    # identity fields, when supplied on any group, must match on
+    # every group (absence on one side is a mismatch).
+    for field in ("program_id", "instrument_id", "skill_id",
+                  "scale_id", "target_id", "target_value", "bounds"):
+        values = []
+        for g in groups:
+            value = g.get(field)
+            if isinstance(value, (list, tuple)):
+                value = tuple(str(Fraction(item)) for item in value)
+            elif value is not None and field == "target_value":
+                value = str(Fraction(value))
+            values.append(value)
+        if len(set(values)) != 1:
+            raise MeasurementError(409, "incompatible_versions")
     composition = tuple(sorted(
         (str(g["group_id"]), str(Fraction(g["weight"])),
          str(Fraction(g["value"]))) for g in groups))

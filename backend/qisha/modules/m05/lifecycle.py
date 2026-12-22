@@ -23,6 +23,7 @@ class Finding:
     value: tuple | str | None
     status: str = "accepted"
     reason: str | None = None
+    column: str | None = None
 
 
 @dataclass(frozen=True)

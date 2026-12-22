@@ -128,4 +128,25 @@ Interim count after Batch 2: 47 VERIFIED, 1 IMPLEMENTATION_MISSING
 NFR-001..036: 2 verified_local (NFR-021, NFR-026), 1
 partial_local (NFR-027), 8 blocked_institutional, 25 not_run.
 
+Batch 3 evidence follow-up: 59 of the 71 B criteria are closed
+by backend-local evidence tests (tests/test_s4_batch3_*.py),
+including AC-002 (cohort period/declared versions and wrong-cohort
+measurement refusal; updateCohort interface absence is a separate
+contract-review item, not an AC-002 blocker), AC-108/AC-305
+(disposable PostgreSQL 18.7 as qisha_app: duplicate reimport
+collapses, same file in distinct institution scopes authorized
+separately), and AC-244 (Batch 1 notification now in-tree).
+12 B criteria remain partial: AC-107 (duplicate diagnostic
+position/original header order; real-PostgreSQL Store.read
+diagnostics proved), AC-201/AC-260 (OD-05), AC-011 (internal
+AUD-01 calculation proved and external withholding tested
+independently; display conflict documented, withholding kept
+without exception), AC-246 (cross-module section 9.2 linkage),
+and frontend/institutional remainders AC-040/230/232/247/249/
+256/265. Final classification after Batches 1-3: 106 VERIFIED,
+12 TEST_EVIDENCE_PARTIAL, 16 INTEGRATION_PENDING,
+1 IMPLEMENTATION_MISSING (AC-005, contract-blocked),
+45 OUTSIDE_BACKEND_OR_BLOCKED including 19 historical_reference.
+Detailed updated matrix is retained outside Git.
+
 Evidence: BL-032 focused 7/7 preliminary Python 3.12.3.
