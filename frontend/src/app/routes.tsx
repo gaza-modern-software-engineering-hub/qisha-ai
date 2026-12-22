@@ -167,6 +167,12 @@ const devRoutes: RouteObject[] = import.meta.env.DEV
         }),
       },
       {
+        path: '/dev/reports-preview/*',
+        lazy: async () => ({
+          Component: (await import('../features/reports/preview/ReportsPreview')).default,
+        }),
+      },
+      {
         path: '/dev/data-import-preview',
         lazy: async () => ({
           Component: (await import('../features/data-import/preview/DataImportPreview')).default,

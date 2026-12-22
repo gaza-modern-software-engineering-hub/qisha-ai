@@ -139,7 +139,7 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
 
-**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phases 11 and 12 (Reports, Governance) exist only as design handoff packages.
+**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phase 11 (Reports) is described below; Phase 12 (Governance) exists only as a design handoff package.
 
 ### Global appearance (Light / Dark / System) — ships in production
 
@@ -186,7 +186,7 @@ Prediction target, model/NLP specification and validation, explanation method, i
 
 ## Phase 10 — Skill Passport (development preview)
 
-**Status: implementation checkpoint in local commit `cf47bba` (not pushed); closure corrections pending approval.**
+**Status: committed and pushed (`cf47bba`, closure corrections `c63c239`, responsive navigation-tab fix `f3d4c66`) on PR #14, which remains a Draft.** The navigation fix lets the section tabs wrap/scroll with edge fades instead of clipping at narrow widths; Reports (Phase 11) reuses the same tab pattern.
 
 - Routes (DEV-guarded): `/dev/skill-passport-preview`, `/:participantRef`, `/:participantRef/profile`, `/:participantRef/evidence`, `/:participantRef/preview`. Code: `src/features/skill-passport/`.
 - Views: Overview, Individual Passport, Skill Profile & Progress, Evidence & History, Document Preview. Preview states: ready, loading, empty, error, no results, plus missing-data (P-1022), insufficient-evidence (P-1001) and partial-history (P-1009) participants.
@@ -195,3 +195,18 @@ Prediction target, model/NLP specification and validation, explanation method, i
 - No ranking, levels, readiness, predictions, certificates, verification codes, sharing or export. PDF export is a disabled placeholder.
 - Data is the shared synthetic dataset; `fixtures/expectedMetrics.json` is used by tests only. UI strings of the `skillPassport` namespace are in the shared locale JSON, so strings (not data or routes) ship in the production bundle, like earlier dev-only modules.
 - Verified with automated tests and Chromium emulation. No real devices, Safari or screen readers; no WCAG conformance claim.
+
+## Phase 11 — Reports (development preview)
+
+**Status: implemented locally, not committed, not pushed. Awaiting approval.**
+
+- Routes (DEV-guarded, absent from production builds): `/dev/reports-preview` (Overview), `/configure`, `/training`, `/skills`, `/institution`, `/document`. Code: `src/features/reports/`. The nav item `reports` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
+- Screens: Overview (summary, seven provisional categories, illustrative sample entries with search/type/status/period filters in the URL, cards or table), Configure (type, program, cohort, period, language, title, participant detail, sections, validation that blocks the preview with a stated reason, coverage and missing-data warnings), Training and assessment, Skills and participants, Institutional (all three render the selected sections), and a paper-style A4 Document preview (Fit Width and manual zoom 30–150%, page navigation, section jump, always-light paper).
+- States: ready, loading, empty, error, no results, insufficient evidence, partial data, restricted (illustrative) and an invalid report reference.
+- Metrics reuse `analytics/metrics` (`scope`, `aggregate`), so figures cannot diverge from Analytics; tests reconcile them with the Skill Passport evidence model. Missing is never shown as zero (a recorded zero is valid), cohorts are never merged, and complete pairs below 3 are not reported (the 3-pair threshold and the 0–100 reference level of 70 are **illustrative**, not institutional policy).
+- Reconciliation (tests in `reconciliation.test.ts`): Reports pairs are **enrolment-level** and Skill Passport evidence is **skill-slot-level**; they are classified consistently per program, cohort, skill and date boundary (including recorded zeros, scheduled/unscored records and the same participant in two cohorts) but are different measures with different totals by design (14 enrolment pairs vs 38 complete slots). Duplicate eligible records are not resolved by Reports and need an approved retake policy.
+- Privacy: participant-level pseudonymous reporting is an **unresolved production policy decision**; server-side suppression is not implemented. Period presets use a fixed illustrative fixture date (2026-12-11).
+- Defaults: aggregate reporting; pseudonymous references (`P-####`) only on request; named participants are unavailable. AI Insights Summary stays unavailable until approved ML/NLP contracts exist. Report language is independent of the interface language.
+- Not implemented by design: real PDF export or printing, backend generation, persistence, authorization, sharing, certificates, verification codes, QR. Nothing is generated or downloaded.
+- Data is the shared synthetic dataset; the sample entries in `fixtures/samples.ts` are labelled illustrative. Strings of the `reports` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
+- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend contracts, export requirements, authorization and known limitations are documented in the Phase 11 review package (`PHASE11_*.md`), as `docs/` is local-only by repository policy.
