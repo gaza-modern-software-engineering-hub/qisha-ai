@@ -82,13 +82,14 @@ against the approved private
 sources held outside Git (never uploaded): 368 unique ids,
 backlog requirement ids match the FR/NFR rows, crosswalk covers
 32 tasks and all 180 AC. Evidence reconciliation (2026-12-22) matched every AC to
-specific test files/cases in the actual code: 38 verified,
-108 partial (proven part + remaining gap documented per AC),
-2 not_run, 1 blocked, 3 owner_decision, 5 frontend,
-4 institutional, 19 historical_reference. AC-029/040/041/232
-are no longer blocked by their historical deferred-slice design
-state: BL-018/019/020 implemented them (AC-029/041 verified,
-AC-040/232 partial). Detailed matrix is retained outside Git.
+specific test files/cases in the actual code, then reclassified
+against the official AC texts (FR-linked interfaces are not
+mandatory per AC unless the AC or contract says so):
+42 VERIFIED, 71 TEST_EVIDENCE_MISSING, 16 INTEGRATION_PENDING,
+6 IMPLEMENTATION_MISSING (AC-005, AC-036, AC-210, AC-228,
+AC-248, AC-274), 45 OUTSIDE_BACKEND_OR_BLOCKED including the
+19 historical_reference criteria. Detailed matrix is retained
+outside Git.
 NFR-001..036: 1 verified_local (NFR-026), 2 partial_local
 (NFR-021 scan_output has no production caller; NFR-027
 calculation-result failure surface untested), 8
