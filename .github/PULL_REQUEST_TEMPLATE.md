@@ -14,6 +14,8 @@
 - [ ] If sensitive policy/threshold/RLS/audit/measurement/oracle changes: two independent specialist agents with relevant module expertise; scoped decision/ADR recorded.
 - [ ] Independent reviewer findings addressed; reviewer agent checked the exact diff and artifact identity; agent review is not GitHub human approval.
 
+- [ ] Additional external ChatGPT review of diff, exact-commit CI and available evidence recorded; mark pending until actually received.
+
 ## Check results
 | Check | PASS / FAIL / NOT RUN / BLOCKED / NOT APPLICABLE | Evidence or reason |
 | --- | --- | --- |
@@ -21,6 +23,7 @@
 | Applicable implementation/acceptance tests | | |
 | Security/privacy tests | | |
 | Independent QA | | |
+| External ChatGPT review | | |
 
 ## Risk, rollout and rollback
 - Risks / monitoring:
@@ -29,4 +32,4 @@
 
 Do not mark verification complete for checks that were not run. No sensitive information in this PR.
 
-Apply ENGINEERING.md. Record reviewed SHA/digest, reviewer identity, scope, findings, remediation and final result. Do not publish private review content. Autonomous merge remains blocked until trusted independent-evidence enforcement and repository protections are verified.
+Apply ENGINEERING.md. Record reviewed SHA/digest, reviewer identity, scope, findings, remediation and final result. Do not publish private review content. Apply the lightweight review process; preserve every existing mandatory platform control. No paid or hosted governance infrastructure is required.

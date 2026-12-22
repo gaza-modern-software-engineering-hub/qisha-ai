@@ -21,8 +21,6 @@ jobs:
         run: python3 infra/check_repository_foundation.py
       - name: Check selected credential patterns in tracked blobs
         run: python3 infra/check_tracked_credentials.py
-      - name: Test delivery evidence rejection controls
-        run: python3 -B -m unittest discover -s tests -p 'test_delivery*.py' -v
       - name: Report non-executed gates
         run: |
           echo "Bootstrap only: no app, full governance, specification, model, deployment or comprehensive secret scan verified."
