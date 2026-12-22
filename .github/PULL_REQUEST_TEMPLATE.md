@@ -14,8 +14,6 @@
 - [ ] If sensitive policy/threshold/RLS/audit/measurement/oracle changes: two independent specialist agents with relevant module expertise; scoped decision/ADR recorded.
 - [ ] Independent reviewer findings addressed; reviewer agent checked the exact diff and artifact identity; agent review is not GitHub human approval.
 
-- [ ] Additional external ChatGPT review of diff, exact-commit CI and available evidence recorded; mark pending until actually received.
-
 ## Check results
 | Check | PASS / FAIL / NOT RUN / BLOCKED / NOT APPLICABLE | Evidence or reason |
 | --- | --- | --- |
@@ -23,7 +21,6 @@
 | Applicable implementation/acceptance tests | | |
 | Security/privacy tests | | |
 | Independent QA | | |
-| External ChatGPT review | | |
 
 ## Risk, rollout and rollback
 - Risks / monitoring:
