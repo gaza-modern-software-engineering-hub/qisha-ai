@@ -81,8 +81,7 @@ class AggregateCommandPostgresTests(unittest.TestCase):
             db.autocommit=True
             return db
         selected_group={"id":None}
-        def authority(db,scope,action):
-            client.fixture.bind(db)
+        def current_authority(db,scope,action):
             if not bind_postgres_import_request(db,env,client.session_policy):return None
             actor=postgres_current_session(db,me.identifier)
             if actor is None or actor.role.value!="MEOfficer" or not actor.covers((scope["program_id"],scope["cohort_id"],selected_group["id"])):
@@ -94,8 +93,11 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                        (scope["program_id"],scope["cohort_id"],selected_group["id"],"me")
                        and f.revoked_at is None for f in facts):return None
             return tenant,actor.user_id
+        def authority(db,scope,action):
+            client.fixture.bind(db)
+            return current_authority(db,scope,action)
         store=Store(connect,authority,append_import_event,
-                    lambda db,scope,action,actor:authority(db,scope,action)==actor)
+                    lambda db,scope,action,actor:current_authority(db,scope,action)==actor)
         def worker(job):
             lease=str(uuid4())
             with connect("postgres") as db:
