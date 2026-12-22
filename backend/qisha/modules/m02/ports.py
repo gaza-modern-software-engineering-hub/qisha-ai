@@ -145,3 +145,9 @@ def create_postgres_audit_authority(*, staff_reader, record_event):
     from .audit_access import PostgresAuditAuthority
 
     return PostgresAuditAuthority(staff_reader, record_event)
+
+
+def read_postgres_aggregate_inputs(sql, session_proof, requests):
+    """Read only canonically authorized R13 input evidence."""
+    from .aggregation_access import read_aggregate_inputs
+    return read_aggregate_inputs(sql, session_proof, requests)

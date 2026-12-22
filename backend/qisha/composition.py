@@ -392,3 +392,9 @@ def create_postgres_audit_profile(*, application_dsn, open_application,
         return proof
 
     return create_audit_http_app(service=service, resolve_principal=resolve_proof, retry_after=retry_after)
+
+
+def create_postgres_aggregation_profile(*, open_application):
+    """Bind R13 aggregation to canonical database authority and committed runs."""
+    from qisha.modules.m11.ports import create_postgres_aggregation_service
+    return create_postgres_aggregation_service(open_application=open_application)
