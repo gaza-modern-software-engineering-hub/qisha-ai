@@ -1,0 +1,15 @@
+# Engineering operating model
+
+Version 2.1.0. Authority: the Product Owner's final PR57 vendor-neutral clarification. This supersedes earlier engineering-only human approval and infrastructure activation requirements. Product human decision contracts and institutional permissions remain effective.
+
+The engineering team coordinates implementation, tests and remediation. Engineering and functional decisions within approved project authority are delegated to the engineering team, including architecture, security, database design and contract reconciliation. Record consequential decisions with scope, rationale and verification; do not seek repetitive discretionary Product Owner confirmation. Use parallel work where safe and one consolidated review/remediation cycle; unresolved blockers still require correction and verification.
+
+Actual specialist subagents independent of the implementation agent review architecture, security, database integrity, contract compliance and QA as applicable. Sensitive changes require two independent specialists with relevant expertise. Record reviewer identity, reviewed commit or exact artifact digest, scope, findings and severity, remediation and final result. Later changes invalidate affected review evidence. Agent review never represents a GitHub-native human approval.
+
+External AI consultation is optional and does not create an integration dependency or approval requirement. Keep tool-specific coordination and review records local where appropriate. Never fabricate human reviews or approvals.
+
+Delivery requires the applicable functional acceptance criteria, successful relevant tests and CI for the current commit, and independent review with no unresolved blockers. Assess authorization, privacy, tenant isolation, separation of duties, contracts, architecture and database/migration safety to the extent affected. Record justified inapplicability for unaffected areas. Inactive functionality is incomplete; CI success alone does not establish functional acceptance. NOT RUN, BLOCKED or skipped checks cannot support PASS.
+
+Use pull requests and preserve all mandatory platform protections and checks. Comply with any enforced human approval; report it accurately rather than impersonating it or bypassing it. Do not use unauthorized direct or force pushes. No paid subscription, plan upgrade, custom GitHub App, independently hosted publisher, signed evidence service or mandatory executor/gateway deployment is required for this lightweight model. Existing repository CI remains in place. Recorded reviews and exact-commit evidence support engineering decisions without claiming server-enforced governance automation.
+
+Preserve application-level human decisions, institutional authorization, privacy, security, tenant isolation, separation of duties and licensing. This authority grants no institutional appointment, real-data permission, model activation or production authorization. Reconcile controlled references through scoped successor amendments; retain sealed originals and historical provenance. Keep private instructions, source references, review artifacts, raw data and secrets local.

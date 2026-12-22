@@ -79,7 +79,8 @@ CREATE FUNCTION int001_private.account_state_reviewer(request gov.account_state_
     checked_at timestamptz) RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT expert NOT IN (request.requester_id, request.subject_id) AND EXISTS (
         SELECT 1 FROM gov.independent_delegation AS d WHERE (d.tenant_id,d.expert_id,d.auth_epoch) = (request.tenant_id,expert,epoch)
-          AND d.may_decide_account AND d.revoked_at IS NULL AND d.validity @> checked_at
+          AND d.purpose = 'r02_authority_review' AND d.may_decide_account
+          AND d.revoked_at IS NULL AND d.validity @> checked_at
           AND d.delegated_by NOT IN (request.requester_id, request.subject_id)
           AND (d.scope_ref IS NULL OR d.scope_ref = coalesce(request.group_id,request.cohort_id,request.program_id)));
 $$;

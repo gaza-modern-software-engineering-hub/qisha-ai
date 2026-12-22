@@ -1,5 +1,38 @@
-"""S2-COMPLETE-BL-029 scoped audit chronology read (API-AU-01/02/04)."""
-import hashlib
+"""Persisted, scoped R24 audit chronology and internal chain status."""
+
+import base64
+from datetime import datetime, timezone
+import hmac
+import json
+import re
+from uuid import UUID, uuid4
+
+from psycopg import Error, errors
+from psycopg.rows import tuple_row
+
+from .import_chain import IMPORT_CHAIN_TYPES, import_chain_hash
+
+
+_RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+_HEX_HASH = re.compile(r"[0-9a-f]{64}")
+_CURSOR_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,512}")
+_PAGE = """
+    SELECT event_id, occurred_at, action, resource_type, resource_ref, outcome,
+           program_id::text, cohort_id::text, group_id::text
+    FROM app.read_r24_audit(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+_CHAIN = """
+    SELECT chain_seq, tenant_id::text, id, event_type, actor_id, resource_id,
+           outcome, reason_code, versions, justification_ref::text, prev_hash, event_hash
+    FROM audit.audit_event
+    WHERE tenant_id = %s
+      AND (event_hash IS NOT NULL OR prev_hash IS NOT NULL OR event_type = ANY(%s))
+    ORDER BY chain_seq
+"""
+
 
 class ReviewError(Exception):
     def __init__(self, status, code):
@@ -7,155 +40,223 @@ class ReviewError(Exception):
         self.status = status
         self.code = code
 
-CATEGORIES = {
-    "TrainingManager": ("review.", "action."),
-    "MEOfficer": ("import.", "triage."),
-    "ExpertApprover": ("review.", "escalation.", "loop."),
-}
-SAFE_FIELDS = ("id", "tenant_id", "cohort_id", "action",
-               "resource_type", "resource_ref", "actor_id",
-               "occurred_at", "chain_seq", "event_hash")
+
+def _utc(value):
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _parse_time(value):
-    from datetime import datetime, timezone
-    try:
-        parsed = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00"))
-    except ValueError:
+def _time_bound(value):
+    if value is None:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    try:
+        if isinstance(value, str) and _RFC3339.fullmatch(value):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            raise ValueError
+        return value.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ReviewError(422, "validation_failed") from None
 
 
-def _time_at_least(value, bound):
-    parsed, limit = _parse_time(value), _parse_time(bound)
-    if limit is None:
+def _validate_filter(value, limit):
+    if value is not None and (
+            not isinstance(value, str) or not 1 <= len(value) <= limit
+            or not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value)):
         raise ReviewError(422, "validation_failed")
-    return parsed is not None and parsed >= limit
 
 
-def _time_at_most(value, bound):
-    parsed, limit = _parse_time(value), _parse_time(bound)
-    if limit is None:
-        raise ReviewError(422, "validation_failed")
-    return parsed is not None and parsed <= limit
+def _event_id(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _project(row):
+    identifier, when, action, resource_type, safe_ref, outcome, *_ = row
+    event = {"event_id": identifier, "occurred_at": _utc(when), "action": action, "outcome": outcome}
+    if resource_type is not None:
+        event["resource_type"] = resource_type
+    if safe_ref is not None:
+        event["resource_ref"] = safe_ref
+    return event
+
+
+def _chain_status(db, tenant):
+    status = {"verification": "not_run", "anchor_state": "not_configured"}
+    previous = "0" * 64
+    head = None
+    # A single PostgreSQL cursor retains one statement snapshot while streaming.
+    with db.cursor(name="r24_import_chain", row_factory=tuple_row) as cursor:
+        cursor.itersize = 512
+        cursor.execute(_CHAIN, (tenant, list(IMPORT_CHAIN_TYPES)))
+        for sequence, row_tenant, identifier, event_type, actor, batch, outcome, reason, versions, justification, predecessor, digest in cursor:
+            if event_type not in IMPORT_CHAIN_TYPES:
+                return status
+            if (row_tenant != tenant or type(sequence) is not int or sequence <= 0
+                    or head is not None and sequence <= head or predecessor != previous
+                    or not isinstance(digest, str) or not _HEX_HASH.fullmatch(digest)):
+                return {**status, "verification": "broken"}
+            expected = import_chain_hash(previous, row_tenant, identifier, event_type,
+                                         actor, batch, outcome, reason, versions, justification)
+            if not hmac.compare_digest(digest, expected):
+                return {**status, "verification": "broken"}
+            previous = digest
+            head = sequence
+    if head is not None:
+        return {**status, "verification": "intact", "head_seq": head,
+                "last_verified_at": _utc(datetime.now(timezone.utc))}
+    return status
 
 
 class AuditReadService:
-    def __init__(self, events, *, permit):
-        self._events = events
-        self._permit = permit
+    """Enforce R24 in the bound application transaction before any release."""
 
-    def _visible(self, principal, event):
-        if event.get("tenant_id") != principal["tenant_id"]:
-            return False
-        role = principal["role"]
-        if role == "OrgAdmin":
-            return self._permit(
-                principal, "R25", "READ",
-                {"cohort_id": event.get("cohort_id")}) is True
-        prefixes = CATEGORIES.get(role, ())
-        if not str(event.get("action", "")).startswith(prefixes):
-            return False
-        if role == "ExpertApprover" and event.get(
-                "actor_id") != principal["user_id"] and not str(
-                event.get("action", "")).startswith("escalation."):
-            return False
-        return self._permit(
-            principal, "R25", "READ",
-            {"cohort_id": event.get("cohort_id")}) is True
+    def __init__(self, *, open_application, authority, cursor_key):
+        if not isinstance(cursor_key, bytes) or len(cursor_key) < 32:
+            raise ValueError("A server-owned audit cursor key of at least 32 bytes is required")
+        self._open_application = open_application
+        self._authority = authority
+        self._cursor_key = cursor_key
 
-    def _check(self, principal):
-        if not isinstance(principal, dict) or not all(
-                isinstance(principal.get(k), str) and principal[k]
-                for k in ("tenant_id", "user_id", "role")):
-            raise ReviewError(403, "forbidden")
+    def _run(self, proof, operation):
+        if not isinstance(proof, str) or not proof:
+            raise ReviewError(401, "unauthenticated")
+        opened = False
+        try:
+            with self._open_application(proof) as db:
+                opened = True
+                db.execute("SET LOCAL statement_timeout = '5s'")
+                db.execute("SET LOCAL lock_timeout = '2s'")
+                actor = self._authority.current(db, proof)
+                if actor is None:
+                    raise ReviewError(401, "unauthenticated")
+                # Normal denials are returned here and raised only after the
+                # transaction commits its canonical access decision.
+                result = operation(db, actor)
+                # The authority fence prevents concurrent revocation, but
+                # the session or a role binding can expire while the read runs.
+                if self._authority.current(db, proof) != actor:
+                    self._authority.deny(db, actor, "unauthenticated")
+                    result = ReviewError(401, "unauthenticated")
+        except (errors.InsufficientPrivilege, PermissionError):
+            if not opened:
+                raise ReviewError(401, "unauthenticated") from None
+            raise ReviewError(503, "audit_unavailable") from None
+        except (Error, OSError):
+            raise ReviewError(503, "audit_unavailable") from None
+        if isinstance(result, ReviewError):
+            raise result
+        return result
 
-    def list_events(self, principal, *, resource_type=None,
-                    resource_ref=None, action=None,
-                    from_time=None, to_time=None):
-        self._check(principal)
-        for bound in (from_time, to_time):
-            if bound is not None and _parse_time(bound) is None:
-                raise ReviewError(422, "validation_failed")
-        out = []
-        for event in sorted(
-                self._events,
-                key=lambda e: (e.get("chain_seq") or 0)):
-            if not self._visible(principal, event):
-                continue
-            if resource_type and event.get(
-                    "resource_type") != resource_type:
-                continue
-            if action and event.get("action") != action:
-                continue
-            if resource_ref and (event.get("resource_ref")
-                    or event.get("resource_id")) != resource_ref:
-                continue
-            if from_time and not _time_at_least(
-                    event.get("occurred_at"), from_time):
-                continue
-            if to_time and not _time_at_most(
-                    event.get("occurred_at"), to_time):
-                continue
-            row = {k: event.get(k) for k in SAFE_FIELDS}
-            row["resource_ref"] = row["resource_ref"] or \
-                event.get("resource_id")
-            out.append(row)
-        return out
+    def _rows(self, db, proof, *, event_id=None, filters=(None,) * 5,
+              before=(None, None), limit=1):
+        with db.cursor(row_factory=tuple_row) as cursor:
+            return cursor.execute(_PAGE, (proof, event_id, *filters, *before, limit)).fetchall()
 
-    def get_event(self, principal, event_id):
-        self._check(principal)
-        for event in self._events:
-            if event.get("id") == event_id and self._visible(
-                    principal, event):
-                row = {k: event.get(k) for k in SAFE_FIELDS}
-                row["resource_ref"] = row["resource_ref"] or \
-                    event.get("resource_id")
-                return row
-        raise ReviewError(404, "not_found")
+    def _cursor_binding(self, actor, scopes, filters, limit):
+        resource_type, resource_ref, action, from_time, to_time = filters
+        return json.dumps([
+            actor.tenant_id, actor.user_id, actor.session_id, actor.auth_epoch,
+            actor.role.value, actor.bindings, scopes, resource_type, resource_ref, action,
+            _utc(from_time) if from_time is not None else None,
+            _utc(to_time) if to_time is not None else None, limit,
+        ], separators=(",", ":")).encode()
 
-    def chain_status(self, principal):
-        self._check(principal)
-        if principal["role"] != "OrgAdmin" or self._permit(
-                principal, "R25", "READ",
-                {"cohort_id": None}) is not True:
-            raise ReviewError(403, "forbidden")
-        events = [e for e in self._events
-                  if e.get("tenant_id") == principal["tenant_id"]
-                  and e.get("event_hash")]
-        events.sort(key=lambda e: e.get("chain_seq") or 0)
-        prev = "0" * 64
-        valid = True
-        last_seq = None
-        for event in events:
-            if last_seq is not None and (
-                    event.get("chain_seq") or 0) <= last_seq:
-                valid = False
-                break
-            last_seq = event.get("chain_seq")
-            if event.get("prev_hash") != prev:
-                valid = False
-                break
-            import json as _json
-            canonical = _json.dumps(
-                [event.get("tenant_id"), event.get("id"),
-                 event.get("action"), event.get("actor_id"),
-                 event.get("resource_ref") or event.get("resource_id"),
-                 event.get("outcome"), event.get("reason_code")],
-                separators=(",", ":"), sort_keys=True)
+    def _cursor_signature(self, binding, payload):
+        return hmac.digest(self._cursor_key, b"R24 audit cursor\0" + binding + b"\0" + payload, "sha256")
+
+    def _encode_cursor(self, binding, row):
+        payload = json.dumps([_utc(row[1]), row[0]], separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(payload + self._cursor_signature(binding, payload)).decode().rstrip("=")
+
+    def _decode_cursor(self, binding, cursor):
+        if cursor is None:
+            return None, None
+        if not isinstance(cursor, str) or not _CURSOR_TOKEN.fullmatch(cursor):
+            raise ReviewError(400, "malformed_request")
+        try:
+            encoded = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+            payload, supplied = encoded[:-32], encoded[-32:]
+            if (base64.urlsafe_b64encode(encoded).decode().rstrip("=") != cursor
+                    or not hmac.compare_digest(supplied, self._cursor_signature(binding, payload))):
+                raise ValueError
+            when, identifier = json.loads(payload)
+            if not _event_id(identifier):
+                raise ValueError
+            return _time_bound(when), identifier
+        except (TypeError, ValueError, UnicodeError, ReviewError):
+            raise ReviewError(400, "malformed_request") from None
+
+    def deny(self, proof, code, resource_id=None):
+        """Record a transport denial without persisting request-provided references."""
+        return self._run(proof, lambda db, actor: self._authority.deny(db, actor, code))
+
+    def list_events(self, proof, *, resource_type=None, resource_ref=None,
+                    action=None, from_time=None, to_time=None, limit=50, cursor=None,
+                    request_id=None):
+        def read(db, actor):
             try:
-                expected = hashlib.sha256(
-                    bytes.fromhex(prev)
-                    + canonical.encode()).hexdigest()
-            except (TypeError, ValueError):
-                valid = False
-                break
-            if event.get("event_hash") != expected:
-                valid = False
-                break
-            prev = event.get("event_hash")
-        return {"valid": valid, "events": len(events),
-                "head_hash": prev}
+                _validate_filter(resource_type, 64)
+                _validate_filter(resource_ref, 256)
+                _validate_filter(action, 64)
+                lower, upper = _time_bound(from_time), _time_bound(to_time)
+                if ((lower is not None and upper is not None and lower > upper)
+                        or type(limit) is not int or not 1 <= limit <= 200):
+                    raise ReviewError(422, "validation_failed")
+                filters = resource_type, resource_ref, action, lower, upper
+                scopes = self._authority.scope_binding(db, proof, actor)
+                binding = self._cursor_binding(actor, scopes, filters, limit)
+                before = self._decode_cursor(binding, cursor)
+            except ReviewError as rejected:
+                self._authority.deny(db, actor, rejected.code)
+                return rejected
+            if not self._authority.permitted(db, proof, actor, "API-AU-01"):
+                return ReviewError(403, "forbidden")
+            rows = self._rows(db, proof, filters=filters, before=before, limit=limit + 1)
+            has_more = len(rows) > limit
+            items = rows[:limit]
+            if not self._authority.permit_page(db, proof, actor, items):
+                return ReviewError(403, "forbidden")
+            return {
+                "data": [_project(row) for row in items],
+                "page": {
+                    "has_more": has_more,
+                    "next_cursor": self._encode_cursor(binding, items[-1]) if has_more else None,
+                },
+                # The guarded PostgreSQL profile permits only L2 synthetic tenants.
+                "meta": {"privacy_level": "L2", "synthetic": True,
+                         "request_id": request_id or str(uuid4())},
+            }
+
+        return self._run(proof, read)
+
+    def get_event(self, proof, event_id):
+        def read(db, actor):
+            if not _event_id(event_id):
+                self._authority.deny(db, actor, "not_found")
+                return ReviewError(404, "not_found")
+            rows = self._rows(db, proof, event_id=event_id)
+            if not rows:
+                self._authority.deny(db, actor, "not_found")
+                return ReviewError(404, "not_found")
+            row, = rows
+            if not self._authority.permitted(
+                    db, proof, actor, "API-AU-02", event_id=event_id, scope=row[6:9]):
+                return ReviewError(404, "not_found")
+            return _project(row)
+
+        return self._run(proof, read)
+
+    def chain_status(self, proof):
+        def read(db, actor):
+            if not self._authority.permitted(db, proof, actor, "API-AU-04"):
+                return ReviewError(403, "forbidden")
+            return _chain_status(db, actor.tenant_id)
+
+        return self._run(proof, read)
+
+
+def create_postgres_audit_service(*, open_application, authority, cursor_key):
+    return AuditReadService(open_application=open_application, authority=authority,
+                            cursor_key=cursor_key)
