@@ -97,6 +97,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
         if not raw_only and kind == "raw":
             if occasion == "pre":
                 raw_pre.add(member)
+                exclusions["EX-PRE-INCOMPATIBLE"] += 1
             else:
                 exclusions["EX-NO-BOUNDS"] += 1
             continue
@@ -128,11 +129,9 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
             if (member, "post") not in attempts:
                 exclusions["EX-MISSING-POST"] += 1
             continue
-        if member in raw_pre:
-            exclusions["EX-PRE-INCOMPATIBLE"] += 1
-        elif pre is not None:
+        if pre is not None:
             pairs.append(post - pre)
-        elif (member, "pre") not in attempts:
+        elif member not in raw_pre and (member, "pre") not in attempts:
             exclusions["EX-MISSING-PRE"] += 1
         if target is not None:
             valid = applicability.get(member, universal_applicability)

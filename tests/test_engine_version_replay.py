@@ -48,3 +48,19 @@ class EngineVersionReplayTests(unittest.TestCase):
         source["observations"][1]["value_kind"] = "unknown"
         with self.assertRaisesRegex(ValueError, "invalid_value_kind"):
             CalculationRun.create(snapshot=source)
+
+    def test_incompatible_attempt_does_not_remove_a_valid_comparable_pair(self):
+        from datetime import datetime, timezone
+        source = self.tagged()
+        source["observations"].insert(1, {
+            "member": "p1", "occasion": "pre", "score": "70", "status": "accepted",
+            "value_kind": "normalized", "assessed_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        })
+        source["observations"][0]["assessed_at"] = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        source["observations"][-1]["assessed_at"] = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        source["observations"][-1]["score"] = "90"
+        result = CalculationRun.create(snapshot=source).result
+        self.assertEqual((result["K"], result["V"], result["A"]), (1, 1, 1))
+        self.assertEqual(result["improvement_pp"], Fraction(20))
+        self.assertEqual(result["exclusions"]["EX-PRE-INCOMPATIBLE"], 1)
+        self.assertNotIn("EX-MISSING-PRE", result["exclusions"])
