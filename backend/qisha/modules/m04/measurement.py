@@ -2,6 +2,7 @@
 from datetime import date
 from decimal import Decimal
 from json import loads
+from re import fullmatch
 
 from .skill_definition import Rejected, canonical, fingerprint, identifier, token
 
@@ -66,7 +67,10 @@ def validate(kind, content):
                 require(token(item["def_version"], 20))
             else:
                 require(item.keys() == {"item_version_id", "weight"})
-                require(number(item["weight"]) > 0)
+                weight = item["weight"]
+                require(type(weight) is str and len(weight) <= 40
+                        and fullmatch(r"[0-9]+(?:\.[0-9]+)?", weight))
+                require(0 < Decimal(weight) <= 10**12)
     return canonical(content).decode()
 
 

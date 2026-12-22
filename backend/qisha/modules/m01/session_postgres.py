@@ -7,10 +7,11 @@ import psycopg
 from psycopg.rows import tuple_row
 
 from .authority_postgres import lock_current_session, trusted_csrf_proof
-from .contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck
+from .contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck, TenantLabel
 from .session import (
     AuthenticationResult, AuthReasonCode, CookiePolicy, Identity, IssuedSession,
-    MfaOption, SessionPolicy, SessionResolution, SessionStatus, _digest, _identified,
+    MfaOption, SessionDescription, SessionPolicy, SessionResolution, SessionStatus,
+    _digest, _identified,
 )
 
 
@@ -220,6 +221,25 @@ class PostgresSessionService:
     def current(self, identifier, *, allow_scoped=False):
         return self.resolve(identifier, allow_scoped=allow_scoped).identity
 
+    def describe(self, identifier, csrf_token):
+        """Return the current session projection from the canonical authority."""
+        if not _identified(identifier) or len(identifier) > 256:
+            return None
+        if not _identified(csrf_token) or len(csrf_token) > 256:
+            csrf_token = None
+        with self.open_application(identifier) as sql:
+            row = _query(sql, "SELECT * FROM app.int001_describe_session(%s,%s)",
+                         (identifier, csrf_token))
+        if row is None:
+            return None
+        tenant, user, epoch, role, available, label, csrf_valid = row
+        return SessionDescription(
+            identity=Identity(str(tenant), str(user), Role(role), epoch),
+            available_roles=tuple(Role(value) for value in available),
+            tenant_label=TenantLabel(privacy_level="L2", synthetic=True, display_name=label),
+            csrf_token=csrf_token if csrf_valid else None,
+        )
+
     def check_unsafe(self, identifier, proof, *, allow_scoped=False):
         if not _identified(identifier) or len(identifier) > 256:
             return SessionCheck.UNAUTHENTICATED
@@ -237,6 +257,16 @@ class PostgresSessionService:
         with self.open_application(identifier) as sql:
             status, = _query(sql, "SELECT app.int001_logout(%s,%s)", (identifier, self._csrf(proof)))
         return status
+
+    def revoke_others(self, identifier, proof=None):
+        """S-08 on PostgreSQL: keep current, revoke others, step-up gated."""
+        if not _identified(identifier) or len(identifier) > 256:
+            return None
+        with self.open_application(identifier) as sql:
+            revoked, = _query(
+                sql, "SELECT app.int001_revoke_others(%s,%s)",
+                (identifier, self._csrf(proof)))
+        return revoked
 
     def role_covers(self, actor, scope=None):
         identifier = getattr(actor, "session_id", None)
