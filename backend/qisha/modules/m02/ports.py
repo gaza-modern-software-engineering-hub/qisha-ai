@@ -11,6 +11,14 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class ImportRequestRejected(PermissionError):
+    """M01 rejected authentication or verification of an unsafe import request."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 class RosterAuthorityUnavailable(Exception):
     """Roster preflight could not verify current authority."""
 

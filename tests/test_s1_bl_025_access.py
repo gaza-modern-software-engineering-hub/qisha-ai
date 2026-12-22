@@ -40,6 +40,17 @@ class AccessTests(unittest.TestCase):
         self.sessions.current.return_value = None
         self.assertFalse(access.permit(self.scope, "read"))
 
+    def test_escalation_requires_r11_scope_and_current_step_up(self):
+        access = self.make()
+        command = access.permit_quarantine_escalation
+        self.assertTrue(command(self.scope, "case"))
+        self.assertFalse(command(dict(self.scope, cohort_id="foreign"), "case"))
+        self.assertFalse(command(dict(self.scope, group_id="group"), "case"))
+        self.sessions.has_fresh_step_up.return_value = False
+        self.assertFalse(command(self.scope, "case"))
+        self.sessions.current.return_value = None
+        self.assertFalse(command(self.scope, "case"))
+
     def test_csrf(self):
         self.sessions.check_unsafe.return_value = SessionCheck.CSRF_REJECTED
         with self.assertRaises(PermissionError):

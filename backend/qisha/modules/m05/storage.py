@@ -505,6 +505,33 @@ class Store:
             self._audit_denial(scope, denied)
             raise PermissionError from None
 
+    def escalate_case(self, scope, case, command, *, proof, csrf):
+        """Execute the restricted disposable I-13 command on the bound request."""
+        from .quarantine import QuarantineError
+
+        action = ("read", "case", case)
+        with self.connect() as db, db.transaction():
+            self._bind(db, scope, action)
+            result = db.execute(
+                "SELECT app.quarantine_escalate(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (proof, csrf, scope["program_id"], scope["cohort_id"], case, command.version,
+                 command.reason_code, command.reason_note, command.replay_key),
+            ).fetchone()[0]
+            code = result.get("code")
+            if code in {"forbidden", "not_found"}:
+                raise PermissionError
+            if code:
+                status, public_code = {
+                    "unauthenticated": (401, "unauthenticated"),
+                    "csrf_rejected": (403, "csrf_rejected"),
+                    "invalid_request": (422, "validation_failed"),
+                    "version_conflict": (412, "precondition_failed"),
+                    "state_conflict": (409, "state_conflict"),
+                    "idempotency_conflict": (409, "idempotency_key_reused"),
+                }.get(code, (503, "unavailable"))
+                raise QuarantineError(status, public_code)
+            return result
+
     def trainees(self, scope, prefix=None, limit=200, after=None):
         """P-15 projects pseudonyms from the current frozen roster in scope."""
         if (not 1 <= limit <= 201 or (prefix is not None and not 3 <= len(prefix) <= 64)

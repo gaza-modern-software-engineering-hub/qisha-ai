@@ -6,7 +6,10 @@ _CODES = {"commit": "import_confirmation_recorded", "cancel": "import_cancelled_
 
 
 def import_reason(action, reason):
-    code = _CODES.get(action)
+    return validate_operator_reason(_CODES.get(action), reason)
+
+
+def validate_operator_reason(code, reason):
     if (code is None or type(reason) is not dict or reason.keys() - {"code", "note"}
             or reason.get("code") != code):
         raise ValueError("invalid import reason")

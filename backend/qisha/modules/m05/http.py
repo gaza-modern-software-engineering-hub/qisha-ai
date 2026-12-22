@@ -7,7 +7,26 @@ from uuid import UUID, uuid4
 from urllib.parse import parse_qsl
 
 from .lifecycle import Conflict
+from .quarantine import QuarantineError
 from .storage import Stale
+
+
+_CASE_ESCALATION_PATH = r"/api/v1/quarantine-cases/([a-f0-9-]+)/escalate"
+_CASE_PROBLEMS = {
+    "malformed_request": ("Malformed request", "ط·ظ„ط¨ ط؛ظٹط± طµط§ظ„ط­"),
+    "unknown_parameter": ("Unknown parameter", "ظ…ط¹ط§ظ…ظ„ ط؛ظٹط± ظ…ط¹ط±ظˆظپ"),
+    "unauthenticated": ("Authentication required", "ط§ظ„ظ…طµط§ط¯ظ‚ط© ظ…ط·ظ„ظˆط¨ط©"),
+    "csrf_rejected": ("Request verification failed", "طھط¹ط°ظ‘ط± ط§ظ„طھط­ظ‚ظ‚ ظ…ظ† ط§ظ„ط·ظ„ط¨"),
+    "not_found": ("Not Found", "ط؛ظٹط± ظ…ظˆط¬ظˆط¯"),
+    "state_conflict": ("State conflict", "طھط¹ط§ط±ط¶ ط§ظ„ط­ط§ظ„ط©"),
+    "idempotency_key_reused": ("Idempotency key already used", "ط§ط³طھظڈط®ط¯ظ… ظ…ظپطھط§ط­ ظ…ظ†ط¹ ط§ظ„طھظƒط±ط§ط± ظ…ط³ط¨ظ‚ط§ظ‹"),
+    "precondition_failed": ("Precondition failed", "ظپط´ظ„ ط§ظ„ط´ط±ط· ط§ظ„ظ…ط³ط¨ظ‚"),
+    "payload_too_large": ("Request too large", "ط§ظ„ط·ظ„ط¨ ظƒط¨ظٹط± ط¬ط¯ط§ظ‹"),
+    "unsupported_media_type": ("Unsupported media type", "ظ†ظˆط¹ ط§ظ„ظ…ط­طھظˆظ‰ ط؛ظٹط± ظ…ط¯ط¹ظˆظ…"),
+    "validation_failed": ("Validation failed", "ظپط´ظ„ ط§ظ„طھط­ظ‚ظ‚"),
+    "precondition_required": ("Precondition required", "ط§ظ„ط´ط±ط· ط§ظ„ظ…ط³ط¨ظ‚ ظ…ط·ظ„ظˆط¨"),
+    "unavailable": ("Service unavailable", "ط§ظ„ط®ط¯ظ…ط© ط؛ظٹط± ظ…طھط§ط­ط©"),
+}
 
 
 def page(data, view, query):
@@ -60,7 +79,8 @@ def unique(pairs):
     return result
 
 
-def application(authenticate, resolve_scope, upload_context, resolve_destination=None):
+def application(authenticate, resolve_scope, upload_context, resolve_destination=None,
+                *, escalate_case=None):
     """authenticate enforces current session, CSRF and operation-specific authorization."""
     def dispatch(env):
         method = env["REQUEST_METHOD"]
@@ -69,8 +89,10 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
         case = fullmatch(r"/api/v1/quarantine-cases/([a-f0-9-]+)", env["PATH_INFO"])
         program = fullmatch(r"/api/v1/programs/([a-f0-9-]+)/trainees",
                             env["PATH_INFO"])
+        escalate = fullmatch(_CASE_ESCALATION_PATH, env["PATH_INFO"])
+        if escalate and method == "POST" and escalate_case is not None:
+            return 200, escalate_case(env, identifier(escalate[1]))
         if case or program:
-            # S1 reads only: resolve/escalate writes are S2 and stay 404.
             if method != "GET":
                 return 404, {}
             action = "case" if case else "trainees"
@@ -210,8 +232,11 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
         return 200, store.read(scope, batch)
 
     def handle(env, start_response):
+        quarantine_error = None
         try:
             status, result = dispatch(env)
+        except QuarantineError as error:
+            status, result, quarantine_error = error.status, {}, error.code
         except PermissionError:
             status, result = 404, {}
         except Stale:
@@ -230,14 +255,26 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
                 413: "payload_too_large", 415: "unsupported_media_type",
                 422: "import_rejected", 428: "precondition_required", 503: "unavailable",
             }.get(status, "unexpected")
-            result = {"type": "urn:qisha:problem:" + code, "title": HTTPStatus(status).phrase,
+            code = quarantine_error or code
+            title = HTTPStatus(status).phrase
+            if code in _CASE_PROBLEMS and fullmatch(_CASE_ESCALATION_PATH, env["PATH_INFO"]):
+                preferred = env.get("HTTP_ACCEPT_LANGUAGE", "").split(",", 1)[0]
+                arabic = preferred.split(";", 1)[0].strip().lower().split("-", 1)[0] == "ar"
+                title = _CASE_PROBLEMS[code][arabic]
+            result = {"type": "urn:qisha:problem:" + code, "title": title,
                       "status": status, "code": code, "request_id": str(uuid4())}
             content_type = "application/problem+json"
+        replayed = False
+        if status == 200 and fullmatch(_CASE_ESCALATION_PATH, env["PATH_INFO"]):
+            replayed = result.get("replayed") is True
+            result = {key: result[key] for key in ("id", "state", "version")}
         payload = dumps(result, ensure_ascii=False).encode()
         headers = [("Content-Type", content_type), ("Cache-Control", "no-store"),
                    ("Content-Length", str(len(payload)))]
         if "version" in result:
             headers.append(("ETag", '"%d"' % result["version"]))
+        if replayed:
+            headers.append(("Idempotent-Replayed", "true"))
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
         return [payload]
     return handle

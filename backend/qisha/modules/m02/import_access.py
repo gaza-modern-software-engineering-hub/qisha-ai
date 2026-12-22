@@ -10,6 +10,7 @@ from qisha.modules.m01.contracts import RequestProof, SessionCheck
 from qisha.modules.m01.ports import postgres_csrf_proof
 
 from .http_request import session_id
+from .ports import ImportRequestRejected
 
 from . import policy
 
@@ -79,7 +80,8 @@ class ImportAccess:
                 check = self._sessions.check_unsafe(self._identifier, proof,
                                                     allow_scoped=True)
             if check is not SessionCheck.ALLOWED:
-                raise PermissionError("unsafe import request rejected")
+                code = "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
+                raise ImportRequestRejected(code)
 
     def _principal(self):
         try:
@@ -100,6 +102,27 @@ class ImportAccess:
                 return None
             principal = resolved
         return principal
+
+    def permit_quarantine_escalation(self, scope, case):
+        """Evaluate the scoped R11 READ and UPDATE cells for API-I-13."""
+        principal = self._principal()
+        program, cohort = scope.get("program_id"), scope.get("cohort_id")
+        if (principal is None or principal.role is not policy.Role.ME_OFFICER
+                or set(scope) != {"program_id", "cohort_id"} or not program or not cohort
+                or not self._sessions.role_covers(principal, (program, cohort, None))
+                or self._sessions.has_fresh_step_up(self._identifier) is not True):
+            return False
+        resource = policy.Resource(
+            principal.tenant_id, "R11", case, program, cohort, None, "open", "L2",
+        )
+        as_of = self._clock()
+        return all(policy.authorize(
+            principal=principal, resource=resource, action=action, purpose="API-I-13",
+            as_of=as_of, features=_FEATURES, assignments=self._assignments,
+            assignment_duty="me", grant=None, resolve_audit_reference=None,
+            fresh_step_up=True, authority_current=None, artifact_parties=None,
+            eligible_reviewers=None, record_event=self._record,
+        ).decision == policy.Decision.PERMIT for action in (policy.Action.READ, policy.Action.UPDATE))
 
     def permit(self, scope, action):
         """Return True only for a current, scoped, policy-permitted action."""

@@ -15,12 +15,15 @@ from datetime import date
 from hashlib import sha256
 from json import dumps
 
-from qisha.modules.m02.ports import bind_postgres_import_request, import_access
+from qisha.modules.m02.ports import (
+    ImportRequestRejected, bind_postgres_import_request, import_access, postgres_request_context,
+)
 from qisha.modules.m06.ports import ingest_committed
 from qisha.modules.m12.ports import append_import_event
 
 from .destination import resolve_destination
 from .http import application
+from .quarantine import QuarantineError, parse_quarantine_command
 from .storage import Store
 from .validation import validate_observation
 from .worker import perform
@@ -96,12 +99,15 @@ def authenticate_from_access(access_factory, store, resolve_scope):
 
 def create_import_profile(*, connect, authority, current, authenticate,
                           resolve_scope, upload_context, parse_number, session_policy,
-                          resolve_destination, destination_authorities):
+                          resolve_destination, destination_authorities,
+                          quarantine_access_factory=None):
     """Compose HTTP and worker with transaction-bound M04/M03 authority readers.
 
     The destination resolver selects IDs and the effective date. The authority
     binding supplies the actor, M04 and M03 readers, and assessment context on
     the caller's transaction. The profile computes the validation fields.
+    I-13 is opt-in for the guarded PostgreSQL reference profile. Its access
+    factory must create the current M01/M02 import adapter for each request.
     """
     request = ContextVar("import_request")
 
@@ -132,8 +138,31 @@ def create_import_profile(*, connect, authority, current, authenticate,
     def authorized_store(env, action, batch):
         return store if authenticate(env, action, batch) else None
 
-    dispatch = application(authorized_store, resolve_scope, upload_context,
-                           resolve_destination=resolve_destination)
+    def escalate_case(env, case):
+        headers = {name: env[key] for name, key in (
+            ("cookie", "HTTP_COOKIE"), ("origin", "HTTP_ORIGIN"),
+            ("referer", "HTTP_REFERER"), ("sec-fetch-site", "HTTP_SEC_FETCH_SITE"),
+            ("x-csrf-token", "HTTP_X_CSRF_TOKEN"),
+        ) if key in env}
+        _, proof, csrf, _ = postgres_request_context(headers, session_policy)
+        if not proof:
+            raise QuarantineError(401, "unauthenticated")
+        try:
+            access = quarantine_access_factory(env)
+        except ImportRequestRejected as error:
+            raise QuarantineError(403 if error.code == "csrf_rejected" else 401, error.code) from None
+        if not csrf:
+            raise QuarantineError(403, "csrf_rejected")
+        scope = resolve_scope(env, case)
+        if not access.permit_quarantine_escalation(scope, case):
+            raise PermissionError
+        command = parse_quarantine_command(env, "escalate")
+        return store.escalate_case(scope, case, command, proof=proof, csrf=csrf)
+
+    dispatch = application(
+        authorized_store, resolve_scope, upload_context, resolve_destination=resolve_destination,
+        escalate_case=escalate_case if quarantine_access_factory is not None else None,
+    )
 
     def app(env, start_response):
         token = request.set(env)
