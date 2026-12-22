@@ -11,6 +11,14 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class ImportRequestRejected(PermissionError):
+    """M01 rejected authentication or verification of an unsafe import request."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 class RosterAuthorityUnavailable(Exception):
     """Roster preflight could not verify current authority."""
 
@@ -58,6 +66,12 @@ def create_skill_definition_access(*, sessions, assignments, record_event):
     )
 
 
+def create_canonical_skill_definition_access(**bindings):
+    from .skill_definition_access import CanonicalSkillDefinitionAccess
+
+    return CanonicalSkillDefinitionAccess(**bindings)
+
+
 def postgres_current_session(sql, proof):
     """Resolve the actor for an existing PostgreSQL transaction."""
     from .postgres_authority import current_session
@@ -93,6 +107,12 @@ def create_postgres_teach_results_handler(**bindings):
     return PostgresTeachResultsHandler(**bindings)
 
 
+def bind_postgres_import_request(db, env, session_policy):
+    from .import_access import bind_postgres_import_request as bind
+
+    return bind(db, env, session_policy)
+
+
 def import_access(headers, sessions, assignments, clock, record_event,
                   resolve_principal, resolve_review):
     """Construct the M01/M02 R10 policy adapter for S1-BL-025 imports."""
@@ -106,3 +126,15 @@ def create_canonical_roster_access(**bindings):
     from .roster_canonical_adapter import CanonicalRosterAccess
 
     return CanonicalRosterAccess(**bindings)
+
+
+def create_postgres_feedback_authority(**bindings):
+    from .recommendation_access import create_postgres_feedback_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_coordination_authority(**bindings):
+    from .recommendation_access import create_postgres_coordination_authority as create
+
+    return create(**bindings)
