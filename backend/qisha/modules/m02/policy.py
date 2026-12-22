@@ -27,6 +27,7 @@ R16_ESCALATION_PURPOSE = "API-C-07"
 R18_ACTION_LIST_PURPOSE = "API-C-12"
 R18_ACTION_DETAIL_PURPOSE = "API-C-13"
 _R18_READ_PURPOSES = (R18_ACTION_LIST_PURPOSE, R18_ACTION_DETAIL_PURPOSE)
+R19_FOLLOW_UP_DETAIL_PURPOSE = "API-C-18"
 RESOURCE_TYPES = frozenset(f"R{number:02d}" for number in range(1, 26))
 
 
@@ -998,6 +999,18 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
             sod=False, request_only=False, sensitive_config=False, authority_required=True,
             allowed_states=None,
         )
+    # PR43-PO-functional-approval: endpoint-specific MEOfficer follow-up READ.
+    if (resource.resource_type, role, purpose) == (
+            "R19", Role.ME_OFFICER, R19_FOLLOW_UP_DETAIL_PURPOSE):
+        if action is not Action.READ:
+            return None
+        return Cell(
+            role=role, resource_type="R19", action=Action.READ, scope=Scope.ASSIGNED,
+            projection=_projection("R19", role), suppress=True, grant_type=None,
+            grant_only_if_individual=False, purpose_code=purpose, step_up=False,
+            sod=False, request_only=False, sensitive_config=False, authority_required=True,
+            allowed_states=None,
+        )
     if (resource.resource_type, role, action, purpose) == (
             "R16", Role.ME_OFFICER, Action.CREATE, R16_FEEDBACK_PURPOSE):
         return replace(
@@ -1103,6 +1116,14 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
     if cell.purpose_code in _R18_READ_PURPOSES and (
             not _r18_read_scope(resource, assignment_duty, individual)
             or not _identified(resource.resource_id)):
+        return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
+                     action=action, decision=Decision.NOT_FOUND,
+                     reason=ReasonCode.SCOPE_DENIED, recorder=record_event,
+                     matched_rule_id=cell.rule_id)
+    if cell.purpose_code == R19_FOLLOW_UP_DETAIL_PURPOSE and (
+            assignment_duty != "me" or individual is not False
+            or not all(_identified(value) for value in (
+                resource.resource_id, resource.program_id, resource.cohort_id))):
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.NOT_FOUND,
                      reason=ReasonCode.SCOPE_DENIED, recorder=record_event,

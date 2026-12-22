@@ -27,3 +27,17 @@ def check_postgres_authority_binding(open_transaction, application_dsn, expected
     from .authority_postgres import checked_transaction_factory
 
     return checked_transaction_factory(open_transaction, application_dsn, expected_login)
+
+
+def resolve_staff_person(sql, *, tenant_id, account_id):
+    """Resolve the verified M01 staff identity under the authority fence."""
+    from .staff_identity_postgres import resolve_staff_person as resolve
+
+    return resolve(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def postgres_step_up_deadline(sql, authority):
+    """Resolve the step-up expiry of a current PostgreSQL session authority."""
+    from .authority_postgres import current_step_up_deadline
+
+    return current_step_up_deadline(sql, authority)

@@ -138,3 +138,16 @@ def create_postgres_coordination_authority(**bindings):
     from .recommendation_access import create_postgres_coordination_authority as create
 
     return create(**bindings)
+
+
+def postgres_staff_person(sql, *, tenant_id, account_id):
+    """Read the opaque institutional identity through M01."""
+    from .review_access import postgres_staff_person as resolve_staff_person
+
+    return resolve_staff_person(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def create_postgres_review_authority(**bindings):
+    from .review_access import create_postgres_review_authority as create
+
+    return create(**bindings)

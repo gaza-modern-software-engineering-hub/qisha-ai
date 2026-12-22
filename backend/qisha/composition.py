@@ -12,7 +12,7 @@ from qisha.modules.m01.ports import check_postgres_authority_binding, create_pos
 from qisha.modules.m02.ports import (
     create_canonical_roster_access, create_postgres_account_state_handler,
     create_postgres_coordination_authority, create_postgres_feedback_authority,
-    create_postgres_governance_handler, create_postgres_teach_results_handler,
+    create_postgres_governance_handler, create_postgres_review_authority, create_postgres_teach_results_handler,
 )
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
@@ -20,7 +20,9 @@ from qisha.modules.m03.ports import (
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
 from qisha.modules.m08.ports import create_postgres_feedback_command
-from qisha.modules.m09.ports import create_postgres_coordination_command
+from qisha.modules.m09.ports import (
+    create_postgres_coordination_command, create_postgres_review_publication, create_review_authority,
+)
 from qisha.modules.m12.ports import append_postgres_event, local_audit_binding
 
 
@@ -351,6 +353,28 @@ def create_postgres_reviewer_coordination(*, connect, resolve_context, prove_rel
     return create_postgres_coordination_command(
         connect, authorize=authority, resolve_context=resolve_context,
         prove_release=prove_release, record_event=append_postgres_event, clock=clock,
+    )
+
+
+def create_postgres_review_publication_command(*, connect, resolve_requester, validate_content, prove_release):
+    """Build the unmounted C-06 command with canonical PostgreSQL authority."""
+    permit = create_postgres_review_authority(
+        reader_factory=create_postgres_staff_reader, record_event=append_postgres_event,
+    )
+
+    def authorize_review(sql, session_proof, scope, version, reviewer, as_of, *, group_id, party_ids):
+        facts = permit(
+            sql, session_proof, tenant_id=scope.tenant_id, recommendation_id=scope.recommendation_id,
+            program_id=scope.program_id, cohort_id=scope.cohort_id, group_id=group_id,
+            reviewer_user_id=reviewer.user_id, reviewer_role=reviewer.role, party_ids=party_ids,
+        )
+        if facts is None:
+            return None
+        return create_review_authority(scope, reviewer, *facts)
+
+    return create_postgres_review_publication(
+        connect, resolve_requester=resolve_requester, authorize=authorize_review,
+        validate_content=validate_content, prove_release=prove_release,
     )
 
 

@@ -398,3 +398,10 @@ class PostgresTeachResultsHandler:
         audited, = _query(sql, "SELECT app.int001_audit_teach_view(%s,%s,%s,%s,%s,%s)",
                           (proof, grant.grant_id, run_id, *scope))[0]
         return _response_list(projected) if audited else _problem("not_found", headers)
+
+
+def current_grants(sql, proof):
+    """Return session grants backed by a current governed approval."""
+    return tuple(_policy_grant(row) for row in _query(
+        sql, "SELECT * FROM app.int001_current_grant(%s,NULL)", (proof,),
+    ))

@@ -44,6 +44,18 @@ def coordination_release_digest(credentials, operation, scope, response, history
     })
 
 
+def require_review_release(proof, credentials, operation, scope, response):
+    if not isinstance(proof, CoordinationDisclosureProof) or (
+        not isinstance(proof.history_sha256, str) or _DIGEST.fullmatch(proof.history_sha256) is None
+        or proof.release_sha256 != coordination_release_digest(
+            credentials, operation, scope, response, proof.history_sha256,
+        )
+        or not isinstance(proof.protections, frozenset) or not _PROTECTIONS <= proof.protections
+        or proof.current is not True or proof.withheld is not False
+    ):
+        raise ReviewError(404, "not_found")
+
+
 def _tag(version, cycle, revision):
     return f'"{version}:{cycle}:{revision}"'
 
@@ -249,15 +261,7 @@ class CoordinationPostgres:
             proof = self._prove_release(db, credentials, operation, dict(scope), dict(response))
         except Exception:
             raise ReviewError(404, "not_found") from None
-        if not isinstance(proof, CoordinationDisclosureProof) or (
-            not isinstance(proof.history_sha256, str) or _DIGEST.fullmatch(proof.history_sha256) is None
-            or proof.release_sha256 != coordination_release_digest(
-                credentials, operation, scope, response, proof.history_sha256,
-            )
-            or not isinstance(proof.protections, frozenset) or not _PROTECTIONS <= proof.protections
-            or proof.current is not True or proof.withheld is not False
-        ):
-            raise ReviewError(404, "not_found")
+        require_review_release(proof, credentials, operation, scope, response)
 
     def _reject(self, db, credentials, operation, scope, status, code):
         self._release(db, credentials, operation, scope, {"error": code, "status": status})
