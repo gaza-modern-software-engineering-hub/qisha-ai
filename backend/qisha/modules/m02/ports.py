@@ -138,3 +138,10 @@ def create_postgres_coordination_authority(**bindings):
     from .recommendation_access import create_postgres_coordination_authority as create
 
     return create(**bindings)
+
+
+def create_postgres_audit_authority(*, staff_reader, record_event):
+    """Compose R24 audit authorization with current M03 facts and durable audit."""
+    from .audit_access import PostgresAuditAuthority
+
+    return PostgresAuditAuthority(staff_reader, record_event)
