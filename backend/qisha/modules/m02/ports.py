@@ -151,3 +151,13 @@ def read_postgres_aggregate_inputs(sql, session_proof, requests):
     """Read only canonically authorized R13 input evidence."""
     from .aggregation_access import read_aggregate_inputs
     return read_aggregate_inputs(sql, session_proof, requests)
+
+
+def resolve_postgres_aggregate_sources(sql, proof, csrf, components):
+    from .aggregation_access import resolve_aggregate_sources
+    return resolve_aggregate_sources(sql, proof, csrf, components)
+
+
+def commit_postgres_aggregate(sql, proof, csrf, key, request, requests):
+    from .aggregation_access import commit_aggregate
+    return commit_aggregate(sql, proof, csrf, key, request, requests)

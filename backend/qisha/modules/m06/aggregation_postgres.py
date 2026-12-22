@@ -2,11 +2,14 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from datetime import datetime
+from fractions import Fraction
 from uuid import UUID
 
 from .engine import aggregate
 from .provenance import CalculationRun, _decode, _payload, reproduce
 from .projection import _held
+from .snapshot import _committed_observations
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,7 @@ def _verified_evidence(requests, rows):
         row = indexed.get(request["run_id"])
         if row is None:
             raise PermissionError("aggregate_unavailable")
-        identifier, snapshot, result, digest, eligible, destination, batch, receipt, source_rows = row
+        identifier, snapshot, result, digest, eligible, destination, batch, receipt, source_rows, payloads = row
         run = CalculationRun.from_storage(str(identifier), snapshot_payload=snapshot,
             result_payload=result, manifest_sha256=digest)
         scope = {k: v for k, v in request.items() if k != "run_id"}
@@ -62,20 +65,42 @@ def _verified_evidence(requests, rows):
                 or run.versions["definitions"] != destination.get("versions")):
             raise PermissionError("aggregate_unavailable")
         stored = _decode(json.loads(snapshot))
-        committed = {row["id"]: row for row in source_rows}
-        for observation in stored["observations"]:
-            source_row = committed.get(observation.get("source_record_id"))
-            if source_row is None:
-                raise PermissionError("aggregate_unavailable")
-            cells = source_row["cells"]
-            member = destination.get("validation", {}).get("eligible", {}).get(cells.get("trainee_pseudo_id"))
-            if (member != observation.get("member")
-                    or source_row["row_locator"] != observation.get("row_locator")
-                    or cells.get("occasion") != observation.get("occasion")
-                    or (None if cells.get("raw_score") == "" else cells.get("raw_score")) != observation.get("score")
-                    or cells.get("result_status") != "submitted"):
-                raise PermissionError("aggregate_unavailable")
+        validation = destination.get("validation", {})
+        eligible_map = validation.get("eligible", {})
+        if (len(set(eligible_map.values())) != len(eligible_map)
+                or sorted(eligible_map.values()) != sorted(str(value) for value in eligible)):
+            raise PermissionError("aggregate_unavailable")
+        expected_observations = _committed_observations(
+            [(row["cells"], row["id"], row["row_locator"]) for row in source_rows],
+            validation=validation, instrument=tuple(validation.get("instrument", ())),
+            eligible=eligible_map,
+        )
+        if sorted(map(_payload, expected_observations)) != sorted(map(_payload, stored["observations"])):
+            raise PermissionError("aggregate_unavailable")
         values = run.result
+        definitions = run.versions["definitions"]
+        if set(payloads) != set(definitions):
+            raise PermissionError("aggregate_unavailable")
+        contents = {}
+        for kind, reference in definitions.items():
+            artifact = payloads[kind]
+            text = artifact["content"]
+            if (artifact["id"] != reference["id"] or artifact["sha256"] != reference["sha256"]
+                    or artifact["kind"] != kind or artifact["approved_by"] == artifact["drafted_by"]
+                    or hashlib.sha256(text.encode()).hexdigest() != reference["sha256"]):
+                raise PermissionError("aggregate_unavailable")
+            contents[kind] = json.loads(text, parse_float=str)
+        instrument = contents["instruments"]
+        target = contents["targets"]
+        if (instrument.get("measurement_type") not in {"knowledge","observed_performance"}
+                or tuple(Fraction(str(instrument[key])) for key in ("scale_l","scale_u")) != values["bounds"]
+                or Fraction(str(target["value"])) != values["target"]
+                or datetime.fromisoformat(payloads["attempt-policies"]["approval_time"]) != stored.get("policy_approved_at")):
+            raise PermissionError("aggregate_unavailable")
+        approved = target.get("applicability", {"universal":False,"assertions":{}})
+        if ((stored.get("applicability") or {}) != {key:state=="valid" for key,state in approved["assertions"].items()}
+                or stored.get("universal_applicability",False) is not approved["universal"]):
+            raise PermissionError("aggregate_unavailable")
         members = tuple(sorted(str(member) for member in eligible))
         if (tuple(sorted(values["members"])) != members or values["E"] != len(members)
                 or len(set(members)) != len(members)):

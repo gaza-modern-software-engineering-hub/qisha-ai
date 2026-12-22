@@ -117,8 +117,30 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
     rules = applicability if (applicability
                               and applicability.get("scope") == scope
                               and applicability.get("target") == versions["targets"]) else {}
+    approved_rule = target_spec.get("applicability")
+    if approved_rule is not None:
+        rules = {"members": {key: state == "valid" for key, state in approved_rule["assertions"].items()},
+                 "universal": approved_rule["universal"]}
+    observations = _committed_observations(
+        [(cells, source_record_id, row_locator)
+         for _, _, _, cells, source_record_id, row_locator in rows],
+        validation=validation, instrument=instrument, eligible=eligible,
+    )
+    compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
+                                            for kind, ref in versions.items())))
+    return dict(
+        eligible=tuple(eligible.values()), observations=observations,
+        bounds=bounds, target=target_spec["value"], compatibility=compatibility,
+        applicability=rules.get("members"),
+        universal_applicability=rules.get("universal") is True,
+        policy_approved_at=definitions["policy_approved_at"],
+    ), digest
+
+
+def _committed_observations(rows, *, validation, instrument, eligible):
+    """One canonical source-to-observation transform for runs and verification."""
     observations = []
-    for _, _, _, cells, source_record_id, row_locator in rows:
+    for cells, source_record_id, row_locator in rows:
         if not cells or cells.get("trainee_pseudo_id") not in eligible:
             continue
         if ((cells.get("instrument_code"), cells.get("instrument_version")) != instrument
@@ -139,12 +161,4 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
             "attempt_seq": int(cells["attempt_seq"]),
             "status": "accepted",
         })
-    compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
-                                            for kind, ref in versions.items())))
-    return dict(
-        eligible=tuple(eligible.values()), observations=observations,
-        bounds=bounds, target=target_spec["value"], compatibility=compatibility,
-        applicability=rules.get("members"),
-        universal_applicability=rules.get("universal") is True,
-        policy_approved_at=definitions["policy_approved_at"],
-    ), digest
+    return observations

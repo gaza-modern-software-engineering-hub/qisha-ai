@@ -36,8 +36,10 @@ def validate(kind, content):
         require(keys == {"instrument_version_id", "skill_version_id", "items", "coverage_threshold"})
         require(0 <= number(content["coverage_threshold"]) <= 100)
     elif kind == "targets":
-        require(keys == {"map_version_id", "skill_version_id", "instrument_version_id",
+        require(set(keys) - {"applicability"} == {"map_version_id", "skill_version_id", "instrument_version_id",
                          "value", "valid_from", "valid_until"})
+        if "applicability" in content:
+            validate_applicability(content["applicability"])
         require(0 <= number(content["value"]) <= 100)
         for key in ("valid_from", "valid_until"):
             try:
@@ -135,3 +137,41 @@ def snapshot(target_id, policy_id, as_of, get):
         require(row.status == "approved" and fingerprint(row.content) == row.content_sha256)
         check_links(row, lambda tenant, key: get(key))
     return {kind: {"id": row.id, "sha256": row.content_sha256} for kind, row in rows.items()}
+
+
+def validate_applicability(value):
+    """Applicability becomes evidence only within an independently approved target."""
+    require(type(value) is dict and set(value) == {"universal", "assertions"})
+    require(type(value["universal"]) is bool and type(value["assertions"]) is dict)
+    require(len(value["assertions"]) <= 500)
+    for participant, state in value["assertions"].items():
+        require(identifier(participant))
+        require(type(state) is str and state in {"valid", "missing", "invalid", "not_applicable"})
+
+
+def approved_applicability(target, *, tenant_id, scope, participant_id, as_of):
+    """Bind a canonical store target to one tenant/program/cohort/group and trainee.
+
+    Call inside the existing authorized M04 read transaction. The store supplies
+    the target; caller-provided approval claims are never persisted here.
+    """
+    require(identifier(participant_id))
+    require(target.kind == "targets" and target.tenant_id == tenant_id
+            and target.scope == scope and target.status == "approved"
+            and target.approved_by and target.approved_by != target.drafted_by
+            and fingerprint(target.content) == target.content_sha256)
+    content = loads(target.content)
+    validate("targets", content)
+    require(type(as_of) is date and
+            date.fromisoformat(content["valid_from"]) <= as_of
+            < date.fromisoformat(content["valid_until"]))
+    rule = content.get("applicability")
+    provenance = {"target_id": target.id, "target_version": target.def_version,
+                  "sha256": target.content_sha256, "version": target.version}
+    if rule is None:
+        return {"applicable": False, "reason": "applicability_missing", **provenance}
+    state = rule["assertions"].get(participant_id)
+    applicable = state == "valid" if state is not None else rule["universal"]
+    return {"applicable": applicable,
+            "reason": None if applicable else "applicability_" + (state or "missing"),
+            **provenance}

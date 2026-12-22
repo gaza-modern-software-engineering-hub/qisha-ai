@@ -114,6 +114,7 @@ class _MemoryDefinitionStore:
         self.natural_keys = set()
         self.replays = {}
         self.justifications = {}
+        self.approval_times = {}
         self.reason_codes = frozenset(reason_codes)
 
     def reason_allowed(self, status, code, *, kind="skills"):
@@ -132,6 +133,9 @@ class _MemoryDefinitionStore:
 
     def get(self, tenant_id, skill_id):
         return self.skills.get((tenant_id, skill_id))
+
+    def approval_time(self, tenant_id, definition_id):
+        return self.approval_times.get((tenant_id, definition_id))
 
     def replay(self, key, now):
         receipt = self.replays.get(key)
@@ -161,6 +165,8 @@ class _MemoryDefinitionStore:
             return "unavailable"
         if event.justification_ref is not None:
             self.justifications[(updated.tenant_id, event.justification_ref)] = reason_note
+        if updated.status == "approved":
+            self.approval_times[(updated.tenant_id, updated.id)] = event.occurred_at
         self.skills[(updated.tenant_id, updated.id)] = updated
         return "saved"
 
@@ -290,7 +296,7 @@ class _DefinitionsHandler:
         return _problem(code, headers, request_id, errors=errors)
 
     def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None,
-                        import_fields=False):
+                        import_fields=False, definition_bundle=False):
         """Resolve approved versions and optionally project typed T-08 fields internally."""
         headers = self._access.normalize_headers(headers)
         if headers is None or not identifier(target_id) or not identifier(policy_id):
@@ -302,12 +308,17 @@ class _DefinitionsHandler:
                 with self._lock, self._store.request(actor):
                     def read(key):
                         row = self._store.get(actor.tenant_id, key)
-                        if (row is None or (actor.tenant_id, *row.scope) not in self._scopes
-                                or (destination is not None
-                                    and destination != (actor.tenant_id, *row.scope))):
+                        if row is None:
+                            raise Rejected("not_found")
+                        row_scope = (actor.tenant_id, *row.scope)
+                        effective = row_scope if destination is None else destination
+                        inherited = (len(effective) == 4 and effective[:3] == row_scope[:3]
+                                     and row.scope[2] is None and effective[3] is not None)
+                        if (row_scope not in self._scopes or effective not in self._scopes
+                                or (effective != row_scope and not inherited)):
                             raise Rejected("not_found")
                         fault = self._access.fault(
-                            actor, kind=row.kind, scope=row.scope, definition_id=row.id,
+                            actor, kind=row.kind, scope=effective[1:], definition_id=row.id,
                             state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
                             review_operation="snapshot",
                         )
@@ -317,6 +328,19 @@ class _DefinitionsHandler:
 
                     try:
                         versions = snapshot(target_id, policy_id, as_of, read)
+                        if definition_bundle:
+                            if destination is None:
+                                raise Rejected("not_found")
+                            rows = {kind: read(ref["id"]) for kind, ref in versions.items()}
+                            policy_time = self._store.approval_time(actor.tenant_id, policy_id)
+                            if policy_time is None:
+                                raise Rejected("unavailable")
+                            instrument = rows["instruments"]
+                            return {"scope": destination, "versions": versions,
+                                    "content": {kind: row.content for kind, row in rows.items()},
+                                    "instrument": (instrument.code, instrument.def_version),
+                                    "policy_approved_at": policy_time,
+                                    "definition_scope": (actor.tenant_id, *rows["targets"].scope)}
                         if not import_fields:
                             return versions
                         if destination is None:

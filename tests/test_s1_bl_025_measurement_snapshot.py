@@ -149,12 +149,11 @@ class MeasurementSnapshotTests(unittest.TestCase):
                     yield app
             service = create_postgres_aggregation_profile(open_application=application)
             request = dict(scope, run_id=run.id)
-            en = service.aggregate(fixture.proof, [request], language="en")
-            ar = service.aggregate(fixture.proof, [request], language="ar")
-            self.assertEqual(en["operation"], "completed")
-            self.assertEqual(en["disclosure"], "withheld")
-            self.assertEqual(en["projection"]["metrics"], ar["projection"]["metrics"])
-            self.assertNotIn("members", str(en))
+            # This older low-level fixture supplies definition dictionaries,
+            # not independently approved persisted artifacts: aggregation must
+            # refuse its authority claims despite reproducible arithmetic.
+            with self.assertRaises(PermissionError):
+                service.aggregate(fixture.proof, [request], language="en")
             with self.assertRaises(Exception):
                 service.aggregate(fixture.proof, [request, dict(request, cohort_id=str(uuid4()))])
             with self.assertRaises(PermissionError):

@@ -398,3 +398,9 @@ def create_postgres_aggregation_profile(*, open_application):
     """Bind R13 aggregation to canonical database authority and committed runs."""
     from qisha.modules.m11.ports import create_postgres_aggregation_service
     return create_postgres_aggregation_service(open_application=open_application)
+
+
+def create_postgres_aggregate_app(*,open_application,session_policy):
+    """Mount API-M-08 using canonical session, source and receipt persistence."""
+    from qisha.modules.m11.ports import create_postgres_aggregate_app as create
+    return create(open_application=open_application,session_policy=session_policy)

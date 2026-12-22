@@ -84,6 +84,9 @@ def mark_run_stale(db, scope, run_id, *, reason, record_event):
         raise ValueError("stale_audit_required")
 
     with db.transaction():
+        db.execute("""SELECT id FROM measure.calculation_run
+            WHERE (tenant_id,program_id,cohort_id,group_id,roster_version_id)=(%s,%s,%s,%s,%s)
+              AND id=%s FOR UPDATE""", (*_scope_key(scope),run_id)).fetchone()
         row = db.execute("""
             INSERT INTO measure.result_status_event (tenant_id, run_id, state)
             SELECT tenant_id, id, 'stale'

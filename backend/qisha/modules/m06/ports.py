@@ -20,3 +20,9 @@ def aggregate_authorized_rows(requests, rows, **options):
     """Consume private rows already checked by canonical SQL R13 authority."""
     from .aggregation_postgres import aggregate_authorized_rows as _aggregate
     return _aggregate(requests, rows, **options)
+
+
+def committed_source_observations(rows, **bindings):
+    """Canonical typed observation transform; the caller must authorize source rows."""
+    from .snapshot import _committed_observations
+    return _committed_observations(rows, **bindings)

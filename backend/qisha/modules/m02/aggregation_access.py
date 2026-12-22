@@ -19,3 +19,17 @@ def read_aggregate_inputs(sql, session_proof, requests):
             "SELECT * FROM app.m06_read_aggregate_inputs(%s,%s::jsonb)",
             (session_proof, json.dumps(requests, allow_nan=False)),
         ).fetchall()
+
+
+def resolve_aggregate_sources(sql, proof, csrf, components):
+    with sql.cursor(row_factory=tuple_row) as cursor:
+        row = cursor.execute("SELECT app.m06_resolve_aggregate_sources(%s,%s,%s::jsonb)",
+            (proof,csrf,json.dumps(components,allow_nan=False))).fetchone()
+        return row[0] if row else None
+
+
+def commit_aggregate(sql, proof, csrf, key, request, requests):
+    with sql.cursor(row_factory=tuple_row) as cursor:
+        return cursor.execute("SELECT * FROM app.m06_commit_aggregate(%s,%s,%s,%s::jsonb,%s::jsonb)",
+            (proof,csrf,key,json.dumps(request,sort_keys=True,separators=(",",":")),
+             json.dumps(requests,sort_keys=True,separators=(",",":")))).fetchone()
