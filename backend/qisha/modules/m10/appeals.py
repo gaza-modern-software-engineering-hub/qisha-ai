@@ -156,6 +156,7 @@ class AppealService:
             "handler_role": None,
             "note": payload.get("note"),
             "assigned_to": evidence.get("assigned_to") if _safe(evidence.get("assigned_to")) else None,
+            "notification": None,
             "history": [{"state": "submitted", "handler_role": None}],
         }
         for existing in self._appeals.values():
@@ -178,7 +179,8 @@ class AppealService:
         if p["role"] == "Trainee":
             for field in ("requester_id", "original_decision_maker_id",
                           "assessor_id", "handler_id", "assigned_to",
-                          "decision_reason_ref"):
+                          "decision_reason", "decision_reason_code",
+                          "decision_reason_ref", "escalation_reason"):
                 view.pop(field, None)
         return view
 
@@ -289,6 +291,22 @@ class AppealService:
             payload["reason"].encode()).hexdigest()[:24]
         updated["history"] = record["history"] + [
             {"state": payload["decision"], "handler_role": p["role"]}]
+        # AC-036 notification is the trainee-visible in-app outcome record.
+        # It is created with the decision, names the handler by role only,
+        # and carries the reason only for a rejection. No external channel
+        # is introduced without an approved contract.
+        updated["notification"] = {
+            "channel": "in_app",
+            "state": "available",
+            "outcome": payload["decision"],
+            "handler_role": p["role"],
+            "reason": payload["reason"]
+            if payload["decision"] == "rejected" else None,
+        }
+        notification_event = {
+            "notification_channel": "in_app",
+            "notification_outcome": payload["decision"],
+        }
         if payload["decision"] == "accepted":
             # Correction + stale + recompute + needs_re_review are one
             # atomic binder commit; original preserved by contract.
@@ -299,6 +317,7 @@ class AppealService:
                     "event_type": "appeal.decided",
                     "tenant_id": p["tenant_id"], "actor_id": p["user_id"],
                     "resource_ref": appeal_id,
+                    **notification_event,
                     "propagation": ["correction", "stale", "recompute",
                                     "needs_re_review"]})
             except AppealError:
@@ -309,7 +328,8 @@ class AppealService:
             self._audit({"event_type": "appeal.decided",
                          "tenant_id": p["tenant_id"],
                          "actor_id": p["user_id"],
-                         "resource_ref": appeal_id})
+                         "resource_ref": appeal_id,
+                         **notification_event})
         self._appeals[appeal_id] = updated
         return self._appeal_view(p, updated)
 

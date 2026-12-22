@@ -90,6 +90,27 @@ mandatory per AC unless the AC or contract says so):
 AC-248, AC-274), 45 OUTSIDE_BACKEND_OR_BLOCKED including the
 19 historical_reference criteria. Detailed matrix is retained
 outside Git.
+
+Batch 1 follow-up (2026-12-22): AC-036 is implemented as a
+trainee-visible in-app outcome notification created with the appeal
+decision (handler by role only, rejection reason included, no
+external channel), moving the interim count to 43 VERIFIED and
+5 IMPLEMENTATION_MISSING. Evidence:
+tests/test_s4_ac036_notification.py actual HTTP
+accept/reject/audit-failure/commit-failure cases, and
+tests/test_s4_ac036_postgres.py on disposable PostgreSQL 18.7
+as non-owner qisha_app (migration 031 backfill of a pre-existing
+decided row, coherence constraints, app-role read) 1/1 PASS,
+cluster cleaned up. AC-005 remains BLOCKED on an unresolved
+official contract conflict, not implemented by invention: the
+available approved material specifies API-R-09 approval with a
+required If-Match, but no approved reviewer retrieval of the
+current roster-change-request ETag (the prior Batch 2 QG-13
+blocker), and the detailed API-R-08/API-R-10 request/rejection
+contracts are not in the supplied sources. Implementing it needs
+the contract owner to supply those contracts or decide the
+reviewer ETag retrieval flow; substituting the roster-version
+ETag or inventing a route would break the sealed contract.
 NFR-001..036: 1 verified_local (NFR-026), 2 partial_local
 (NFR-021 scan_output has no production caller; NFR-027
 calculation-result failure surface untested), 8
