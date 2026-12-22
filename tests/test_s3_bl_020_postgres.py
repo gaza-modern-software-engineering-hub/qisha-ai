@@ -204,3 +204,19 @@ class AggregateExportPostgresTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 conn.commit()
             conn.rollback()
+
+@unittest.skipUnless(os.environ.get("QISHA_BL020_PG"), "PG gated")
+class CanonicalExportAuthorityTests(unittest.TestCase):
+    def test_tenant_only_proof_cannot_attest_export_grant(self):
+        import hashlib
+        import psycopg
+        dsn = 'host=127.0.0.1 port=55447 dbname=qisha_f05_03_test'
+        tenant = '11111111-1111-4111-8111-111111111111'
+        proof = 'export-tenant-only-proof'
+        with psycopg.connect(dsn + ' user=postgres') as admin:
+            admin.execute("INSERT INTO core.tenant VALUES (%s,'L2','L2 SYNTHETIC') ON CONFLICT DO NOTHING", (tenant,))
+            admin.execute("INSERT INTO f05_03_private.session_grant (digest,tenant_id,login_role,expires_at) VALUES (%s,%s,'qisha_app',now()+interval '1 hour') ON CONFLICT (digest) DO UPDATE SET expires_at=EXCLUDED.expires_at", (hashlib.sha256(proof.encode()).digest(), tenant))
+        with psycopg.connect(dsn + ' user=qisha_app') as app:
+            app.execute('SELECT app.bind_session(%s)', (proof,))
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                app.execute("SELECT * FROM gov.commit_export(%s,%s,%s,%s,%s,%s,%s::jsonb,now()-interval '1 hour',now()+interval '1 hour',%s)", (tenant, 'export-'+'7'*32, '33333333-3333-4333-8333-333333333333', 'report-'+'a'*32, '44444444-4444-4444-8444-444444444444', 'd'*64, '{"program_id":"55555555-5555-4555-8555-555555555555"}', proof))

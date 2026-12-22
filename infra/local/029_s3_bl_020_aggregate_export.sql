@@ -155,13 +155,16 @@ CREATE FUNCTION gov.commit_export(
     p_sha256 text,
     p_grant_scope jsonb,
     p_valid_from timestamptz,
-    p_valid_to timestamptz
+    p_valid_to timestamptz,
+    p_session_proof text
 ) RETURNS TABLE (export_id text, audit_id text,
                  created_at timestamptz)
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, gov AS $$
 DECLARE
     snapshot gov.report_snapshot%ROWTYPE;
+    actor record;
+    canonical gov.scoped_grant%ROWTYPE;
     new_audit_id text := 'export-audit-'
         || replace(gen_random_uuid()::text, '-', '');
     committed_at timestamptz := clock_timestamp();
@@ -173,6 +176,42 @@ BEGIN
         RAISE EXCEPTION 'export tenant session binding required'
             USING ERRCODE = '42501';
     END IF;
+    SELECT * INTO actor FROM app.lock_int001_session(p_session_proof);
+    IF NOT FOUND OR actor.tenant_id IS DISTINCT FROM p_tenant_id
+       OR actor.user_id IS DISTINCT FROM p_actor_id
+       OR actor.active_role IS DISTINCT FROM 'MEOfficer'
+       OR actor.fresh_step_up IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'current stepped-up export actor required'
+            USING ERRCODE = '42501';
+    END IF;
+    -- Hold the canonical row through commit; concurrent revocation
+    -- must serialize with release metadata, never trust binder facts.
+    SELECT g.* INTO canonical FROM gov.scoped_grant g
+    JOIN audit.governance_authority_event e
+      ON (e.tenant_id,e.authority_id,e.id,e.actor_id,e.event_type)
+       = (g.tenant_id,g.id,g.audit_ref,g.approved_by,'grant.approved')
+    WHERE g.tenant_id=p_tenant_id AND g.id=p_grant_id
+    FOR SHARE OF g;
+    IF NOT FOUND OR canonical.subject_user_id IS DISTINCT FROM actor.user_id
+       OR canonical.grantee_role IS DISTINCT FROM actor.active_role
+       OR canonical.grant_type IS DISTINCT FROM 'aggregate_export'
+       OR canonical.resource IS DISTINCT FROM 'R23'
+       OR canonical.purpose_code IS DISTINCT FROM 'AGGREGATE_EXPORT'
+       OR canonical.revoked_at IS NOT NULL
+       OR NOT canonical.validity @> clock_timestamp()
+       OR canonical.approved_by IN (canonical.subject_user_id, canonical.requested_by)
+       OR canonical.program_id IS DISTINCT FROM actor.program_id
+       OR lower(canonical.validity) IS DISTINCT FROM p_valid_from
+       OR upper(canonical.validity) IS DISTINCT FROM p_valid_to
+       OR jsonb_strip_nulls(jsonb_build_object(
+            'program_id',canonical.program_id,'cohort_id',canonical.cohort_id,
+            'group_id',canonical.group_id)) IS DISTINCT FROM p_grant_scope
+       -- Current report snapshots identify cohorts, not groups.
+       -- A group grant cannot authorize a cohort-wide projection.
+       OR canonical.group_id IS NOT NULL OR actor.group_id IS NOT NULL THEN
+        RAISE EXCEPTION 'canonical export authority required'
+            USING ERRCODE = '42501';
+    END IF;
     SELECT * INTO snapshot FROM gov.report_snapshot r
     WHERE r.tenant_id = p_tenant_id
       AND r.id = p_report_snapshot_id;
@@ -180,12 +219,16 @@ BEGIN
         RAISE EXCEPTION 'export requires same-tenant report snapshot'
             USING ERRCODE = '42501';
     END IF;
-    -- Grant fields: closed scope object with a program bound,
-    -- optional cohort/group bounds, cohort bound matching the
-    -- snapshot cohort, and a live window at commit time.  The
-    -- grant row itself lives in the M02 grant store; the binder
-    -- passes the verified grant facts and the service has already
-    -- revalidated them independently.
+    IF NOT EXISTS (SELECT 1 FROM core.cohort c
+        WHERE c.tenant_id=p_tenant_id AND c.id::text=snapshot.cohort_id
+          AND c.program_id=canonical.program_id)
+       OR (canonical.cohort_id IS NOT NULL
+           AND canonical.cohort_id::text IS DISTINCT FROM snapshot.cohort_id)
+       OR (actor.cohort_id IS NOT NULL
+           AND actor.cohort_id::text IS DISTINCT FROM snapshot.cohort_id) THEN
+        RAISE EXCEPTION 'export report scope mismatch'
+            USING ERRCODE = '42501';
+    END IF;
     IF p_grant_id IS NULL OR p_actor_id IS NULL
        OR jsonb_typeof(p_grant_scope) IS DISTINCT FROM 'object'
        OR p_grant_scope - 'program_id' - 'cohort_id' - 'group_id'
@@ -232,11 +275,11 @@ GRANT SELECT, INSERT ON gov.export_request, gov.export_audit_event
     TO qisha_f05_03_owner;
 REVOKE ALL ON FUNCTION gov.commit_export(
     uuid, text, uuid, text, uuid, text, jsonb,
-    timestamptz, timestamptz) FROM PUBLIC;
+    timestamptz, timestamptz, text) FROM PUBLIC;
 GRANT USAGE ON SCHEMA gov TO qisha_app;
 GRANT SELECT ON gov.export_request, gov.export_audit_event
     TO qisha_app;
 GRANT EXECUTE ON FUNCTION gov.commit_export(
     uuid, text, uuid, text, uuid, text, jsonb,
-    timestamptz, timestamptz) TO qisha_app;
+    timestamptz, timestamptz, text) TO qisha_app;
 RESET ROLE;
