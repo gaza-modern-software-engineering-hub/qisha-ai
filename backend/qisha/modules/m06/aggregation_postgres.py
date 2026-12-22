@@ -97,6 +97,18 @@ def _verified_evidence(requests, rows):
                 or Fraction(str(target["value"])) != values["target"]
                 or datetime.fromisoformat(payloads["attempt-policies"]["approval_time"]) != stored.get("policy_approved_at")):
             raise PermissionError("aggregate_unavailable")
+        mapping=contents["skill-maps"]
+        policy=contents["attempt-policies"]
+        if (any(target.get(field)!=definitions[kind]["id"] for field,kind in (
+                ("skill_version_id","skills"),("map_version_id","skill-maps"),("instrument_version_id","instruments")))
+                or any(mapping.get(field)!=target.get(field) for field in ("skill_version_id","instrument_version_id"))
+                or policy.get("instrument_version_id")!=definitions["instruments"]["id"]
+                or policy.get("selection_rule")!="first_valid"
+                or destination.get("target")!=definitions["targets"]["id"]
+                or destination.get("policy")!=definitions["attempt-policies"]["id"]
+                or not target["valid_from"]<=destination["as_of"]<target["valid_until"]
+                or tuple(map(str,validation.get("bounds",()))) != tuple(map(str,(instrument["scale_l"],instrument["scale_u"])))):
+            raise PermissionError("aggregate_unavailable")
         approved = target.get("applicability", {"universal":False,"assertions":{}})
         if ((stored.get("applicability") or {}) != {key:state=="valid" for key,state in approved["assertions"].items()}
                 or stored.get("universal_applicability",False) is not approved["universal"]):

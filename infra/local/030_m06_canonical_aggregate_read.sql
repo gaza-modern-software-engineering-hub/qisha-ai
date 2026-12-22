@@ -178,7 +178,7 @@ BEGIN
    SELECT s.id INTO assignment_id FROM core.staff_assignment s
     WHERE s.tenant_id=actor.tenant_id AND s.user_id=actor.user_id
      AND s.program_id=(item->>'program_id')::uuid AND s.cohort_id=(item->>'cohort_id')::uuid
-     AND (s.group_id IS NULL OR s.group_id=(item->>'group_id')::uuid)
+     AND s.group_id=(item->>'group_id')::uuid
      AND s.duty=expected_duty AND s.revoked_at IS NULL AND s.validity @> clock_timestamp()
     ORDER BY s.id LIMIT 1 FOR SHARE;
    IF NOT FOUND THEN RAISE EXCEPTION 'aggregate unavailable' USING ERRCODE='42501'; END IF;

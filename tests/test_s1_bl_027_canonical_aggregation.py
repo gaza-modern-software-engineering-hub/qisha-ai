@@ -35,7 +35,11 @@ class CanonicalAggregationTests(unittest.TestCase):
         definitions=snap["versions"]["definitions"]
         content={kind:{} for kind in definitions}
         content["instruments"]={"measurement_type":"knowledge","scale_l":0,"scale_u":100}
-        content["targets"]={"value":80,"applicability":{"universal":True,"assertions":{}}}
+        content["targets"]={"value":80,"applicability":{"universal":True,"assertions":{}},
+            "skill_version_id":definitions["skills"]["id"],"map_version_id":definitions["skill-maps"]["id"],
+            "instrument_version_id":definitions["instruments"]["id"],"valid_from":"2020-01-01","valid_until":"2040-01-01"}
+        content["skill-maps"]={key:content["targets"][key] for key in ("skill_version_id","instrument_version_id")}
+        content["attempt-policies"]={"instrument_version_id":definitions["instruments"]["id"],"selection_rule":"first_valid"}
         payloads={}
         approved_at=datetime(2019,1,1,tzinfo=timezone.utc)
         snap["policy_approved_at"]=approved_at
@@ -48,8 +52,9 @@ class CanonicalAggregationTests(unittest.TestCase):
         snap["compatibility"]=(scope["tenant_id"],scope["program_id"],tuple(sorted(
             (kind,ref["id"],ref["sha256"]) for kind,ref in definitions.items())))
         validation=dict(eligible={m:m for m in members}, instrument=["test","v1"],
-                        occurrences={"pre":"before","post":"after"},separator=".")
-        destination=dict(scope=scope,versions=definitions,validation=validation)
+                        occurrences={"pre":"before","post":"after"},separator=".",bounds=[0,100])
+        destination=dict(scope=scope,versions=definitions,validation=validation,as_of="2030-01-01",
+            target=definitions["targets"]["id"],policy=definitions["attempt-policies"]["id"])
         snap["observations"]=_committed_observations([(r["cells"],r["id"],r["row_locator"]) for r in source_rows],
             validation=validation,instrument=("test","v1"),eligible=validation["eligible"])
         digest=hashlib.sha256(json.dumps(destination,sort_keys=True,separators=(",",":")).encode()).hexdigest()

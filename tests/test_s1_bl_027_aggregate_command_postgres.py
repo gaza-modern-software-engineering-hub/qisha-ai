@@ -30,7 +30,7 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         client=case.client
         expert=client.step_up(client.reviewer)
-        me=client.sign_in("me")
+        me=client.step_up(client.sign_in("me"))
         tool=definitions.instrument()
         path,tag,skill=case.draft_and_submit("skills",skill_support.DRAFT["content"])
         client.expect(200,client.approve(path,expert,tag))
@@ -57,41 +57,91 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         template=str(uuid4())
         template_content={"synthetic_fixture":True}
         template_digest=hashlib.sha256(json.dumps(template_content).encode()).hexdigest()
+        from qisha.modules.m02.ports import bind_postgres_import_request, postgres_current_session
+        from qisha.modules.m03.cohort_staff_postgres import PostgresStaffAssignmentReader
+        from qisha.modules.m05.storage import Store
+        from qisha.modules.m05.composition import make_validate_rows
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        from qisha.modules.m12.ports import append_import_event
+        from qisha.modules.m15.numbers import parse_number
         with client.fixture.connect() as db:
             db.execute("INSERT INTO defs.import_template_version VALUES(%s,%s,'T-08',%s,%s,'approved')",
                        (tenant,template,Jsonb(template_content),template_digest))
-            for group,count,score in ((str(client.fixture.group),2,"90"),(str(client.fixture.other_group),6,"60")):
-                scope=dict(tenant_id=tenant,program_id=program,cohort_id=cohort,group_id=group,roster_version_id=str(uuid4()))
-                destination_scope=(tenant,program,cohort,group)
-                bundle=handler.import_snapshot(headers,target,policy,date.today(),destination=destination_scope,definition_bundle=True)
-                self.assertEqual(bundle["definition_scope"],(tenant,program,cohort,None))
-                members={"L2-PSEUDO-"+uuid4().hex:str(uuid4()) for _ in range(count)}
-                roster={"scope":scope,"status":"frozen","memberships":[dict(trainee_in_program_id=member,trainee_pseudo_id=pseudo,eligible=True) for pseudo,member in members.items()]}
+            for group in (client.fixture.group,client.fixture.other_group):
+                # Synthetic actual M03 group facts; a cohort fact is not a wildcard.
+                db.execute("""INSERT INTO core.staff_assignment
+                    (tenant_id,id,user_id,program_id,cohort_id,group_id,duty,validity)
+                    VALUES(%s,%s,%s,%s,%s,%s,'me',tstzrange(clock_timestamp()-interval '1 minute',NULL))""",
+                    (tenant,uuid4(),client.identities["me"].user_id,program,cohort,group))
+        env={"REQUEST_METHOD":"POST","HTTP_COOKIE":"__Host-qisha_session="+me.identifier,
+             "HTTP_ORIGIN":contracts.ORIGIN,"HTTP_X_CSRF_TOKEN":me.csrf_token,"HTTP_SEC_FETCH_SITE":"same-origin"}
+        def connect(role="qisha_app"):
+            db=client.fixture.connect(role)
+            db.autocommit=True
+            return db
+        def authority(db,scope,action):
+            client.fixture.bind(db)
+            if not bind_postgres_import_request(db,env,client.session_policy):return None
+            actor=postgres_current_session(db,me.identifier)
+            if actor is None or actor.role.value!="MEOfficer" or not actor.covers((scope["program_id"],scope["cohort_id"],scope["group_id"])):
+                return None
+            now=db.execute("SELECT clock_timestamp()").fetchone()[0]
+            facts=PostgresStaffAssignmentReader(db,me.identifier).assignments(
+                tenant_id=tenant,user_id=actor.user_id,as_of=now)
+            if not any((f.program_id,f.cohort_id,f.group_id,f.duty)==
+                       (scope["program_id"],scope["cohort_id"],scope["group_id"],"me")
+                       and f.revoked_at is None for f in facts):return None
+            return tenant,actor.user_id
+        store=Store(connect,authority,append_import_event,
+                    lambda db,scope,action,actor:authority(db,scope,action)==actor)
+        def worker(job):
+            lease=str(uuid4())
+            with connect("postgres") as db:
+                db.execute("SELECT f05_03_private.claim_job(%s,%s,sha256(convert_to(%s,'UTF8')))",(tenant,job,lease))
+            with connect("qisha_worker") as db:
+                return perform(db,lease,job,
+                    lambda sql,t,u,b,state:sql.execute("SELECT app.import_worker_authorized(%s)",(b,)).fetchone()[0],
+                    make_validate_rows(parse_number),ingest_committed,append_import_event)
+        for group,count,score in ((str(client.fixture.group),2,"90"),(str(client.fixture.other_group),6,"60")):
+            scope=dict(tenant_id=tenant,program_id=program,cohort_id=cohort,group_id=group,roster_version_id=str(uuid4()))
+            destination_scope=(tenant,program,cohort,group)
+            bundle=handler.import_snapshot(headers,target,policy,date.today(),destination=destination_scope,definition_bundle=True)
+            self.assertEqual(bundle["definition_scope"],(tenant,program,cohort,None))
+            members={"L2-PSEUDO-"+uuid4().hex:str(uuid4()) for _ in range(count)}
+            roster={"scope":scope,"status":"frozen","memberships":[dict(trainee_in_program_id=member,trainee_pseudo_id=pseudo,eligible=True) for pseudo,member in members.items()]}
+            destination=dict(scope=scope,versions=bundle["versions"],target=target,policy=policy,as_of=date.today().isoformat(),
+                validation=dict(eligible=members,instrument=list(bundle["instrument"]),bounds=[0,100],items=[tool["items"][0]["item_version_id"]],assessors=[],occurrences=occurrences,separator="."))
+            receipt=hashlib.sha256(json.dumps(destination,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            batch=str(uuid4())
+            # Persisted synthetic permitted source setup; this is not an upload-gate test.
+            # Actual observations/status/audit are written only by the leased worker.
+            with client.fixture.connect() as db:
                 db.execute("INSERT INTO core.roster_version(tenant_id,program_id,cohort_id,group_id,id) VALUES(%s,%s,%s,%s,%s)",tuple(scope.values()))
                 for pseudo,member in members.items():
                     db.execute("INSERT INTO core.trainee_in_program(tenant_id,program_id,id,pseudo_id) VALUES(%s,%s,%s,%s)",(tenant,program,member,pseudo))
                     db.execute("INSERT INTO core.roster_membership VALUES(%s,%s,%s,%s,%s,true)",(tenant,program,scope["roster_version_id"],uuid4(),member))
                 db.execute("UPDATE core.roster_version SET version=2,frozen_at=clock_timestamp(),frozen_by=%s WHERE tenant_id=%s AND id=%s",(client.identities["me"].user_id,tenant,scope["roster_version_id"]))
-                destination=dict(scope=scope,versions=bundle["versions"],target=target,policy=policy,as_of=date.today().isoformat(),
-                    validation=dict(eligible=members,instrument=list(bundle["instrument"]),bounds=[0,100],items=[tool["items"][0]["item_version_id"]],assessors=[],occurrences=occurrences,separator="."))
-                receipt=hashlib.sha256(json.dumps(destination,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-                batch=str(uuid4())
-                validation={"snapshot":{"destination_digest":receipt},"result":{"fates":["accepted"]*(count*2)}}
-                db.execute("""INSERT INTO "import".import_batch(tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,replay_key,request_digest,state,destination,destination_digest,validation)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'synthetic-source','committed',%s,%s,%s)""",
-                    (tenant,batch,program,cohort,template,template_digest,client.identities["me"].user_id,str(uuid4()),Jsonb(destination),receipt,Jsonb(validation)))
+                db.execute("""INSERT INTO "import".import_batch(tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,replay_key,request_digest,state,version,rows_read,trailing_blanks,destination,destination_digest)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'synthetic-source','staged',2,%s,0,%s,%s)""",
+                    (tenant,batch,program,cohort,template,template_digest,client.identities["me"].user_id,str(uuid4()),count*2,Jsonb(destination),receipt))
                 locator=0
                 for pseudo in members:
                     for occasion,value in (("pre","70"),("post",score)):
                         locator+=1
                         cells=dict(trainee_pseudo_id=pseudo,occasion=occasion,raw_score=value,attempt_seq="1",instrument_code=bundle["instrument"][0],instrument_version=bundle["instrument"][1],result_status="submitted",assessment_timestamp=observed)
                         db.execute('INSERT INTO "import".source_record(tenant_id,batch_id,row_locator,cells) VALUES(%s,%s,%s,%s)',(tenant,batch,locator,Jsonb(cells)))
-                        db.execute("INSERT INTO measurement.observation VALUES(%s,%s,%s,'accepted')",(tenant,batch,locator))
+            import_scope={key:scope[key] for key in ("program_id","cohort_id","group_id")}
+            counts=worker(store.command(import_scope,batch,"validate",2,None,str(uuid4())))
+            with client.fixture.connect() as db:
+                version=db.execute('SELECT version FROM "import".import_batch WHERE tenant_id=%s AND id=%s',(tenant,batch)).fetchone()[0]
+            worker(store.command(import_scope,batch,"commit",version,counts,str(uuid4()),reason_code="import_confirmation_recorded"))
+            with client.fixture.connect() as db:
                 run=create_committed_run(db,batch,scope=scope,roster=roster,definitions=bundle,
                     applicability={"scope":scope,"target":bundle["versions"]["targets"],"universal":True})
-                with db.transaction():save_run(db,scope,batch,run)
-                requests.append(dict(scope,run_id=run.id))
-                components.append({k:v for k,v in scope.items() if k!="tenant_id"})
+                save_run(db,scope,batch,run)
+            requests.append(dict(scope,run_id=run.id))
+            components.append({k:v for k,v in scope.items() if k!="tenant_id"})
 
         @contextmanager
         def application(proof):
