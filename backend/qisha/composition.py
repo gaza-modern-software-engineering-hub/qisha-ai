@@ -1,5 +1,7 @@
 """Composition for local QISHA fixtures and the integrated L2 authority profile."""
 
+
+
 from dataclasses import dataclass
 from typing import Callable
 
@@ -236,3 +238,34 @@ def create_jobs_profile(*, service, resolve_principal):
             or getattr(service, "record_event", None) is None:
         raise ValueError("jobs_bindings_required")
     return create_jobs_app(service, resolve_principal=resolve_principal)
+
+
+def create_postgres_export_profile(*, open_application, **report_bindings):
+    """Bind report routes to canonical database exports for each HTTP session."""
+    from contextvars import ContextVar
+    from qisha.modules.m02.ports import request_session_id
+    from qisha.modules.m11.ports import create_postgres_export_commit
+    from qisha.modules.m11.contracts import ReportError
+
+    if not callable(open_application) or 'commit_export' in report_bindings:
+        raise ValueError('canonical_export_transaction_required')
+    request_proof = ContextVar('qisha_export_session_proof', default=None)
+
+    def commit(record, event):
+        proof = request_proof.get()
+        if not proof:
+            raise ReportError(401, 'unauthenticated')
+        return create_postgres_export_commit(open_application=open_application,
+                                    session_proof=proof)(record, event)
+
+    app = create_report_profile(commit_export=commit, **report_bindings)
+
+    def bound_app(environ, start_response):
+        cookie = environ.get('HTTP_COOKIE', '') if isinstance(environ, dict) else ''
+        token = request_proof.set(request_session_id(cookie))
+        try:
+            # Consume the finite report response within its request authority.
+            return list(app(environ, start_response))
+        finally:
+            request_proof.reset(token)
+    return bound_app
