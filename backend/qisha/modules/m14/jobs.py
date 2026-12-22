@@ -1,0 +1,252 @@
+"""S4-BL-030 L2 job reliability and readiness checks.
+
+Local synthetic scope only: job lease/heartbeat/reaper semantics,
+failure states that never present stale values as current, the L3
+gate held closed without a complete GOV-07 record, secret/formula
+output scanning, and a per-NFR readiness matrix. Production backup,
+restore, performance targets and hosting remain BLOCKED pending
+institutional authorization; nothing here activates them.
+"""
+import copy
+import re
+import threading
+import time
+
+STATES = ("ready", "leased", "succeeded", "failed", "dead", "cancelled")
+_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SECRET = re.compile(
+    r"(?i)(password|passwd|secret|api[_-]?key|bearer\s|-----BEGIN)")
+_FORMULA = ("=", "+", "-", "@")
+
+
+class JobError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status, self.code = status, code
+
+
+def _safe(v):
+    return isinstance(v, str) and bool(_SAFE.match(v))
+
+
+class JobService:
+    """DB-backed job model semantics over injected storage.
+
+    The binder owns persistence in the same transaction as the state
+    change; this service enforces lease fencing, reauthorization,
+    bounded retries and safe status projection.
+    """
+
+    def __init__(self, *, permit=None, record_event=None, clock=None):
+        self.permit, self.record_event = permit, record_event
+        self.clock = clock or time.time
+        self._jobs = {}
+        self._lock = threading.RLock()
+
+    def _principal(self, p):
+        if not isinstance(p, dict) or not _safe(p.get("user_id")) \
+                or not _safe(p.get("tenant_id")) \
+                or p.get("role") not in {
+                    "OrgAdmin", "MEOfficer", "ExpertApprover",
+                    "TrainingManager", "Trainer", "Trainee"}:
+            raise JobError(401, "unauthenticated")
+        return p
+
+    def _audit(self, event):
+        if self.record_event is None:
+            raise JobError(503, "unavailable")
+        try:
+            self.record_event(copy.deepcopy(event))
+        except Exception:
+            raise JobError(503, "unavailable")
+
+    def enqueue(self, principal, *, job_id, job_type, resource_ref,
+                idempotency_key, max_attempts=3):
+        p = self._principal(principal)
+        if not all(_safe(v) for v in
+                   (job_id, job_type, resource_ref, idempotency_key)) \
+                or type(max_attempts) is not int \
+                or not 1 <= max_attempts <= 10:
+            raise JobError(422, "invalid_request")
+        with self._lock:
+            for job in self._jobs.values():
+                if job["tenant_id"] == p["tenant_id"] \
+                        and job["type"] == job_type \
+                        and job["idempotency_key"] == idempotency_key:
+                    return self._view(job)
+            if job_id in self._jobs:
+                raise JobError(409, "conflict")
+            job = {
+                "id": job_id, "tenant_id": p["tenant_id"],
+                "type": job_type, "resource_ref": resource_ref,
+                "actor_id": p["user_id"], "state": "ready",
+                "attempts": 0, "max_attempts": max_attempts,
+                "idempotency_key": idempotency_key,
+                "lease_owner": None, "lease_expires_at": None,
+                "last_error_code": None, "checkpoint": None}
+            self._audit({"type": "job.enqueued", "job_id": job_id,
+                         "tenant_id": p["tenant_id"]})
+            self._jobs[job_id] = job
+            return self._view(job)
+
+    def lease(self, job_id, *, worker_id, ttl=60, reauthorize=None):
+        if not _safe(worker_id) or type(ttl) not in (int, float) \
+                or not 0 < ttl <= 3600:
+            raise JobError(422, "invalid_request")
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise JobError(404, "not_found")
+            now = self.clock()
+            if job["state"] == "leased" \
+                    and job["lease_expires_at"] > now:
+                raise JobError(409, "conflict")
+            if job["state"] not in ("ready", "leased"):
+                raise JobError(409, "conflict")
+            if reauthorize is None or reauthorize(
+                    copy.deepcopy(job)) is not True:
+                job["state"] = "cancelled"
+                job["last_error_code"] = "authorization_lost"
+                job["lease_owner"] = None
+                raise JobError(403, "forbidden")
+            job["state"] = "leased"
+            job["lease_owner"] = worker_id
+            job["lease_expires_at"] = now + ttl
+            job["attempts"] += 1
+            return self._view(job)
+
+    def heartbeat(self, job_id, *, worker_id, ttl=60):
+        with self._lock:
+            job = self._leased(job_id, worker_id)
+            job["lease_expires_at"] = self.clock() + ttl
+            return self._view(job)
+
+    def _leased(self, job_id, worker_id):
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise JobError(404, "not_found")
+        if job["state"] != "leased" \
+                or job["lease_owner"] != worker_id \
+                or job["lease_expires_at"] <= self.clock():
+            raise JobError(409, "conflict")
+        return job
+
+    def complete(self, job_id, *, worker_id):
+        with self._lock:
+            job = self._leased(job_id, worker_id)
+            self._audit({"type": "job.succeeded", "job_id": job_id,
+                         "tenant_id": job["tenant_id"]})
+            job["state"] = "succeeded"
+            job["lease_owner"] = None
+            return self._view(job)
+
+    def fail(self, job_id, *, worker_id, error_code, retryable=True):
+        if not _safe(error_code) or type(retryable) is not bool:
+            raise JobError(422, "invalid_request")
+        with self._lock:
+            job = self._leased(job_id, worker_id)
+            self._audit({"type": "job.failed", "job_id": job_id,
+                         "tenant_id": job["tenant_id"],
+                         "error_code": error_code})
+            job["last_error_code"] = error_code
+            job["lease_owner"] = None
+            if not retryable:
+                job["state"] = "failed"
+            elif job["attempts"] > job["max_attempts"]:
+                job["state"] = "dead"
+            else:
+                job["state"] = "ready"
+            return self._view(job)
+
+    def reap_expired(self):
+        """Return expired leases to ready, or dead past max attempts."""
+        reaped = []
+        with self._lock:
+            now = self.clock()
+            for job in self._jobs.values():
+                if job["state"] == "leased" \
+                        and job["lease_expires_at"] <= now:
+                    job["lease_owner"] = None
+                    job["state"] = "dead" if job["attempts"] \
+                        > job["max_attempts"] else "ready"
+                    reaped.append(job["id"])
+        return reaped
+
+    def status(self, principal, job_id):
+        """API-M-10: actor or same-scope role; uniform 404 otherwise."""
+        p = self._principal(principal)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job["tenant_id"] != p["tenant_id"]:
+                raise JobError(404, "not_found")
+            if job["actor_id"] != p["user_id"]:
+                scope = {"tenant_id": job["tenant_id"],
+                         "resource_ref": job["resource_ref"],
+                         "job_type": job["type"]}
+                if self.permit is None or self.permit(
+                        copy.deepcopy(p), "READ",
+                        copy.deepcopy(scope)) is not True:
+                    raise JobError(404, "not_found")
+            return self._view(job)
+
+    @staticmethod
+    def _view(job):
+        view = {k: job[k] for k in (
+            "id", "type", "resource_ref", "state", "attempts",
+            "max_attempts", "last_error_code")}
+        if job["state"] in ("failed", "dead", "cancelled"):
+            # NFR-027: failure is visible with a reason; no stale
+            # value is ever presented as current.
+            view["result"] = {"state": "unavailable",
+                              "reason_code": job["last_error_code"]
+                              or "job_failed"}
+        return view
+
+
+def l3_gate(record):
+    """AC-231: L3 stays closed without a complete GOV-07 record."""
+    required = ("jurisdiction", "pia", "dsa", "retention",
+                "safeguards")
+    if not isinstance(record, dict) or any(
+            not _safe(record.get(k)) for k in required):
+        raise JobError(403, "l3_not_authorized")
+    # Even a complete record does not enable L3 in this release;
+    # institutional authorization is a separate owner decision.
+    raise JobError(403, "l3_not_authorized")
+
+
+def scan_output(text):
+    """NFR-021: no secret patterns; formula cells are neutralized."""
+    if not isinstance(text, str):
+        raise JobError(422, "invalid_request")
+    if _SECRET.search(text):
+        raise JobError(422, "secret_in_output")
+    lines = []
+    for line in text.split("\n"):
+        cells = []
+        for cell in line.split(","):
+            stripped = cell.lstrip("\t\r ")
+            if stripped[:1] in _FORMULA and len(stripped) > 1:
+                cell = "'" + cell
+            cells.append(cell)
+        lines.append(",".join(cells))
+    return "\n".join(lines)
+
+
+# Per-NFR readiness: local evidence vs institutional blockers.
+READINESS = (
+    ("NFR-020", "blocked_institutional", "AC-231 L3 gate closed"),
+    ("NFR-021", "verified_local", "AC-274 formula/secret scan"),
+    ("NFR-026", "verified_local", "AC-275 job/import atomicity"),
+    ("NFR-027", "verified_local", "AC-276 unavailable+reason"),
+    ("NFR-028", "blocked_institutional", "AC-259 restore drill"),
+    ("NFR-029", "blocked_institutional", "AC-259 deletion replay"),
+    ("NFR-032", "blocked_institutional", "AC-277 targets TUA"),
+    ("NFR-033", "blocked_institutional", "AC-277 capacity TUA"),
+    ("NFR-034", "blocked_institutional", "AC-277 availability TUA"),
+)
+
+
+def readiness_matrix():
+    return [{"nfr": n, "status": s, "evidence": e}
+            for n, s, e in READINESS]

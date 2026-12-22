@@ -59,3 +59,10 @@ def create_lifecycle_app(service, **bindings):
     from .lifecycle_http import create_lifecycle_app as _create
 
     return _create(service, **bindings)
+
+
+def create_jobs_app(service, **bindings):
+    """Construct the API-M-10 job status surface."""
+    from .jobs_http import create_jobs_app as _create
+
+    return _create(service, **bindings)

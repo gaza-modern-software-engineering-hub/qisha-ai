@@ -17,7 +17,7 @@ from qisha.modules.m10.ports import create_appeals_app, create_competency_app, c
 from qisha.modules.m11.ports import create_report_app
 from qisha.modules.m12.ports import local_audit_binding
 from qisha.modules.m15.ports import create_i18n_app
-from qisha.modules.m14.ports import create_lifecycle_app
+from qisha.modules.m14.ports import create_jobs_app, create_lifecycle_app
 from qisha.modules.m13.ports import create_assessment_app
 
 
@@ -227,3 +227,10 @@ def create_assessment_profile(*, assessment, survey=None, resolve_principal,
     return create_assessment_app(
         assessment, survey, resolve_principal=resolve_principal,
         check_unsafe=check_unsafe)
+
+
+def create_jobs_profile(*, service, resolve_principal):
+    """Compose API-M-10 from complete bindings."""
+    if service is None or not callable(resolve_principal):
+        raise ValueError("jobs_bindings_required")
+    return create_jobs_app(service, resolve_principal=resolve_principal)
