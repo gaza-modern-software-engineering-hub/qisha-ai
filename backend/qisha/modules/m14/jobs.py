@@ -299,9 +299,9 @@ def scan_output(text):
 # Per-NFR readiness: local evidence vs institutional blockers.
 READINESS = (
     ("NFR-020", "blocked_institutional", "AC-231 L3 gate closed"),
-    ("NFR-021", "verified_local", "AC-274 formula/secret scan"),
+    ("NFR-021", "partial_local", "AC-274 formula verified in export renderer; scan_output has no production caller, secret-in-logs unproven"),
     ("NFR-026", "verified_local", "AC-275 job/import atomicity"),
-    ("NFR-027", "verified_local", "AC-276 unavailable+reason"),
+    ("NFR-027", "partial_local", "AC-276 job failure unavailable+reason; calculation-result surface failure untested"),
     ("NFR-028", "blocked_institutional", "AC-259 restore drill"),
     ("NFR-029", "blocked_institutional", "AC-259 deletion replay"),
     ("NFR-032", "blocked_institutional", "AC-277 targets TUA"),
@@ -326,6 +326,8 @@ _NFR_BLOCKED = {
 }
 _NFR_VERIFIED = {n: e for n, s, e in READINESS
                  if s == "verified_local"}
+_NFR_PARTIAL = {n: e for n, s, e in READINESS
+                if s == "partial_local"}
 
 
 def readiness_matrix():
@@ -335,6 +337,9 @@ def readiness_matrix():
         if nfr in _NFR_VERIFIED:
             rows.append({"nfr": nfr, "status": "verified_local",
                          "evidence": _NFR_VERIFIED[nfr]})
+        elif nfr in _NFR_PARTIAL:
+            rows.append({"nfr": nfr, "status": "partial_local",
+                         "evidence": _NFR_PARTIAL[nfr]})
         elif nfr in _NFR_BLOCKED:
             rows.append({"nfr": nfr,
                          "status": "blocked_institutional",

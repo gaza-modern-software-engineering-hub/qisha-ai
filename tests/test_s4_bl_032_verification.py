@@ -1,7 +1,8 @@
 import unittest
 
 from qisha.modules.m14.verification import (
-    VerificationError, acceptance_matrix, owner_gate)
+    VerificationError, acceptance_matrix, owner_gate,
+    verify_rtm)
 
 
 class VerificationTests(unittest.TestCase):
@@ -165,6 +166,49 @@ class RtmVerificationTests(unittest.TestCase):
         with self.assertRaises(VerificationError):
             verify_rtm(wrong_flag, evidence, historical)
 
+    def test_partial_frontend_institutional_statuses(self):
+        # Evidence reconciliation: partial needs per-AC evidence
+        # plus a remaining-gap reason; frontend/institutional are
+        # classified separately, never as verified.
+        rows, evidence, historical = self._fixture()
+        live = [k for k in evidence
+                if evidence[k]["status"] != "historical_reference"]
+        evidence[live[0]] = {
+            "status": "partial",
+            "evidence": "test: %s specific case" % live[0],
+            "reason": "remaining clause untested"}
+        evidence[live[1]] = {"status": "frontend",
+                             "reason": "manual journey NOT RUN"}
+        evidence[live[2]] = {"status": "institutional",
+                             "reason": "institutional gate closed"}
+        result = verify_rtm(rows, evidence, historical)
+        self.assertEqual(result["ac_counts"]["partial"], 1)
+        self.assertEqual(result["ac_counts"]["frontend"], 1)
+        self.assertEqual(result["ac_counts"]["institutional"], 1)
+
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(sum(result["ac_counts"].values()), 180)
+        for mutate in (
+                lambda e: e.__setitem__(live[0], {
+                    "status": "partial", "reason": "gap"}),
+                lambda e: e.__setitem__(live[1], {
+                    "status": "frontend", "reason": "  "}),
+                lambda e: e.__setitem__(live[2], {
+                    "status": "institutional"}),
+                lambda e: e.__setitem__(historical[0], {
+                    "status": "partial",
+                    "evidence": "test: %s case" % historical[0],
+                    "reason": "gap"})):
+            bad = {k: dict(v) for k, v in evidence.items()}
+            mutate(bad)
+            with self.assertRaises(VerificationError):
+                verify_rtm(rows, bad, historical)
+        no_gap = dict(evidence)
+        no_gap[live[0]] = {"status": "partial",
+                           "evidence": "test: %s case" % live[0]}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, no_gap, historical)
+
     def test_nfr_matrix_complete_001_036(self):
         from qisha.modules.m14.jobs import readiness_matrix
         rows = readiness_matrix()
@@ -175,8 +219,10 @@ class RtmVerificationTests(unittest.TestCase):
                     if r["status"] == "verified_local"}
         blocked = {r["nfr"] for r in rows
                    if r["status"] == "blocked_institutional"}
-        self.assertEqual(verified,
-                         {"NFR-021", "NFR-026", "NFR-027"})
+        self.assertEqual(verified, {"NFR-026"})
+        partial = {r["nfr"] for r in rows
+                   if r["status"] == "partial_local"}
+        self.assertEqual(partial, {"NFR-021", "NFR-027"})
         self.assertEqual(blocked, {"NFR-020", "NFR-025", "NFR-028",
                                    "NFR-029", "NFR-031", "NFR-032",
                                    "NFR-033", "NFR-034"})

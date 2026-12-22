@@ -60,7 +60,7 @@ class ReadinessTests(unittest.TestCase):
             scan_output("password=hunter2")
         matrix = {r["nfr"]: r["status"] for r in readiness_matrix()}
         self.assertEqual(matrix["NFR-028"], "blocked_institutional")
-        self.assertEqual(matrix["NFR-027"], "verified_local")
+        self.assertEqual(matrix["NFR-027"], "partial_local")
 
     def test_heartbeat_ttl_and_dead_and_audit_failure(self):
         svc, events = self.service()

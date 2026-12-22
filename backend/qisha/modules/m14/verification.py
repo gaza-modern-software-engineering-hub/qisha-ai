@@ -140,7 +140,8 @@ def owner_gate(matrix, *, reviewer, author, lock_present):
 RTM_EXPECTED = {"requirement": 156, "ac": 180, "backlog": 32}
 RTM_TOTAL = 368
 HISTORICAL_EXPECTED = 19
-AC_STATUSES = ("verified", "blocked", "not_run", "owner_decision",
+AC_STATUSES = ("verified", "partial", "blocked", "not_run",
+               "owner_decision", "frontend", "institutional",
                "historical_reference")
 SOURCE_FILES = (
     "QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv",
@@ -154,9 +155,11 @@ def verify_rtm(rows, ac_evidence, historical_ids):
 
     rows: iterable of {"id", "kind"} with kind in RTM_EXPECTED.
     ac_evidence: {ac_id: {"status", "evidence", "reason"}} covering
-    exactly the AC ids in rows. A verified AC needs a per-AC evidence
-    reference; card-suite success alone is refused. Blocked/not-run
-    need a reason. historical_ids: exactly 19 AC ids that are a
+    exactly the AC ids in rows. Verified and partial ACs need a
+    per-AC evidence reference (partial also a remaining-gap
+    reason); card-suite success alone is refused. Blocked,
+    not-run, owner-decision, frontend, and institutional entries
+    need a reason and never count as verified. historical_ids: exactly 19 AC ids that are a
     subset of the 180 AC rows (OFFLINE HISTORICAL REFERENCE in the
     source matrix); they must carry historical_reference status and
     are never counted as current/live evidence. Rows may carry a
@@ -235,7 +238,7 @@ def verify_rtm(rows, ac_evidence, historical_ids):
         is_hist = ac_id.strip().upper() in set(hist_norm)
         if is_hist != (entry["status"] == "historical_reference"):
             raise VerificationError(422, "historical_status")
-        if entry["status"] == "verified":
+        if entry["status"] in ("verified", "partial"):
             ev = entry.get("evidence")
             # Structured per-AC evidence naming the AC itself;
             # card-suite or generic references are refused, and one
@@ -253,6 +256,10 @@ def verify_rtm(rows, ac_evidence, historical_ids):
             if canon in seen_evidence:
                 raise VerificationError(422, "ac_evidence_duplicate")
             seen_evidence.add(canon)
+            if entry["status"] == "partial" and (
+                    not isinstance(entry.get("reason"), str)
+                    or not entry["reason"].strip()):
+                raise VerificationError(422, "ac_reason_required")
         elif not isinstance(entry.get("reason"), str) \
                 or not entry["reason"].strip():
             raise VerificationError(422, "ac_reason_required")

@@ -16,13 +16,14 @@ hosting and pilot remain BLOCKED pending institutional authorization
   fails the operation with 503 and no state change. Job state is
   in-memory until the binder persists core.job in the same
   transaction; restart loses it until then (binder obligation).
-- NFR-027: failed/dead/cancelled jobs project
-  `result.state=unavailable` with a reason code; no stale value is
-  presented as current.
+- NFR-027 (partial): failed/dead/cancelled jobs project
+  `result.state=unavailable` with a reason code; the
+  calculation-result surface failure case is untested.
 - AC-231: L3 gate refuses without a complete GOV-07 record and
   remains closed in this release even with one.
-- NFR-021: output scan refuses secret patterns and neutralizes
-  formula-leading cells (`= + - @`).
+- NFR-021 (partial): formula neutralization runs in the export
+  renderer; `scan_output` secret scan has no production caller
+  yet, so secret-in-logs is unproven end to end.
 - Migration 030 `core.job` forced tenant RLS, SELECT-only app role,
   state/attempt/error guards, unique idempotency grain.
 - API-I-04, API-RT-04 and API-RP-04 were delivered in earlier cards
@@ -33,9 +34,9 @@ hosting and pilot remain BLOCKED pending institutional authorization
 | NFR | Status | Basis |
 | --- | --- | --- |
 | NFR-020 | BLOCKED institutional | L3 encryption evidence before L3 gate |
-| NFR-021 | Verified local | Formula/secret scan, AC-274 |
+| NFR-021 | Partial local | Formula verified in export; scan_output no production caller, AC-274 |
 | NFR-026 | Verified local | Job/import atomicity, AC-275 |
-| NFR-027 | Verified local | Unavailable + reason, AC-276 |
+| NFR-027 | Partial local | Job unavailable+reason; calc-result surface untested, AC-276 |
 | NFR-028 | BLOCKED institutional | Restore drill on staging, AC-259 |
 | NFR-029 | BLOCKED institutional | Deletion-ledger replay after restore |
 | NFR-032 | BLOCKED institutional | Performance targets TUA, AC-277 |

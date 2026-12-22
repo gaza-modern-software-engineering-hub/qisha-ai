@@ -40,9 +40,9 @@ resolved during his sequential merge, preserving his changes.
 
 ## NFR-001..036 disposition
 
-Verified locally or on Windows through the card evidence above:
-isolation, reproducibility, import diagnostics, bilingual parity,
-suppression, export controls, job reliability. Blocked or not run:
+Per-NFR disposition after evidence reconciliation: only
+NFR-026 verified_local; NFR-021/027 partial_local (gaps below);
+card-suite success is not per-NFR proof for the rest. Blocked or not run:
 L3 encryption evidence (NFR-020), restore/deletion replay
 (NFR-028/029), retention durations (NFR-025/031), performance,
 capacity and availability targets (NFR-032/033/034), and manual
@@ -61,8 +61,14 @@ Until that decision: no pilot, no deployment, no S5.
 
 `verify_rtm()` enforces the official shape exactly: 368 rows
 (120 FR + 36 NFR + 180 AC + 32 BL), unique ids, per-AC status with
-per-AC evidence for verified (card-suite success alone refused),
-and a reason for blocked/not-run. The 19 OFFLINE HISTORICAL
+per-AC evidence for verified and partial (partial also needs a
+remaining-gap reason; card-suite success alone refused), and a
+reason for blocked/not-run/owner_decision/frontend/institutional.
+Remaining blocked AC is AC-231 (L3 gate, previously not_run);
+owner_decision is AC-042/141/255 (AC-277 performance targets
+reclassified owner_decision to institutional). AC-029 verified evidence:
+tests/test_s3_bl_020_export.py aggregate CSV parity and grant
+refusals, detailed matrix outside Git. The 19 OFFLINE HISTORICAL
 REFERENCE criteria are a subset of the 180 AC (161 APPLICATION
 SPECIFIED/NOT RUN + 19 historical), must carry
 historical_reference status, and are never counted as current
@@ -75,11 +81,17 @@ source-verified. The external verification run was performed
 against the approved private
 sources held outside Git (never uploaded): 368 unique ids,
 backlog requirement ids match the FR/NFR rows, crosswalk covers
-32 tasks and all 180 AC. Honest per-AC classification: 19
-historical_reference, 4 owner_decision, 4 blocked, 153 not_run
-(no per-AC evidence reference bound; card-suite success is not
-per-AC proof), 0 verified claimed. Detailed matrix is retained
-outside Git. NFR-001..036: 3 verified_local, 8
+32 tasks and all 180 AC. Evidence reconciliation (2026-12-22) matched every AC to
+specific test files/cases in the actual code: 38 verified,
+108 partial (proven part + remaining gap documented per AC),
+2 not_run, 1 blocked, 3 owner_decision, 5 frontend,
+4 institutional, 19 historical_reference. AC-029/040/041/232
+are no longer blocked by their historical deferred-slice design
+state: BL-018/019/020 implemented them (AC-029/041 verified,
+AC-040/232 partial). Detailed matrix is retained outside Git.
+NFR-001..036: 1 verified_local (NFR-026), 2 partial_local
+(NFR-021 scan_output has no production caller; NFR-027
+calculation-result failure surface untested), 8
 blocked_institutional, 25 not_run.
 
-Evidence: BL-032 focused 6/6 preliminary Python 3.12.3.
+Evidence: BL-032 focused 7/7 preliminary Python 3.12.3.
