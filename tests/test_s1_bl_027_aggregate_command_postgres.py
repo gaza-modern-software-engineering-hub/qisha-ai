@@ -80,17 +80,18 @@ class AggregateCommandPostgresTests(unittest.TestCase):
             db=client.fixture.connect(role)
             db.autocommit=True
             return db
+        selected_group={"id":None}
         def authority(db,scope,action):
             client.fixture.bind(db)
             if not bind_postgres_import_request(db,env,client.session_policy):return None
             actor=postgres_current_session(db,me.identifier)
-            if actor is None or actor.role.value!="MEOfficer" or not actor.covers((scope["program_id"],scope["cohort_id"],scope["group_id"])):
+            if actor is None or actor.role.value!="MEOfficer" or not actor.covers((scope["program_id"],scope["cohort_id"],selected_group["id"])):
                 return None
             now=db.execute("SELECT clock_timestamp()").fetchone()[0]
             facts=PostgresStaffAssignmentReader(db,me.identifier).assignments(
                 tenant_id=tenant,user_id=actor.user_id,as_of=now)
             if not any((f.program_id,f.cohort_id,f.group_id,f.duty)==
-                       (scope["program_id"],scope["cohort_id"],scope["group_id"],"me")
+                       (scope["program_id"],scope["cohort_id"],selected_group["id"],"me")
                        and f.revoked_at is None for f in facts):return None
             return tenant,actor.user_id
         store=Store(connect,authority,append_import_event,
@@ -131,7 +132,8 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                         locator+=1
                         cells=dict(trainee_pseudo_id=pseudo,occasion=occasion,raw_score=value,attempt_seq="1",instrument_code=bundle["instrument"][0],instrument_version=bundle["instrument"][1],result_status="submitted",assessment_timestamp=observed)
                         db.execute('INSERT INTO "import".source_record(tenant_id,batch_id,row_locator,cells) VALUES(%s,%s,%s,%s)',(tenant,batch,locator,Jsonb(cells)))
-            import_scope={key:scope[key] for key in ("program_id","cohort_id","group_id")}
+            selected_group["id"]=group
+            import_scope={key:scope[key] for key in ("program_id","cohort_id")}
             counts=worker(store.command(import_scope,batch,"validate",2,None,str(uuid4())))
             with client.fixture.connect() as db:
                 version=db.execute('SELECT version FROM "import".import_batch WHERE tenant_id=%s AND id=%s',(tenant,batch)).fetchone()[0]
