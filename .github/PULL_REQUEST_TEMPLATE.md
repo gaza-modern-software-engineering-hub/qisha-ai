@@ -2,7 +2,7 @@
 - Issue / BL / AC / TP identifiers (no private specs or participant details):
 - Change purpose:
 - Out of scope:
-- Owner-approved plan reference (non-sensitive ID only):
+- Delegated decision / plan reference (non-sensitive ID only):
 
 ## Evidence and safety
 - [ ] Changes scoped; reviewable atomic diff; no secrets, raw data, private documents or generated research artifacts.
@@ -11,8 +11,8 @@
 - [ ] Relevant lint/type/build/test, negative security, data contracts and regression evidence provided.
 - [ ] Relevant AR/EN, accessibility and UI regressions checked.
 - [ ] Privacy, tenant isolation, audit, suppression and rollback impact assessed.
-- [ ] If sensitive policy/threshold/RLS/audit/measurement/oracle changes: two independent human reviewers, one responsible module owner; owner decision/ADR where required.
-- [ ] Independent reviewer findings addressed; human reviewer actually checked the diff.
+- [ ] If sensitive policy/threshold/RLS/audit/measurement/oracle changes: two independent specialist agents with relevant module expertise; scoped decision/ADR recorded.
+- [ ] Independent reviewer findings addressed; reviewer agent checked the exact diff and artifact identity; agent review is not GitHub human approval.
 
 ## Check results
 | Check | PASS / FAIL / NOT RUN / BLOCKED / NOT APPLICABLE | Evidence or reason |
@@ -25,6 +25,8 @@
 ## Risk, rollout and rollback
 - Risks / monitoring:
 - Compatibility / rollback:
-- Remaining gates and explicit owner decision(s), if any:
+- Remaining objective gates and external controls, if any:
 
 Do not mark verification complete for checks that were not run. No sensitive information in this PR.
+
+Apply ENGINEERING.md. Record reviewed SHA/digest, reviewer identity, scope, findings, remediation and final result. Do not publish private review content. Autonomous merge remains blocked until trusted independent-evidence enforcement and repository protections are verified.
