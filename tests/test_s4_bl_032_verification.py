@@ -55,14 +55,20 @@ class RtmVerificationTests(unittest.TestCase):
                  for i in range(120)]
                 + [{"id": "NFR-%03d" % i, "kind": "requirement"}
                    for i in range(36)]
-                + [{"id": "AC-%03d" % i, "kind": "ac"}
+                + [{"id": "AC-%03d" % i, "kind": "ac",
+                    **({"disposition":
+                        "OFFLINE HISTORICAL REFERENCE"}
+                       if i < 19 else {})}
                    for i in range(180)]
                 + [{"id": "BL-%03d" % i, "kind": "backlog"}
                    for i in range(32)])
-        evidence = {"AC-%03d" % i: {
-            "status": "verified", "evidence": "test:AC-%03d" % i}
+        historical = ["AC-%03d" % i for i in range(19)]
+        evidence = {"AC-%03d" % i: (
+            {"status": "historical_reference",
+             "reason": "offline historical reference, not live"}
+            if i < 19 else
+            {"status": "verified", "evidence": "test:AC-%03d" % i})
             for i in range(180)}
-        historical = ["HIST-%02d" % i for i in range(19)]
         return rows, evidence, historical
 
     def test_complete_rtm_and_source_blocked(self):
@@ -70,7 +76,10 @@ class RtmVerificationTests(unittest.TestCase):
         rows, evidence, historical = self._fixture()
         result = verify_rtm(rows, evidence, historical)
         self.assertEqual(result["rtm_rows"], 368)
-        self.assertEqual(result["ac_counts"]["verified"], 180)
+        self.assertEqual(result["ac_counts"]["verified"], 161)
+        self.assertEqual(
+            result["ac_counts"]["historical_reference"], 19)
+        self.assertEqual(result["live_historical"], 0)
         blocked = verify_rtm(None, None, None)
         self.assertEqual(blocked["status"], "blocked")
         self.assertTrue(any("Traceability_Matrix" in f
@@ -84,32 +93,77 @@ class RtmVerificationTests(unittest.TestCase):
         dup = rows[:-1] + [dict(rows[0])]
         with self.assertRaises(VerificationError):
             verify_rtm(dup, evidence, historical)
-        missing = dict(evidence); del missing["AC-000"]
+        missing = dict(evidence); del missing["AC-100"]
         with self.assertRaises(VerificationError):
             verify_rtm(rows, missing, historical)
         card_only = dict(evidence)
-        card_only["AC-000"] = {"status": "verified",
+        card_only["AC-100"] = {"status": "verified",
                                "evidence": "card:BL-011 suite"}
         with self.assertRaises(VerificationError):
             verify_rtm(rows, card_only, historical)
         no_reason = dict(evidence)
-        no_reason["AC-000"] = {"status": "blocked"}
+        no_reason["AC-100"] = {"status": "blocked"}
         with self.assertRaises(VerificationError):
             verify_rtm(rows, no_reason, historical)
         with self.assertRaises(VerificationError):
             verify_rtm(rows, evidence, historical[:-1])
         shared = dict(evidence)
-        shared["AC-000"] = {"status": "verified",
-                            "evidence": "test:shared AC-000 AC-001"}
-        shared["AC-001"] = {"status": "verified",
-                            "evidence": "test:shared  AC-000 AC-001."}
+        shared["AC-100"] = {"status": "verified",
+                            "evidence": "test:shared AC-100 AC-101"}
+        shared["AC-101"] = {"status": "verified",
+                            "evidence": "test:shared  AC-100 AC-101."}
         with self.assertRaises(VerificationError):
             verify_rtm(rows, shared, historical)
         substring = dict(evidence)
-        substring["AC-001"] = {"status": "verified",
-                               "evidence": "test:AC-0010"}
+        substring["AC-101"] = {"status": "verified",
+                               "evidence": "test:AC-1010"}
         with self.assertRaises(VerificationError):
             verify_rtm(rows, substring, historical)
+
+    def test_historical_subset_of_ac_regression(self):
+        # Source-shaped: 19 historical are inside the 180 AC
+        # (161 APPLICATION + 19 OFFLINE HISTORICAL), never live.
+        from qisha.modules.m14.verification import verify_rtm
+        rows, evidence, historical = self._fixture()
+        result = verify_rtm(rows, evidence, historical)
+        self.assertTrue(result["historical_subset_of_ac"])
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, evidence,
+                       ["HIST-%02d" % i for i in range(19)])
+        claimed = dict(evidence)
+        claimed[historical[0]] = {
+            "status": "verified",
+            "evidence": "test:" + historical[0]}
+        with self.assertRaises(VerificationError):
+            verify_rtm(rows, claimed, historical)
+        # FR/NFR split enforced, disposition whitespace cannot evade
+        split = [dict(r) for r in rows]
+        split[120] = {"id": "FR-999", "kind": "requirement"}
+        with self.assertRaises(VerificationError):
+            verify_rtm(split, evidence, historical)
+        spaced = [dict(r) for r in rows]
+        for r in spaced:
+            if r.get("disposition"):
+                r["disposition"] = " " + r["disposition"]
+        self.assertEqual(
+            verify_rtm(spaced, evidence, historical)["historical"],
+            19)
+        unflagged = [{k: v for k, v in r.items()
+                      if k != "disposition"} for r in rows]
+        with self.assertRaises(VerificationError):
+            verify_rtm(unflagged, evidence, historical)
+        obscured = [dict(r) for r in rows]
+        for r in obscured:
+            if r.get("disposition"):
+                r["disposition"] = "OFFLINE  HISTORICAL REFERENCE"
+        self.assertEqual(
+            verify_rtm(obscured, evidence, historical)["historical"],
+            19)
+        wrong_flag = [dict(r) for r in rows]
+        wrong_flag[120 + 36 + 19]["disposition"] = \
+            "OFFLINE HISTORICAL REFERENCE"
+        with self.assertRaises(VerificationError):
+            verify_rtm(wrong_flag, evidence, historical)
 
     def test_nfr_matrix_complete_001_036(self):
         from qisha.modules.m14.jobs import readiness_matrix

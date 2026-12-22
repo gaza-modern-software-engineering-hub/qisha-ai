@@ -59,22 +59,27 @@ Until that decision: no pilot, no deployment, no S5.
 
 ## Detailed RTM/AC verification
 
-`verify_rtm()` enforces the official shape exactly (ids, trace links, and evidence authenticity are not verified without the source; verdict is shape_ok/incomplete, never source-verified): 368 rows
-(156 FR/NFR + 180 AC + 32 BL), unique ids, per-AC status with
+`verify_rtm()` enforces the official shape exactly: 368 rows
+(120 FR + 36 NFR + 180 AC + 32 BL), unique ids, per-AC status with
 per-AC evidence for verified (card-suite success alone refused),
-a reason for blocked/not-run, and exactly 19 historical references
-kept separate and never live. Permanent tests cover missing,
-duplicate, unevidenced, and historical-count refusals, and the
-NFR matrix now dispositions all NFR-001..036 (verified only with
-per-NFR evidence, institutional targets blocked, rest not_run).
+and a reason for blocked/not-run. The 19 OFFLINE HISTORICAL
+REFERENCE criteria are a subset of the 180 AC (161 APPLICATION
+SPECIFIED/NOT RUN + 19 historical), must carry
+historical_reference status, and are never counted as current
+evidence; a permanent source-shaped regression pins this.
 
-BLOCKED source: the original matrix files are private design
-records not present in this environment, so the actual 368-row /
-180-AC verification against source is NOT RUN and not claimed.
-Required files, held outside Git:
-`QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv`,
-`requirements_ac_backlog.csv`,
-`verification/backlog_crosswalk.json`.
+Caveat: verify_rtm checks shape only (source_bound: False);
+official id set, trace links, crosswalk, and evidence
+authenticity are not verified by the code, and shape_ok is not
+source-verified. The external verification run was performed
+against the approved private
+sources held outside Git (never uploaded): 368 unique ids,
+backlog requirement ids match the FR/NFR rows, crosswalk covers
+32 tasks and all 180 AC. Honest per-AC classification: 19
+historical_reference, 4 owner_decision, 4 blocked, 153 not_run
+(no per-AC evidence reference bound; card-suite success is not
+per-AC proof), 0 verified claimed. Detailed matrix is retained
+outside Git. NFR-001..036: 3 verified_local, 8
+blocked_institutional, 25 not_run.
 
-Evidence: BL-032 focused 5/5; group focused 10/10 preliminary
-Python 3.12.3.
+Evidence: BL-032 focused 6/6 preliminary Python 3.12.3.

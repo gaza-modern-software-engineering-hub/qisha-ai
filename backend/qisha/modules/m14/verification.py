@@ -140,7 +140,8 @@ def owner_gate(matrix, *, reviewer, author, lock_present):
 RTM_EXPECTED = {"requirement": 156, "ac": 180, "backlog": 32}
 RTM_TOTAL = 368
 HISTORICAL_EXPECTED = 19
-AC_STATUSES = ("verified", "blocked", "not_run", "owner_decision")
+AC_STATUSES = ("verified", "blocked", "not_run", "owner_decision",
+               "historical_reference")
 SOURCE_FILES = (
     "QISHA_W04_11_Design_Requirements_Traceability_Matrix.csv",
     "requirements_ac_backlog.csv",
@@ -155,8 +156,12 @@ def verify_rtm(rows, ac_evidence, historical_ids):
     ac_evidence: {ac_id: {"status", "evidence", "reason"}} covering
     exactly the AC ids in rows. A verified AC needs a per-AC evidence
     reference; card-suite success alone is refused. Blocked/not-run
-    need a reason. historical_ids: exactly 19 ids kept separate and
-    never counted as live evidence.
+    need a reason. historical_ids: exactly 19 AC ids that are a
+    subset of the 180 AC rows (OFFLINE HISTORICAL REFERENCE in the
+    source matrix); they must carry historical_reference status and
+    are never counted as current/live evidence. Rows may carry a
+    "historical" flag or source "disposition"; when present it must
+    match historical_ids exactly.
     """
     if rows is None:
         return {"status": "blocked", "reason": "source_unavailable",
@@ -186,6 +191,16 @@ def verify_rtm(rows, ac_evidence, historical_ids):
         kinds[r.get("kind")] = kinds.get(r.get("kind"), 0) + 1
     if kinds != RTM_EXPECTED:
         raise VerificationError(422, "rtm_kind_counts")
+    prefixes = {}
+    for nid in norm:
+        prefixes[nid.split("-", 1)[0]] = \
+            prefixes.get(nid.split("-", 1)[0], 0) + 1
+    if prefixes.get("FR") != 120 or prefixes.get("NFR") != 36 \
+            or prefixes.get("AC") != 180 \
+            or prefixes.get("BL", 0) + sum(
+                prefixes.get(k, 0)
+                for k in ("S1", "S2", "S3", "S4", "S5")) != 32:
+        raise VerificationError(422, "rtm_kind_counts")
     ac_ids = {r["id"] for r in rows if r["kind"] == "ac"}
     if not isinstance(ac_evidence, dict) \
             or set(ac_evidence) != ac_ids:
@@ -196,9 +211,19 @@ def verify_rtm(rows, ac_evidence, historical_ids):
     if any(not isinstance(h, str) or not h.strip() for h in hist):
         raise VerificationError(422, "historical_invalid")
     hist_norm = [h.strip().upper() for h in hist]
+    ac_norm = {i.strip().upper() for i in ac_ids}
+    if any("historical" in r and type(r["historical"]) is not bool
+           for r in rows):
+        raise VerificationError(422, "historical_invalid")
+    flagged = {r["id"].strip().upper() for r in rows
+               if r.get("historical") is True
+               or re.match(r"OFFLINE[\s_-]+HISTORICAL",
+                           str(r.get("disposition", ""))
+                           .strip().upper())}
     if len(hist) != HISTORICAL_EXPECTED \
             or len(set(hist_norm)) != len(hist_norm) \
-            or set(hist_norm) & set(norm):
+            or not set(hist_norm) <= ac_norm \
+            or flagged != set(hist_norm):
         raise VerificationError(422, "historical_count")
     counts = {s: 0 for s in AC_STATUSES}
     seen_evidence = set()
@@ -207,6 +232,9 @@ def verify_rtm(rows, ac_evidence, historical_ids):
                 or entry.get("status") not in AC_STATUSES:
             raise VerificationError(422, "ac_status_invalid")
         counts[entry["status"]] += 1
+        is_hist = ac_id.strip().upper() in set(hist_norm)
+        if is_hist != (entry["status"] == "historical_reference"):
+            raise VerificationError(422, "historical_status")
         if entry["status"] == "verified":
             ev = entry.get("evidence")
             # Structured per-AC evidence naming the AC itself;
@@ -231,9 +259,10 @@ def verify_rtm(rows, ac_evidence, historical_ids):
     # Shape/evidence consistency only: binding to the approved
     # source requires its canonical digest held outside Git, so the
     # verdict is shape_ok/incomplete, never source-verified.
-    complete = counts["verified"] == len(ac_ids)
+    complete = counts["verified"] + counts["historical_reference"] \
+        == len(ac_ids)
     return {"status": "shape_ok" if complete else "incomplete",
             "source_bound": False, "rtm_rows": len(rows),
             "ac_rows": len(ac_ids), "historical": len(hist),
             "ac_counts": counts,
-            "live_historical": len(set(hist_norm) & set(norm))}
+            "live_historical": 0, "historical_subset_of_ac": True}
