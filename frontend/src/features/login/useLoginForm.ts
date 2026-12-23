@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { SessionTransportError } from './sessionTransport';
 import type { Authenticator, LoginStatus } from './types';
 
 type FieldName = 'identifier' | 'password';
@@ -14,6 +15,9 @@ export function useLoginForm(authenticate: Authenticator, onSuccess?: () => void
   const mounted = useRef(true);
   const [invalid, setInvalid] = useState<Record<FieldName, boolean>>({ identifier: false, password: false });
   const [status, setStatus] = useState<LoginStatus>('idle');
+  const [failure, setFailure] = useState<SessionTransportError | null>(null);
+  // Time before which the server asked not to be called again; null when there is no such limit.
+  const [retryAt, setRetryAt] = useState<number | null>(null);
   // Which invalid field (if any) must be announced by the live region. The first invalid field is
   // announced by focus + aria-describedby, so only the *other* one goes here (no duplicates).
   const [announce, setAnnounce] = useState<{ field: FieldName | null; attempt: number }>({
@@ -28,10 +32,21 @@ export function useLoginForm(authenticate: Authenticator, onSuccess?: () => void
     };
   }, []);
 
+  useEffect(() => {
+    if (retryAt === null) return;
+    // Polls instead of one long timer: browsers fire timers beyond 2^31 ms immediately.
+    const timer = window.setInterval(() => {
+      if (Date.now() < retryAt) return;
+      setRetryAt(null);
+      setStatus('retry_ready');
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryAt]);
+
   const onSubmit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      if (inFlight.current) return; // duplicate-submission guard
+      if (inFlight.current || retryAt !== null) return; // duplicate submission, or too early to retry
       const identifier = identifierRef.current?.value.trim() ?? '';
       const password = passwordRef.current?.value ?? '';
       const next = { identifier: identifier === '', password: password === '' };
@@ -58,13 +73,17 @@ export function useLoginForm(authenticate: Authenticator, onSuccess?: () => void
           setStatus('succeeded');
           onSuccess?.();
         }
-      } catch {
-        if (mounted.current) setStatus('failed');
+      } catch (error) {
+        if (!mounted.current) return;
+        const known = error instanceof SessionTransportError ? error : null;
+        setFailure(known);
+        if (known?.retryAfterSeconds) setRetryAt(Date.now() + known.retryAfterSeconds * 1000);
+        setStatus('failed');
       } finally {
         inFlight.current = false;
       }
     },
-    [authenticate, onSuccess],
+    [authenticate, onSuccess, retryAt],
   );
 
   const clearInvalid = useCallback(
@@ -72,5 +91,15 @@ export function useLoginForm(authenticate: Authenticator, onSuccess?: () => void
     [],
   );
 
-  return { identifierRef, passwordRef, invalid, announce, status, onSubmit, clearInvalid };
+  return {
+    identifierRef,
+    passwordRef,
+    invalid,
+    announce,
+    status,
+    failure,
+    waiting: retryAt !== null,
+    onSubmit,
+    clearInvalid,
+  };
 }

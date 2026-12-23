@@ -34,12 +34,18 @@
     "requiredNote": "* Required fields",
     "passwordRequired": "Enter your password.",
     "mfaPending": "Additional verification is required. Sign-in is not complete.",
+    "mfaUnsupported": "This app does not support the verification step yet, so you cannot finish signing in here.",
     "failure": "We couldn’t sign you in. Check your details and try again.",
+    "rateLimited": "Too many sign-in attempts. Wait before you try again.",
+    "unavailable": "The sign-in service is unavailable. This does not mean your details are wrong.",
+    "incomplete": "Sign-in could not be completed. Try again.",
+    "retryWait": "Waiting time: {{wait}}.",
+    "retryReady": "You can try to sign in again now.",
     "rememberMe": "Remember this device",
     "help": "Need help?",
     "submit": "Sign in",
     "verifying": "Verifying…",
-    "note": "Design preview — no real sign-in. All figures are synthetic sample data.",
+    "note": "The figures on this page are synthetic sample data.",
     "hero": {
       "kicker": "Skills measurement intelligence",
       "pre": "Skills, measured with ",
@@ -66,6 +72,15 @@
       "skills": ["Analytical thinking", "Communication", "Problem solving", "Leadership", "Digital fluency"],
       "short": ["Analytic", "Comms", "Problem", "Lead", "Digital"]
     }
+  },
+  "session": {
+    "checking": "Checking your session…",
+    "unknown": "Your session could not be checked.",
+    "retry": "Try again",
+    "title": "You are signed in",
+    "body": "No product areas are connected to the server yet.",
+    "signOut": "Sign out",
+    "signOutFailed": "Sign-out could not be confirmed. You may still be signed in."
   },
   "shell": {
     "skip": "Skip to main content",
