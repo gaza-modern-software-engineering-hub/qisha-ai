@@ -1,0 +1,13 @@
+# PROPOSED ONLY. Not installed, never run, not pushed (publication is postponed by Rand). To use it later, move to .github/workflows/.
+name: ml-ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: sudo apt-get update && sudo apt-get install -y postgresql
+      - run: pip install -r pipeline/l2/service/requirements.lock -r pipeline/l2/service/requirements-dev.lock
+      - run: QISHA_PG_BIN="$(dirname "$(find /usr/lib/postgresql -name pg_ctl | head -1)")" python -I -B scripts/check.py

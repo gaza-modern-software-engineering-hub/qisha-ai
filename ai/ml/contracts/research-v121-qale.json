@@ -1,0 +1,100 @@
+{
+ "base_spec": {
+  "b0": -0.4,
+  "b_ab": 0.6,
+  "b_theta": 1.0,
+  "c0": -0.2,
+  "c1": 0.9,
+  "corr_delay": 330.0,
+  "corr_p": 0.0,
+  "days": 60,
+  "delay": 0.1,
+  "kind": "ONLINE",
+  "late_p": 0.0,
+  "outcomes": [
+   "WITHDRAWAL"
+  ],
+  "pending": false,
+  "repeat": 0.0,
+  "s0": 0.2,
+  "s1": 1.0,
+  "theta_shift": 0.0
+ },
+ "evidence_class": "SIMULATED",
+ "experiment": {
+  "seeds": [
+   1,
+   2
+  ],
+  "sizes": [
+   60,
+   150,
+   300
+  ],
+  "test_n": 300
+ },
+ "holdout_2014_untouched": true,
+ "no_real_data": true,
+ "policy": {
+  "bootstrap_resamples": 80,
+  "bootstrap_tail": 0.05,
+  "calibration": "platt",
+  "calibration_bins": 5,
+  "drift_alpha": 0.01,
+  "drift_null_repeats": 40,
+  "grid": {
+   "M2-logistic": [
+    {
+     "C": 1.0,
+     "class_weight": null
+    },
+    {
+     "C": 1.0,
+     "class_weight": "balanced"
+    }
+   ],
+   "M3-tree": [
+    {
+     "class_weight": "balanced",
+     "max_depth": 2,
+     "min_leaf": 10
+    }
+   ]
+  },
+  "k_folds": 3,
+  "max_unknown_rate": 0.4,
+  "min_distinct_periods": 1,
+  "min_eval_labelled": 60,
+  "min_eval_negatives": 10,
+  "min_eval_positives": 10,
+  "min_labelled": 120,
+  "min_negatives": 20,
+  "min_new_mature_labels": 100,
+  "min_positives": 20,
+  "period_length": 100.0,
+  "policy_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE",
+  "pooling_weights": [
+   0.25,
+   0.5,
+   1.0
+  ],
+  "prior_strength": 1.0,
+  "promotion_min_ap_gain": 0.0,
+  "seed": 11,
+  "threshold_policy": "max_f1_on_development_oof"
+ },
+ "policy_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE",
+ "protocol": "qale21-synthetic-scenarios/1",
+ "rules": {
+  "promotion": "PASS only when ALL criteria hold: enough fresh evaluation data; candidate AP interval above prevalence; (with an active model) paired AP difference interval above promotion_min_ap_gain on the same scored rows; Brier not significantly worse; no single metric decides",
+  "strategy_selection": "highest development out-of-fold average precision among the COMPATIBLE strategies (ties keep the earlier entry of STRATEGIES); its learner-clustered interval must lie entirely above the development prevalence, otherwise NO_STRATEGY_SELECTED; the evaluation cohort is never used here",
+  "update_modes": "full retraining is the default (reproducible from the dataset fingerprint and configuration alone); another update mode is preferred only if its paired AP difference to full retraining on the validation cohort has an interval entirely above zero"
+ },
+ "scenario_seeds": {
+  "A": 5,
+  "B": 6,
+  "C": 7,
+  "D": 8,
+  "E": 9
+ }
+}

@@ -1,0 +1,5 @@
+3.15.2
+# interpreter: <USER>\AppData\Local\Programs\Python\Python315\python.exe (account name redacted)
+# interpreter SHA-256: d4e19e9a33268fb0ce575a24ab2d4b85972524f1933df008a6befc14dce19fbd
+# sys.version: 3.15.2 (tags/v3.15.2:5e58eaa, Oct 25 2026, 17:27:03) [MSC v.1951 64 bit (AMD64)]
+# launcher: py -0p lists one install (3.15); runs always use the venv interpreter by absolute path, never py -3 or PATH python

@@ -1,0 +1,84 @@
+"""Service configuration from environment variables, validated at start-up. A configuration that would weaken production is refused, not warned about."""
+import json
+import os
+from dataclasses import dataclass, field
+
+import svc_paths  # noqa: F401
+import q21_sim as sim
+
+SERVICE_VERSION = "1.22.0"
+ENVIRONMENTS = ("development", "test", "production")
+ASYMMETRIC = ("RS256", "RS384", "RS512", "ES256", "ES384", "PS256", "EdDSA")
+NON_PRODUCTION = ("development", "test")
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Settings:
+    environment: str
+    database_url: str = field(repr=False)
+    artifact_root: str
+    auth_mode: str                 # "jwt" (asymmetric, identity provider) or "dev" (shared secret, never in production)
+    issuer: str
+    audience: str
+    algorithms: tuple
+    public_key: str = ""           # PEM text
+    jwks_file: str = ""
+    dev_secret: str = field(default="", repr=False)
+    tenant_claim: str = "tenant_id"
+    roles_claim: str = "roles"
+    serving_mode: str = "real"     # "real" never serves a model built from simulated evidence
+    policy: dict = None
+    lock_timeout_ms: int = 10000
+    max_body_bytes: int = 2_000_000
+    metrics_token: str = field(default="", repr=False)
+
+
+def load(env=None):
+    e = dict(os.environ if env is None else env)
+    mode_env = e.get("ML_ENV", "production")  # unset means the strictest behaviour
+    if mode_env not in ENVIRONMENTS:
+        raise ConfigError("ML_ENV must be one of " + ", ".join(ENVIRONMENTS))
+    for name in ("ML_DATABASE_URL", "ML_ARTIFACT_ROOT", "ML_AUTH_ISSUER", "ML_AUTH_AUDIENCE"):
+        if not e.get(name):
+            raise ConfigError(name + " is required")
+    auth = e.get("ML_AUTH_MODE", "jwt")
+    public_key, jwks, secret = "", e.get("ML_AUTH_JWKS_FILE", ""), e.get("ML_AUTH_DEV_SECRET", "")
+    if auth == "dev":
+        if mode_env not in NON_PRODUCTION:
+            raise ConfigError("ML_AUTH_MODE=dev is refused when ML_ENV=production")
+        if len(secret) < 32:
+            raise ConfigError("ML_AUTH_DEV_SECRET must have at least 32 characters")
+        algs = ("HS256",)
+    elif auth == "jwt":
+        if secret:
+            raise ConfigError("ML_AUTH_DEV_SECRET must not be set when ML_AUTH_MODE=jwt")
+        algs = tuple(a.strip() for a in e.get("ML_AUTH_ALGORITHMS", "RS256").split(",") if a.strip())
+        if not algs or any(a not in ASYMMETRIC for a in algs):
+            raise ConfigError("ML_AUTH_ALGORITHMS must be asymmetric: " + ", ".join(ASYMMETRIC))
+        if e.get("ML_AUTH_PUBLIC_KEY_FILE"):
+            with open(e["ML_AUTH_PUBLIC_KEY_FILE"], encoding="utf-8") as f:
+                public_key = f.read()
+        if bool(public_key) == bool(jwks):
+            raise ConfigError("set exactly one of ML_AUTH_PUBLIC_KEY_FILE or ML_AUTH_JWKS_FILE")
+    else:
+        raise ConfigError("ML_AUTH_MODE must be jwt or dev")
+    serving = e.get("ML_SERVING_MODE", "real")
+    if serving not in ("real", "synthetic_demo"):
+        raise ConfigError("ML_SERVING_MODE must be real or synthetic_demo")
+    if serving == "synthetic_demo" and mode_env not in NON_PRODUCTION:
+        raise ConfigError("ML_SERVING_MODE=synthetic_demo is refused when ML_ENV=production")
+    if e.get("ML_POLICY_FILE"):
+        with open(e["ML_POLICY_FILE"], encoding="utf-8") as f:
+            policy = json.load(f)
+    elif mode_env in NON_PRODUCTION:
+        policy = dict(sim.POLICY)
+    else:
+        raise ConfigError("ML_POLICY_FILE is required in production (the built-in policy values are synthetic)")
+    return Settings(environment=mode_env, database_url=e["ML_DATABASE_URL"], artifact_root=e["ML_ARTIFACT_ROOT"], auth_mode=auth, issuer=e["ML_AUTH_ISSUER"], audience=e["ML_AUTH_AUDIENCE"],
+                    algorithms=algs, public_key=public_key, jwks_file=jwks, dev_secret=secret, tenant_claim=e.get("ML_AUTH_TENANT_CLAIM", "tenant_id"), roles_claim=e.get("ML_AUTH_ROLES_CLAIM", "roles"),
+                    serving_mode=serving, policy=policy, lock_timeout_ms=int(e.get("ML_LOCK_TIMEOUT_MS", "10000")), max_body_bytes=int(e.get("ML_MAX_BODY_BYTES", "2000000")),
+                    metrics_token=e.get("ML_METRICS_TOKEN", ""))

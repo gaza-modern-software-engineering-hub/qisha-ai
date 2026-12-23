@@ -1,0 +1,23 @@
+{
+ "schema": "qisha-research-within-module/1.19",
+ "seed": 20261210,
+ "seasons": ["B", "J"],
+ "outer_folds": 5,
+ "inner_folds": 3,
+ "variants": ["lag0-SUM_ALL_ROWS", "lag7-SUM_ALL_ROWS"],
+ "models": {"LR": {"C": [0.1, 1.0, 10.0]}, "HGB": {"learning_rate": [0.03, 0.1], "max_leaf_nodes": [7, 15], "max_iter": [100]}},
+ "primary_model": "LR",
+ "feature_sets": {
+  "H_historical": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED"],
+  "A_plus_assessment_rates": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED"],
+  "V_plus_activity_regularity": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE"],
+  "C_combined": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE"]
+ },
+ "representations": ["ranked_within_module", "raw"],
+ "primary_representation": "ranked_within_module",
+ "primary_metric": "within-module average precision, weighted by positives",
+ "budget": 0.1,
+ "bootstrap_resamples": 1000,
+ "criterion": "primary model and representation: C_combined minus H_historical has a 95% learner-bootstrap interval above 0 in BOTH seasons at lag 0",
+ "module_probe": "balanced accuracy of predicting the module from the C_combined matrix, compared with chance"
+}

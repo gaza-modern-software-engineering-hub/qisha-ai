@@ -1,0 +1,9 @@
+# QISHA ML L2 environment: external dependency list
+# Direct dependencies: none (empty by design, D9 stdlib + unittest)
+# Transitive dependencies: none
+# Package lock / hashes: NOT APPLICABLE. No package was installed. No pip, no ensurepip, no network.
+# Verified: in env/venv `import pip` and `import numpy` fail with ModuleNotFoundError; in env/tmp/venv2 find_spec('pip') is None.
+# Modules the engine may import (standard library): fractions, collections, datetime
+# Modules the harness/tests may import (standard library): json, hashlib, pathlib, unittest, copy, shutil, importlib, ast, re, sys
+# Forbidden in the engine (enforced by tests/measurement/leakage): pickle, joblib, socket, urllib, http, subprocess, decimal,
+#   numpy, pandas, sklearn, requests, random, float(), round(), eval(), exec(), open()

@@ -1,0 +1,57 @@
+{
+ "schema": "qisha-research-v120-oulad/1",
+ "seed": 20261213,
+ "seasons": ["B", "J"],
+ "outer_folds": 5,
+ "inner_folds": 3,
+ "bins": 5,
+ "budget": 0.1,
+ "budgets": [0.05, 0.1, 0.2],
+ "bootstrap_resamples": 1000,
+ "primary_resamples": 5000,
+ "perm_repeats": 3,
+ "corr_threshold": 0.8,
+ "variant": "lag0-SUM_ALL_ROWS",
+ "models": {
+  "LR": {"grid": {"C": [0.1, 1.0, 10.0]}},
+  "HGB": {"grid": {"learning_rate": [0.05], "max_leaf_nodes": [7], "min_samples_leaf": [50], "l2_regularization": [1.0], "max_iter": [150]}},
+  "RF": {"grid": {"n_estimators": [100], "min_samples_leaf": [20], "max_depth": [8]}}
+ },
+ "feature_sets": {
+  "H": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED"],
+  "BEH": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE", "F1-ACT-FREQ", "F4-CLICKS-PER-DAY", "F2-TREND", "F2-WEEKLY-SD", "F2-INACTIVE-RUNS"],
+  "COMB": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE"],
+  "FULL": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED", "F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE",
+           "F1-ACT-FREQ", "F4-CLICKS-PER-DAY", "F2-TREND", "F2-WEEKLY-SD", "F2-INACTIVE-RUNS", "F4-CLICKS", "F4-CLICK-CV", "F4-CLICK-CHANGE",
+           "F1-WK1-DAYS", "F1-WK2-DAYS", "F1-WK3-DAYS", "F1-WK4-DAYS", "F4-WK1-CLICKS", "F4-WK2-CLICKS", "F4-WK3-CLICKS", "F4-WK4-CLICKS",
+           "F3-DUE", "F3-SUBMITTED-DUE", "F3-MISSED", "F3-ONTIME", "F3-LATE", "F5-NOTHING-DUE", "F5-ZERO-ACTIVITY"],
+  "STRUCT": ["F3-DUE", "F5-NOTHING-DUE"]
+ },
+ "groups": {
+  "historical": ["F-T01-ACT-DAYS", "F-T01-SUBMITTED"],
+  "regularity": ["F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F1-ACT-FREQ", "F2-INACTIVE-RUNS"],
+  "trend": ["F2-DAYS-CHANGE", "F2-TREND", "F2-WEEKLY-SD", "F4-CLICK-CHANGE"],
+  "intensity": ["F4-CLICKS", "F4-CLICKS-PER-DAY", "F4-CLICK-CV", "F1-WK1-DAYS", "F1-WK2-DAYS", "F1-WK3-DAYS", "F1-WK4-DAYS", "F4-WK1-CLICKS", "F4-WK2-CLICKS", "F4-WK3-CLICKS", "F4-WK4-CLICKS"],
+  "assessment_rates": ["F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED"],
+  "assessment_counts": ["F3-SUBMITTED-DUE", "F3-MISSED", "F3-ONTIME", "F3-LATE"],
+  "structure": ["F3-DUE", "F5-NOTHING-DUE"],
+  "state_flags": ["F5-ZERO-ACTIVITY"]
+ },
+ "lms_columns": ["F-T01-ACT-DAYS", "F1-ACT-WEEKS", "F1-RECENCY", "F1-MAX-GAP", "F2-DAYS-CHANGE"],
+ "assessment_columns": ["F-T01-SUBMITTED", "F3-SUBMIT-RATE", "F3-ONTIME-RATE", "F3-MEAN-DELAY", "F3-LAST-DUE-SUBMITTED"],
+ "cv_sets": ["H", "BEH", "COMB", "FULL", "STRUCT"],
+ "cv_reps": ["raw", "binned_inductive"],
+ "cv_models": ["LR", "HGB", "RF"],
+ "explain_sets": ["COMB", "FULL"],
+ "explain_reps": ["raw", "binned_inductive"],
+ "delay": {"lags": [0, 7, 14], "sets": ["H", "BEH", "COMB"], "models": ["LR", "HGB"], "reps": ["raw", "binned_inductive"]},
+ "missing": {"fraction": 0.3, "set": "COMB", "models": ["LR", "HGB"]},
+ "data_quality": {"policies": ["DROP_EXACT_DUPLICATES", "MAX_PER_SITE_DAY"], "set": "COMB", "models": ["LR", "HGB"]},
+ "lomo": {"sets": ["BEH", "COMB", "FULL", "STRUCT"], "models": ["LR", "HGB"], "reps": ["raw", "binned_coldstart", "binned_testcohort"], "min_per_class": 10},
+ "primary_comparisons": {
+  "P1_full_minus_comb": {"model": "LR", "rep": "binned_inductive", "a": "FULL", "b": "COMB"},
+  "P2_hgb_minus_lr": {"rep": "binned_inductive", "set": "COMB", "a": "HGB", "b": "LR"},
+  "multiplicity": "Holm over the four tests (two comparisons by two seasons); everything else is descriptive"
+ },
+ "drift": {"bins": 10, "epsilon": 0.0001}
+}

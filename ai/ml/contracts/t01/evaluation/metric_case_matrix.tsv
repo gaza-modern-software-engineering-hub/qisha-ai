@@ -1,0 +1,9 @@
+case	y	scores_or_probs	metric	expected_exact	basis	status
+C1	0,0,1,1	1/10,2/5,7/20,4/5	average_precision	5/6	published library documentation example	TESTED_AUTHOR_RUN
+C1	0,0,1,1	1/10,2/5,7/20,4/5	roc_auc	3/4	same example	TESTED_AUTHOR_RUN
+C2	0,1,1,0	1/10,9/10,4/5,3/10	brier	3/80	published library documentation example (0.0375)	TESTED_AUTHOR_RUN
+C3	1,0,1,0	1,1,1,1 (all tied)	average_precision	1/2	tie = one threshold; precision = prevalence	TESTED_AUTHOR_RUN
+C4	0,0,1,1	4,3,2,1 (worst ranking)	average_precision	5/12	hand computation: 1/2*1/3 + 1/2*1/2	TESTED_AUTHOR_RUN
+C5	1,1 (one class)	any	roc_auc	NOT_ESTIMABLE	single class	TESTED_AUTHOR_RUN
+C6	0,0 (no positive)	any	average_precision	NOT_ESTIMABLE	no positives	TESTED_AUTHOR_RUN
+C7	1,1,0 pred 0,0,0	-	precision, f1	NOT_ESTIMABLE	nothing predicted positive	TESTED_AUTHOR_RUN

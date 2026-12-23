@@ -1,0 +1,2 @@
+# Transportability limits (ML-061-A)
+Results (when any exist) apply only to T01-R on OULAD under its locked protocol. They say nothing about skill measurement, ACCESS IT, D08, other institutions or product behaviour. External validation is NOT RUN: no independent authorized source exists. Subgroup analyses need separate purpose authorization, support review and cumulative-disclosure review; small cells are suppressed. Synthetic robustness tests demonstrate code behaviour only, not data behaviour.

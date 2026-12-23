@@ -1,0 +1,7 @@
+model_id	role	parameters_proposed_for_review	preprocessing	imbalance_strategy	dependency_status	support_requirement	est_hours_planning_only	status
+M0-prevalence	reference floor	none	train prevalence per fold	none	stdlib	any	0.5	PLANNED_NOT_RUN
+M1-rule	transparent baseline	rule over ACT-DAYS and ACT-EXPOSURE; thresholds fixed on dev only; TO_BE_SET_BY_OWNER	unknown -> abstain	none	stdlib	any	1	PLANNED_NOT_RUN
+M2-logistic	primary candidate	L2 strength grid named by reviewer (e.g. 4-6 log-spaced values); solver deterministic; class weight on/off	train-only exact min-max; unknown -> abstain or pre-registered handling	weights only in train, pre-registered	stdlib reference implementation possible; library needs approval	positives and negatives per owner limits	3	PLANNED_NOT_RUN
+M3-tree	optional	depth cap, min leaf size grid named before lock	none needed; unknown -> abstain	weights only in train	needs ML library: NOT AUTHORIZED	owner limits	2	PLANNED_NOT_RUN
+M4-forest	optional	trees count, depth, features per split grid; seed list	as M3	as M3	needs ML library: NOT AUTHORIZED	owner limits; dropped if thin	4	PLANNED_NOT_RUN
+M5-boosting	optional	rounds, depth, learning rate grid; early stopping on dev only	as M3	as M3	needs ML library: NOT AUTHORIZED	owner limits; dropped if thin	4	PLANNED_NOT_RUN

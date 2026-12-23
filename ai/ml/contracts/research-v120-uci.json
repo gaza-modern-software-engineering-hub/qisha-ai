@@ -1,0 +1,32 @@
+{
+ "schema": "qisha-research-v120-uci/1",
+ "dataset": "UCI 697 predict students dropout and academic success (Portalegre), CC BY 4.0",
+ "objective": "UCI697_ACADEMIC_PROGRESSION: dropout (1) versus graduate (0) at the end of the normal duration of the degree. 'Enrolled' learners (outcome still pending) are excluded from the primary target. Not equivalent to T01 withdrawal after day 28.",
+ "seed": 20261213,
+ "outer_folds": 5,
+ "inner_folds": 3,
+ "bootstrap_resamples": 2000,
+ "primary_resamples": 5000,
+ "budgets": [0.1, 0.2, 0.3],
+ "perm_repeats": 5,
+ "categorical": ["Application mode", "Course", "Previous qualification", "Daytime/evening attendance"],
+ "feature_sets": {
+  "S1_admission_time": ["Application mode", "Application order", "Course", "Daytime/evening attendance", "Previous qualification", "Previous qualification (grade)", "Admission grade", "Age at enrollment"],
+  "S2_after_first_semester": ["Application mode", "Application order", "Course", "Daytime/evening attendance", "Previous qualification", "Previous qualification (grade)", "Admission grade", "Age at enrollment",
+                              "Curricular units 1st sem (credited)", "Curricular units 1st sem (enrolled)", "Curricular units 1st sem (evaluations)", "Curricular units 1st sem (approved)", "Curricular units 1st sem (grade)", "Curricular units 1st sem (without evaluations)"],
+  "S3_plus_finance_UNCERTAIN_TIMING": ["Application mode", "Application order", "Course", "Daytime/evening attendance", "Previous qualification", "Previous qualification (grade)", "Admission grade", "Age at enrollment",
+                                       "Curricular units 1st sem (credited)", "Curricular units 1st sem (enrolled)", "Curricular units 1st sem (evaluations)", "Curricular units 1st sem (approved)", "Curricular units 1st sem (grade)", "Curricular units 1st sem (without evaluations)",
+                                       "Debtor", "Tuition fees up to date", "Scholarship holder"],
+  "S4_plus_second_semester_OUTCOME_ADJACENT": ["Application mode", "Application order", "Course", "Daytime/evening attendance", "Previous qualification", "Previous qualification (grade)", "Admission grade", "Age at enrollment",
+                                               "Curricular units 1st sem (credited)", "Curricular units 1st sem (enrolled)", "Curricular units 1st sem (evaluations)", "Curricular units 1st sem (approved)", "Curricular units 1st sem (grade)", "Curricular units 1st sem (without evaluations)",
+                                               "Curricular units 2nd sem (credited)", "Curricular units 2nd sem (enrolled)", "Curricular units 2nd sem (evaluations)", "Curricular units 2nd sem (approved)", "Curricular units 2nd sem (grade)", "Curricular units 2nd sem (without evaluations)"]
+ },
+ "excluded": {
+  "sensitive_or_proxy": ["Marital status", "Nacionality", "Gender", "International", "Displaced", "Educational special needs", "Mother's qualification", "Father's qualification", "Mother's occupation", "Father's occupation"],
+  "not_learner_level_and_time_confounded": ["Unemployment rate", "Inflation rate", "GDP"],
+  "timing_uncertain_kept_out_of_primary": ["Debtor", "Tuition fees up to date", "Scholarship holder"]
+ },
+ "models": {"LR": {"C": [0.1, 1.0, 10.0]}, "HGB": {"learning_rate": 0.05, "max_leaf_nodes": 7, "min_samples_leaf": 30, "l2_regularization": 1.0, "max_iter": 150}, "RF": {"n_estimators": 150, "min_samples_leaf": 10, "max_depth": 8}},
+ "primary_comparisons": {"P1_S2_minus_S1_LR": "average precision, logistic, after first semester minus admission time", "P2_HGB_minus_LR_on_S2": "average precision", "multiplicity": "Holm over two tests"},
+ "rule_baseline": "fewest approved first-semester units divided by enrolled units (unknown scored neutral); only for sets with first-semester units"
+}

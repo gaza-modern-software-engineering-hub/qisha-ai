@@ -1,0 +1,2062 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "QISHA ML service - Full-Stack integration contract",
+    "version": "1.14.0-PROPOSED",
+    "description": "PROPOSED contract only; no endpoint is deployed and the Full-Stack repository is untouched. Tenant, principal and ROLES come only from the authenticated credential (TI-08, QA-20-02): a request body never carries a role; a path tenant that differs is denied and audited; review/revoke/retention need a reviewer role, ingestion and training requests need the requester role. Cold start = MODEL_UNAVAILABLE. No cross-tenant learning (TI-10). All examples are synthetic."
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "LifecycleState": {
+        "type": "string",
+        "enum": [
+          "MODEL_UNAVAILABLE",
+          "DATA_RECEIVED",
+          "VALIDATING",
+          "VALIDATION_FAILED",
+          "READY_FOR_TRAINING",
+          "CANDIDATE_TRAINED",
+          "PENDING_REVIEW",
+          "ACTIVE",
+          "REJECTED",
+          "RETIRED",
+          "ROLLED_BACK",
+          "REVOKED_DATA",
+          "REVOKED"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "DatasetSubmission": {
+        "type": "object",
+        "properties": {
+          "dataset_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "source_schema": {
+            "type": "object",
+            "properties": {
+              "schema_id": {
+                "type": "string"
+              },
+              "schema_version": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "schema_id",
+              "schema_version"
+            ],
+            "additionalProperties": false
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "dataset_id",
+          "source_schema",
+          "rows"
+        ],
+        "additionalProperties": false
+      },
+      "SourceMappingRequest": {
+        "type": "object",
+        "properties": {
+          "mapping": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "mapping"
+        ],
+        "additionalProperties": false
+      },
+      "SourceMappingResult": {
+        "type": "object",
+        "properties": {
+          "schema": {
+            "type": "string"
+          },
+          "mapping_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mapped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unmapped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_field": {
+                  "type": "string"
+                },
+                "canonical": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "incompatible_definition",
+                    "incompatible_unit"
+                  ]
+                }
+              },
+              "required": [
+                "source_field",
+                "canonical",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "schema",
+          "mapping_sha256",
+          "mapped",
+          "unmapped"
+        ],
+        "additionalProperties": false
+      },
+      "DatasetAccepted": {
+        "type": "object",
+        "properties": {
+          "dataset_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "accepted": {
+            "type": "integer"
+          },
+          "rejected": {
+            "type": "object"
+          },
+          "received": {
+            "type": "integer"
+          },
+          "duplicate_identical": {
+            "type": "integer"
+          },
+          "dataset_manifest_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "unmapped_features": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "dataset_id",
+          "state",
+          "accepted",
+          "rejected",
+          "received",
+          "duplicate_identical",
+          "dataset_manifest_sha256"
+        ],
+        "additionalProperties": false
+      },
+      "DatasetReadiness": {
+        "type": "object",
+        "properties": {
+          "dataset_id": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "BATCH",
+              "TENANT"
+            ]
+          },
+          "records": {
+            "type": "integer"
+          },
+          "dataset_manifest_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "check": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "PASS",
+                    "FAIL",
+                    "NOT_ASSESSED"
+                  ]
+                }
+              },
+              "required": [
+                "check",
+                "status"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "blocking_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "dataset_id",
+          "ready",
+          "scope",
+          "records",
+          "dataset_manifest_sha256",
+          "checks",
+          "blocking_reasons"
+        ],
+        "additionalProperties": false
+      },
+      "ModelAvailability": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "model_version": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^v[0-9]+$"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "state",
+          "model_version",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "TrainingRequest": {
+        "type": "object",
+        "properties": {
+          "dataset_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "initial",
+              "retraining"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "partition": {
+            "type": "object",
+            "properties": {
+              "dev_cutoff": {
+                "type": "integer"
+              },
+              "eval_from": {
+                "type": "integer"
+              },
+              "eval_to": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "dev_cutoff",
+              "eval_from",
+              "eval_to"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "dataset_ids",
+          "kind",
+          "reason",
+          "partition"
+        ],
+        "additionalProperties": false
+      },
+      "TrainingRequestStatus": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "initial",
+              "retraining"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "REFUSED_NOT_ELIGIBLE",
+              "REFUSED_EVALUATION_REUSE",
+              "DEFERRED_INSUFFICIENT_EVALUATION_DATA",
+              "QUEUED",
+              "CANDIDATE_TRAINED",
+              "PENDING_REVIEW",
+              "COMPLETED",
+              "REJECTED",
+              "REVOKED_DATA"
+            ]
+          },
+          "eligibility": {
+            "type": "object",
+            "properties": {
+              "eligible": {
+                "type": "boolean"
+              },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "eligible",
+              "reasons"
+            ],
+            "additionalProperties": false
+          },
+          "candidate_version": {
+            "type": "string",
+            "nullable": true
+          },
+          "candidate_state": {
+            "type": "string",
+            "nullable": true,
+            "description": "Registry state of the candidate; the request status follows it (v1.12 A-05)."
+          }
+        },
+        "required": [
+          "request_id",
+          "kind",
+          "status",
+          "eligibility",
+          "candidate_version"
+        ],
+        "additionalProperties": false
+      },
+      "ModelVersion": {
+        "type": "object",
+        "properties": {
+          "model_version": {
+            "type": "string",
+            "pattern": "^v[0-9]+$"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "dataset_id": {
+            "type": "string"
+          },
+          "previous_version": {
+            "type": "string",
+            "nullable": true
+          },
+          "provenance_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "train_manifest_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "eval_manifest_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "training_config_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "lineage_batches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "evaluation": {
+            "type": "object",
+            "properties": {
+              "metric": {
+                "type": "string"
+              },
+              "value": {
+                "type": "number"
+              },
+              "baseline_value": {
+                "type": "number"
+              },
+              "scope": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "metric",
+              "value",
+              "baseline_value",
+              "scope"
+            ],
+            "additionalProperties": false
+          },
+          "comparison_to_active": {
+            "type": "object",
+            "properties": {
+              "compared_version": {
+                "type": "string",
+                "pattern": "^v[0-9]+$"
+              },
+              "metric": {
+                "type": "string"
+              },
+              "value": {
+                "type": "number"
+              },
+              "interval": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "nullable": true
+              },
+              "method": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "compared_version",
+              "metric",
+              "value",
+              "interval",
+              "method"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "model_version",
+          "state",
+          "dataset_id",
+          "previous_version",
+          "provenance_sha256",
+          "train_manifest_sha256",
+          "eval_manifest_sha256",
+          "training_config_sha256",
+          "lineage_batches",
+          "evaluation"
+        ],
+        "additionalProperties": false
+      },
+      "ProvenanceVerification": {
+        "type": "object",
+        "properties": {
+          "model_version": {
+            "type": "string",
+            "pattern": "^v[0-9]+$"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "eligible_for_use": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model_version",
+          "verified",
+          "findings",
+          "eligible_for_use"
+        ],
+        "additionalProperties": false
+      },
+      "PredictionRequest": {
+        "type": "object",
+        "properties": {
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "records"
+        ],
+        "additionalProperties": false
+      },
+      "PredictionResult": {
+        "type": "object",
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "model_version": {
+            "type": "string",
+            "nullable": true
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "predictions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "record_index": {
+                  "type": "integer"
+                },
+                "score": {
+                  "type": "number",
+                  "nullable": true
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "SCORED",
+                    "UNKNOWN_INPUT"
+                  ]
+                }
+              },
+              "required": [
+                "record_index",
+                "score",
+                "status"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "available",
+          "state",
+          "model_version",
+          "predictions"
+        ],
+        "additionalProperties": false
+      },
+      "ReviewEvent": {
+        "type": "object",
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "APPROVE",
+              "REJECT",
+              "ROLLBACK"
+            ]
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "ReviewResult": {
+        "type": "object",
+        "properties": {
+          "model_version": {
+            "type": "string",
+            "pattern": "^v[0-9]+$"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "event_seq": {
+            "type": "integer"
+          },
+          "simulated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model_version",
+          "state",
+          "event_seq",
+          "simulated"
+        ],
+        "additionalProperties": false
+      },
+      "RevocationRequest": {
+        "type": "object",
+        "properties": {
+          "reason_code": {
+            "type": "string",
+            "enum": [
+              "RIGHTS_WITHDRAWN",
+              "CONSENT_WITHDRAWN",
+              "DATA_QUALITY_RECALL"
+            ]
+          }
+        },
+        "required": [
+          "reason_code"
+        ],
+        "additionalProperties": false
+      },
+      "RevocationResult": {
+        "type": "object",
+        "properties": {
+          "dataset_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LifecycleState"
+          },
+          "affected_models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "model_version": {
+                  "type": "string",
+                  "pattern": "^v[0-9]+$"
+                },
+                "state": {
+                  "$ref": "#/components/schemas/LifecycleState"
+                }
+              },
+              "required": [
+                "model_version",
+                "state"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "simulated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dataset_id",
+          "state",
+          "affected_models",
+          "simulated"
+        ],
+        "additionalProperties": false
+      },
+      "RetentionRequest": {
+        "type": "object",
+        "properties": {
+          "max_age_ticks": {
+            "type": "integer"
+          },
+          "purge_revoked": {
+            "type": "boolean"
+          },
+          "current_tick": {
+            "type": "integer"
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "max_age_ticks",
+          "purge_revoked",
+          "current_tick",
+          "dry_run"
+        ],
+        "additionalProperties": false
+      },
+      "RetentionResult": {
+        "type": "object",
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "would_purge": {
+            "type": "object"
+          },
+          "purged": {
+            "type": "object"
+          },
+          "simulated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dry_run",
+          "simulated"
+        ],
+        "additionalProperties": false
+      },
+      "LifecycleEvents": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "seq": {
+                  "type": "integer"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "DATASET_RECEIVED",
+                    "DATASET_VALIDATED",
+                    "TRAINING_REQUESTED",
+                    "CANDIDATE_FROZEN",
+                    "CANDIDATE_TRAINED",
+                    "EVALUATION_RECORDED",
+                    "EVALUATION_REUSE_REFUSED",
+                    "PROMOTION_DEFERRED",
+                    "REVIEW_APPROVED",
+                    "REVIEW_REJECTED",
+                    "ACTIVATED",
+                    "ROLLED_BACK",
+                    "DRIFT_FLAGGED",
+                    "DATASET_REVOKED",
+                    "MODEL_REVOKED",
+                    "RETENTION_PURGE",
+                    "OUTCOMES_RECEIVED",
+                    "STRATEGY_COMPARISON_RECORDED",
+                    "EVALUATION_INTERRUPTED_CONSUMED"
+                  ]
+                },
+                "model_version": {
+                  "type": "string",
+                  "nullable": true
+                },
+                "actor_role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "seq",
+                "type",
+                "model_version",
+                "actor_role"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "paths": {
+    "/tenants/{tenant_id}/source-mappings": {
+      "post": {
+        "summary": "Register a source-schema mapping",
+        "description": "Versioned and immutable per (schema_id, schema_version). Source fields map to canonical features only when definition and unit are compatible; incompatible fields stay UNMAPPED and the canonical feature is unknown.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceMappingResult"
+                },
+                "example": {
+                  "schema": "inst-a-sis@1",
+                  "mapping_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "mapped": [
+                    "F-T01-ACT-DAYS",
+                    "F-T01-SUBMITTED"
+                  ],
+                  "unmapped": []
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceMappingRequest"
+              },
+              "example": {
+                "mapping": {
+                  "schema_id": "inst-a-sis",
+                  "schema_version": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/datasets": {
+      "post": {
+        "summary": "Submit an institutional dataset batch",
+        "description": "Rows in the institution's own schema are mapped, validated and stored under one dataset id; no training starts.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetAccepted"
+                },
+                "example": {
+                  "dataset_id": "b1",
+                  "state": "DATA_RECEIVED",
+                  "accepted": 450,
+                  "rejected": {
+                    "label_not_mature": 3
+                  },
+                  "received": 454,
+                  "duplicate_identical": 1,
+                  "dataset_manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetSubmission"
+              },
+              "example": {
+                "dataset_id": "b1",
+                "source_schema": {
+                  "schema_id": "inst-a-sis",
+                  "schema_version": 1
+                },
+                "rows": [
+                  {
+                    "student_id": "L1-0",
+                    "term": 1,
+                    "snapshot_tick": 110,
+                    "active_days": 8,
+                    "n_submitted": 2,
+                    "withdrew": 0,
+                    "outcome_tick": 190,
+                    "outcome_final": true
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/datasets/{dataset_id}/readiness": {
+      "get": {
+        "summary": "Batch validation and readiness",
+        "description": "Computed for THIS dataset (batch) only: schema, feature/target compatibility, authorization, mature labels, class support, unknown rate.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "dataset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetReadiness"
+                },
+                "example": {
+                  "dataset_id": "b1",
+                  "ready": false,
+                  "scope": "BATCH",
+                  "records": 40,
+                  "dataset_manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                  "checks": [
+                    {
+                      "check": "schema",
+                      "status": "PASS"
+                    },
+                    {
+                      "check": "mature_label_count",
+                      "status": "FAIL"
+                    }
+                  ],
+                  "blocking_reasons": [
+                    "insufficient_mature_labels"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/datasets/{dataset_id}/revocation": {
+      "post": {
+        "summary": "Revoke a dataset's authorization",
+        "description": "SIMULATED in the prototype. The dataset becomes unavailable for training; models whose lineage includes it are identified and withdrawn.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "dataset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevocationResult"
+                },
+                "example": {
+                  "dataset_id": "b3",
+                  "state": "REVOKED",
+                  "affected_models": [
+                    {
+                      "model_version": "v2",
+                      "state": "REVOKED_DATA"
+                    }
+                  ],
+                  "simulated": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevocationRequest"
+              },
+              "example": {
+                "reason_code": "RIGHTS_WITHDRAWN"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/readiness": {
+      "get": {
+        "summary": "Tenant-level readiness",
+        "description": "Explicitly tenant level: every non-revoked record of the tenant. Never a substitute for a batch result.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatasetReadiness"
+                },
+                "example": {
+                  "dataset_id": "TENANT",
+                  "ready": true,
+                  "scope": "TENANT",
+                  "records": 900,
+                  "dataset_manifest_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                  "checks": [
+                    {
+                      "check": "schema",
+                      "status": "PASS"
+                    }
+                  ],
+                  "blocking_reasons": []
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/retention": {
+      "post": {
+        "summary": "Retention enforcement",
+        "description": "SIMULATED. Policy values are supplied by the caller (production values are owner decisions); dry_run reports what would be purged. Purged records leave a content-hash tombstone.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionResult"
+                },
+                "example": {
+                  "dry_run": true,
+                  "would_purge": {
+                    "revoked_batch": 600,
+                    "expired": 1000
+                  },
+                  "simulated": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionRequest"
+              },
+              "example": {
+                "max_age_ticks": 250,
+                "purge_revoked": true,
+                "current_tick": 700,
+                "dry_run": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/model": {
+      "get": {
+        "summary": "Model availability",
+        "description": "The single ACTIVE model for this tenant, or MODEL_UNAVAILABLE (cold start or revoked; deterministic measurement stays available).",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelAvailability"
+                },
+                "example": {
+                  "state": "MODEL_UNAVAILABLE",
+                  "model_version": null,
+                  "reason": "insufficient_mature_labels"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/training-requests": {
+      "post": {
+        "summary": "Training or retraining request",
+        "description": "Eligibility, temporal partition and a fresh single-use evaluation window are checked; a candidate still needs human review before activation. Too little fresh evaluation data defers promotion; a consumed evaluation window is refused.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrainingRequestStatus"
+                },
+                "example": {
+                  "request_id": "tr-002",
+                  "kind": "retraining",
+                  "status": "PENDING_REVIEW",
+                  "eligibility": {
+                    "eligible": true,
+                    "reasons": []
+                  },
+                  "candidate_version": "v2"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrainingRequest"
+              },
+              "example": {
+                "dataset_ids": [
+                  "b3",
+                  "b4"
+                ],
+                "kind": "retraining",
+                "reason": "new mature labels",
+                "partition": {
+                  "dev_cutoff": 390,
+                  "eval_from": 400,
+                  "eval_to": 490
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/training-requests/{request_id}": {
+      "get": {
+        "summary": "Retraining status",
+        "description": "Status of one request.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrainingRequestStatus"
+                },
+                "example": {
+                  "request_id": "tr-002",
+                  "kind": "retraining",
+                  "status": "DEFERRED_INSUFFICIENT_EVALUATION_DATA",
+                  "eligibility": {
+                    "eligible": false,
+                    "reasons": [
+                      "insufficient_evaluation_labels"
+                    ]
+                  },
+                  "candidate_version": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/models/{model_version}": {
+      "get": {
+        "summary": "Model version lookup",
+        "description": "Tenant-scoped version record with manifests, lineage and evaluation against the tenant's own baseline on its independent cohort.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "model_version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelVersion"
+                },
+                "example": {
+                  "model_version": "v2",
+                  "state": "PENDING_REVIEW",
+                  "dataset_id": "dataset-version:0123456789abcdef",
+                  "previous_version": "v1",
+                  "provenance_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "train_manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                  "eval_manifest_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                  "training_config_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+                  "lineage_batches": [
+                    "b3",
+                    "b4"
+                  ],
+                  "evaluation": {
+                    "metric": "average_precision",
+                    "value": 0.61,
+                    "baseline_value": 0.4,
+                    "scope": "SYNTHETIC_NOT_PRODUCTION_VALIDATED"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/models/{model_version}/provenance": {
+      "get": {
+        "summary": "Verify model provenance",
+        "description": "Recomputes both manifests against the stored record content (or tombstone hashes).",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "model_version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvenanceVerification"
+                },
+                "example": {
+                  "model_version": "v2",
+                  "verified": true,
+                  "findings": [],
+                  "eligible_for_use": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/models/{model_version}/review": {
+      "post": {
+        "summary": "Review event",
+        "description": "Human review decision on a candidate (approve, reject) or a rollback request. A rollback can never reactivate a model whose data was revoked.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          },
+          {
+            "name": "model_version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewResult"
+                },
+                "example": {
+                  "model_version": "v2",
+                  "state": "ACTIVE",
+                  "event_seq": 12,
+                  "simulated": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewEvent"
+              },
+              "example": {
+                "decision": "APPROVE",
+                "note": "metrics acceptable"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/predictions": {
+      "post": {
+        "summary": "Prediction availability and scores",
+        "description": "NOT scored when no valid model exists or the model's data was revoked; unknown inputs are never imputed as zero.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PredictionResult"
+                },
+                "example": {
+                  "available": true,
+                  "state": "ACTIVE",
+                  "model_version": "v2",
+                  "predictions": [
+                    {
+                      "record_index": 0,
+                      "score": 0.42,
+                      "status": "SCORED"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictionRequest"
+              },
+              "example": {
+                "records": [
+                  {
+                    "F-T01-ACT-DAYS": 12,
+                    "F-T01-SUBMITTED": 0
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/lifecycle-events": {
+      "get": {
+        "summary": "Lifecycle events",
+        "description": "Audit-ordered lifecycle events; no learner identifiers.",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LifecycleEvents"
+                },
+                "example": {
+                  "events": [
+                    {
+                      "seq": 11,
+                      "type": "CANDIDATE_TRAINED",
+                      "model_version": "v2",
+                      "actor_role": "system"
+                    },
+                    {
+                      "seq": 12,
+                      "type": "REVIEW_APPROVED",
+                      "model_version": "v2",
+                      "actor_role": "institution_reviewer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated"
+          },
+          "403": {
+            "description": "authenticated tenant differs from the path tenant: denied and audited (TI-08)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "TENANT_MISMATCH",
+                  "message": "denied"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not allowed in the current lifecycle state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "STATE_CONFLICT",
+                  "message": "not allowed"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

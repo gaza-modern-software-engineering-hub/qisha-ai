@@ -1,0 +1,5 @@
+# allow-list: only the source tree and the lock file enter the build context
+*
+!pipeline/
+**/__pycache__
+**/*.pyc

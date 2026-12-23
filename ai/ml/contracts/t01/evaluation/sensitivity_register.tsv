@@ -1,0 +1,5 @@
+scenario	perturbation	assumption_or_parameter	owner	status
+R06	late/unverified withdrawal	as_known | unknown_positive | unknown_negative (proposed, approval required before use)	Ahmed	PROPOSED
+R05	support limits	min positives / min negatives	Ahmed (before lock)	TO_BE_SET_BY_OWNER
+R03	shift support limit	min known values per feature	Ahmed (before lock)	TO_BE_SET_BY_OWNER
+R01-R02	coverage and availability loss	named features / enrollments	reviewer	SYNTHETIC_ONLY

@@ -1,0 +1,1474 @@
+{
+ "evidence_class": "SIMULATED",
+ "note": "synthetic institution; every approval is SIMULATED; replayed by tests/qale21",
+ "steps": [
+  {
+   "as_role": "requester",
+   "method": "PUT",
+   "operation": "configureInstitution",
+   "path": "/v121/tenants/T-DEMO/config",
+   "request": {
+    "domains": [
+     "ONLINE"
+    ],
+    "objectives": [
+     "WITHDRAWAL_RISK"
+    ],
+    "prediction_offset_days": 14.0
+   },
+   "response": {
+    "config_version": 1,
+    "dictionary_version": "qisha-canonical-features/1.0",
+    "domains": [
+     "ONLINE"
+    ],
+    "objectives": [
+     "WITHDRAWAL_RISK"
+    ],
+    "offset_days": 14.0,
+    "tenant_id": "T-DEMO"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getObjectiveReadiness",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/readiness",
+   "request": {},
+   "response": {
+    "deterministic_measurement_available": true,
+    "evidence_class": "SIMULATED",
+    "invented_risk_predictions": false,
+    "objective": "WITHDRAWAL_RISK",
+    "reasons": [
+     "no_feature_of_the_domain_profiles_is_available"
+    ],
+    "state": "INCOMPATIBLE_FEATURE_PROFILE"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "ingestRecord",
+   "path": "/v121/tenants/T-DEMO/records",
+   "request": {
+    "entity": "course",
+    "record": {
+     "course_id": "C-T-DEMO-3",
+     "coverage_status": "OBSERVED",
+     "provenance": {
+      "dataset": "synthetic-fictional-institution"
+     },
+     "rights_context": "SYNTHETIC_ONLY",
+     "source_id": "sis",
+     "source_version": "1",
+     "tenant_id": "T-DEMO"
+    }
+   },
+   "response": "DUPLICATE_IGNORED",
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "ingestRecord",
+   "path": "/v121/tenants/T-DEMO/records",
+   "request": {
+    "entity": "course",
+    "record": {
+     "course_id": "C-T-DEMO-3",
+     "coverage_status": "OBSERVED",
+     "provenance": {
+      "dataset": "synthetic-fictional-institution"
+     },
+     "rights_context": "SYNTHETIC_ONLY",
+     "source_id": "sis",
+     "source_version": "1",
+     "tenant_id": "T-OTHER"
+    }
+   },
+   "response": {
+    "error": "Denied",
+    "reason": "record_tenant_differs_from_authenticated_tenant"
+   },
+   "status": 403
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getFeatureCompatibility",
+   "path": "/v121/tenants/T-DEMO/feature-compatibility",
+   "request": {},
+   "response": {
+    "as_of": null,
+    "dictionary_version": "qisha-canonical-features/1.0",
+    "features": {
+     "C-ASSESSMENT-PARTICIPATION": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "C-ASSESSMENTS-SUBMITTED": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "C-COVERAGE-SHARE": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "C-ENROLMENT-DURATION": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "C-PARTICIPATION-DAYS": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "participation_sources=engagement",
+      "status": "AVAILABLE"
+     },
+     "C-PARTICIPATION-RECENCY": {
+      "profile": "COMMON",
+      "reasons": [],
+      "signature": "participation_sources=engagement",
+      "status": "AVAILABLE"
+     },
+     "O-ACTIVE-DAYS": {
+      "profile": "ONLINE",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "O-ACTIVITY-RECENCY": {
+      "profile": "ONLINE",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "O-DIGITAL-EVENTS": {
+      "profile": "ONLINE",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     },
+     "O-ONLINE-SUBMISSIONS": {
+      "profile": "ONLINE",
+      "reasons": [],
+      "signature": "std",
+      "status": "AVAILABLE"
+     }
+    },
+    "summary": {
+     "available": 10,
+     "complete": true,
+     "features": 10,
+     "unavailable": 0,
+     "usable": true
+    },
+    "tenant_id": "T-DEMO"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "quarantineSummary",
+   "path": "/v121/tenants/T-DEMO/quarantine",
+   "request": {},
+   "response": {
+    "quarantined": {},
+    "tenant_id": "T-DEMO"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "buildDataset",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/datasets",
+   "request": {},
+   "response": {
+    "manifest": {
+     "as_of_range": [
+      114.02808367295538,
+      318.99830308926613
+     ],
+     "classes": {
+      "labelled": 170,
+      "negatives": 91,
+      "positives": 79
+     },
+     "dataset_id": "DS-WITHDRAWAL_RISK-v1-e601fe5c17",
+     "dictionary_version": "qisha-canonical-features/1.0",
+     "diff_from_parent": null,
+     "domains": [
+      "ONLINE"
+     ],
+     "excluded": {},
+     "feature_coverage": {
+      "C-ASSESSMENT-PARTICIPATION": 1.0,
+      "C-ASSESSMENTS-SUBMITTED": 1.0,
+      "C-ENROLMENT-DURATION": 1.0,
+      "C-PARTICIPATION-DAYS": 1.0,
+      "C-PARTICIPATION-RECENCY": 0.9647058823529412,
+      "O-ACTIVE-DAYS": 1.0,
+      "O-ACTIVITY-RECENCY": 0.9647058823529412,
+      "O-DIGITAL-EVENTS": 1.0,
+      "O-ONLINE-SUBMISSIONS": 1.0
+     },
+     "immutable": true,
+     "label_known_at": 395,
+     "learner_count": 170,
+     "objective": "WITHDRAWAL_RISK",
+     "offset_days": 14.0,
+     "parent_dataset": null,
+     "rights_contexts": [
+      "SYNTHETIC_ONLY"
+     ],
+     "row_fingerprint": "e601fe5c17ae5dcc924354787380a568cf55259bc4e116d0b4c98886b9becf9e",
+     "rows": 170,
+     "source_ids": [
+      "assess",
+      "lms",
+      "sis"
+     ],
+     "tenant_id": "T-DEMO",
+     "unknown_rate": {
+      "C-ASSESSMENT-PARTICIPATION": 0.0,
+      "C-ASSESSMENTS-SUBMITTED": 0.0,
+      "C-ENROLMENT-DURATION": 0.0,
+      "C-PARTICIPATION-DAYS": 0.0,
+      "C-PARTICIPATION-RECENCY": 0.03529411764705882,
+      "O-ACTIVE-DAYS": 0.0,
+      "O-ACTIVITY-RECENCY": 0.03529411764705882,
+      "O-DIGITAL-EVENTS": 0.0,
+      "O-ONLINE-SUBMISSIONS": 0.0
+     },
+     "version": 1
+    },
+    "status": "BUILT"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getDatasetReadiness",
+   "path": "/v121/tenants/T-DEMO/datasets/DS-WITHDRAWAL_RISK-v1-e601fe5c17/readiness",
+   "request": {},
+   "response": {
+    "classes": {
+     "labelled": 170,
+     "negatives": 91,
+     "positives": 79
+    },
+    "dataset_id": "DS-WITHDRAWAL_RISK-v1-e601fe5c17",
+    "policy_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE",
+    "reasons": [],
+    "rights_problem": null,
+    "row_fingerprint": "e601fe5c17ae5dcc924354787380a568cf55259bc4e116d0b4c98886b9becf9e",
+    "supports_training": true
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getObjectiveReadiness",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/readiness",
+   "request": {},
+   "response": {
+    "deterministic_measurement_available": true,
+    "evidence_class": "SIMULATED",
+    "excluded": {},
+    "invented_risk_predictions": false,
+    "learners_enrolled": 170,
+    "mature_labelled_rows": 170,
+    "negatives": 91,
+    "objective": "WITHDRAWAL_RISK",
+    "policy_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE",
+    "positives": 79,
+    "reasons": [
+     "no_trained_model_yet"
+    ],
+    "state": "MODEL_UNAVAILABLE",
+    "training_may_be_requested": true
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "requestTraining",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/training-requests",
+   "request": {
+    "dataset_ids": [
+     "DS-WITHDRAWAL_RISK-v1-e601fe5c17"
+    ],
+    "kind": "initial",
+    "partition": {
+     "dev_cutoff": 295,
+     "eval_from": 300,
+     "eval_to": 395
+    },
+    "reason": "first model",
+    "strategy": "B_INSTITUTION_ONLY"
+   },
+   "response": {
+    "criteria": {
+     "ap_interval_above_prevalence": true,
+     "brier_better_than_prevalence_predictor": true,
+     "enough_fresh_evaluation_data": true,
+     "enough_scored_rows_after_abstention": true
+    },
+    "decision": "PASS",
+    "evidence_id": "EV-M-WITHDRAWAL_RISK-v1-252794f259",
+    "request_id": "R-3f8c54cd95cdbea8",
+    "selected_strategy": "B_INSTITUTION_ONLY",
+    "status": "EVALUATED_ELIGIBLE",
+    "status_of_request": "COMPLETED",
+    "strategy_comparison": {
+     "comparison_sha256": "7e321550a1a3cd885e825b29a4e9aa7f2d3735f8df161c13c98dc6c246492e4f",
+     "development_prevalence": 0.5125,
+     "pooling": {},
+     "selected": "B_INSTITUTION_ONLY",
+     "selection_rule": "highest development out-of-fold average precision among the COMPATIBLE strategies (ties keep the earlier entry of STRATEGIES); its learner-clustered interval must lie entirely above the development prevalence, otherwise NO_STRATEGY_SELECTED; the evaluation cohort is never used here",
+     "strategies": {
+      "B_INSTITUTION_ONLY": {
+       "ap_interval": [
+        0.8423946550549721,
+        0.9573844399388693
+       ],
+       "dev_ap": 0.8992844618774937,
+       "dev_brier": 0.14016218045662515,
+       "features": [
+        "C-PARTICIPATION-DAYS",
+        "C-ENROLMENT-DURATION",
+        "C-ASSESSMENT-PARTICIPATION",
+        "... 6 more items omitted from this example"
+       ],
+       "model": "M2-logistic",
+       "status": "FITTED_DEVELOPMENT_ONLY"
+      }
+     }
+    },
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getTrainingStatus",
+   "path": "/v121/tenants/T-DEMO/training-requests/R-3f8c54cd95cdbea8",
+   "request": {},
+   "response": {
+    "decision": "PASS",
+    "failure_reason": null,
+    "kind": "initial",
+    "objective": "WITHDRAWAL_RISK",
+    "request_id": "R-3f8c54cd95cdbea8",
+    "result_status": "EVALUATED_ELIGIBLE",
+    "runtime_seconds": 1.228,
+    "status": "COMPLETED",
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "compareCandidate",
+   "path": "/v121/tenants/T-DEMO/models/M-WITHDRAWAL_RISK-v1/comparison",
+   "request": {},
+   "response": {
+    "active_version": null,
+    "cohort": {
+     "n": 90,
+     "negatives": 52,
+     "positives": 38,
+     "prevalence": 0.422222222
+    },
+    "criteria": {
+     "ap_interval_above_prevalence": {
+      "pass": true,
+      "prevalence": 0.422222222,
+      "value": [
+       0.525272605,
+       0.806520458
+      ]
+     },
+     "brier_better_than_prevalence_predictor": {
+      "pass": true,
+      "reference": 0.243950617,
+      "value": 0.190681628
+     },
+     "enough_fresh_evaluation_data": {
+      "pass": true
+     },
+     "enough_scored_rows_after_abstention": {
+      "pass": true,
+      "value": {
+       "abstention_rate": 0.0,
+       "positives": 38,
+       "scored": 90
+      }
+     }
+    },
+    "decision": "PASS",
+    "metrics": {
+     "candidate": {
+      "abstention_rate": 0.0,
+      "alert_rate": 0.644444444,
+      "ap_interval": [
+       0.525272605,
+       0.806520458
+      ],
+      "at_threshold": {
+       "confusion": {
+        "fn": 2,
+        "fp": 22,
+        "tn": 30,
+        "tp": 36
+       },
+       "f1": 0.75,
+       "precision": 0.620689655,
+       "recall": 0.947368421,
+       "threshold": 0.31771196
+      },
+      "average_precision": 0.647121396,
+      "brier": 0.190681628,
+      "calibration_curve": [
+       {
+        "hi": 0.2,
+        "lo": 0.0,
+        "mean_predicted": 0.0778654983,
+        "n": 25,
+        "observed_rate": 0.04
+       },
+       {
+        "hi": 0.4,
+        "lo": 0.2,
+        "mean_predicted": 0.282751342,
+        "n": 11,
+        "observed_rate": 0.363636364
+       },
+       {
+        "hi": 0.6,
+        "lo": 0.4,
+        "mean_predicted": 0.487142634,
+        "n": 13,
+        "observed_rate": 0.461538462
+       },
+       {
+        "hi": 0.8,
+        "lo": 0.6,
+        "mean_predicted": 0.664591057,
+        "n": 16,
+        "observed_rate": 0.6875
+       },
+       {
+        "hi": 1.0,
+        "lo": 0.8,
+        "mean_predicted": 0.888083427,
+        "n": 25,
+        "observed_rate": 0.64
+       }
+      ],
+      "coverage": 1.0,
+      "ece": 0.0970872855,
+      "n_rows": 90,
+      "n_scored": 90,
+      "n_scored_positives": 38,
+      "roc_auc": 0.788461538,
+      "scored_prevalence": 0.422222222,
+      "status": "OK"
+     },
+     "prevalence_baseline": {
+      "average_precision": 0.422222222,
+      "brier": 0.243950617
+     }
+    },
+    "paired": null,
+    "rule": "PASS only when ALL criteria hold: enough fresh evaluation data; candidate AP interval above prevalence; (with an active model) paired AP difference interval above promotion_min_ap_gain on the same scored rows; Brier not significantly worse; no single metric decides",
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "reviewModel",
+   "path": "/v121/tenants/T-DEMO/models/M-WITHDRAWAL_RISK-v1/review",
+   "request": {
+    "decision": "APPROVE",
+    "note": "a requester may not review"
+   },
+   "response": {
+    "error": "Denied",
+    "reason": "role_not_permitted"
+   },
+   "status": 403
+  },
+  {
+   "as_role": "reviewer",
+   "method": "POST",
+   "operation": "reviewModel",
+   "path": "/v121/tenants/T-DEMO/models/M-WITHDRAWAL_RISK-v1/review",
+   "request": {
+    "decision": "APPROVE",
+    "note": "SIMULATED approval"
+   },
+   "response": {
+    "active": null,
+    "simulated": true,
+    "state": "APPROVED",
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "reviewer",
+   "method": "POST",
+   "operation": "reviewModel",
+   "path": "/v121/tenants/T-DEMO/models/M-WITHDRAWAL_RISK-v1/review",
+   "request": {
+    "decision": "ACTIVATE",
+    "note": "SIMULATED activation"
+   },
+   "response": {
+    "active": "M-WITHDRAWAL_RISK-v1",
+    "simulated": true,
+    "state": "ACTIVE",
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "reviewer",
+   "method": "GET",
+   "operation": "getModelVersion",
+   "path": "/v121/tenants/T-DEMO/models/M-WITHDRAWAL_RISK-v1",
+   "request": {},
+   "response": {
+    "artifact_fingerprint": "40c2986215962f96d04dc97a366c6b9e54a8f98fdbd15eeb5c43da619a196b46",
+    "base_provenance": null,
+    "calibration_evidence": {
+     "data": "development out-of-fold scores only",
+     "dev_oof_ap": 0.899284462,
+     "method": "platt"
+    },
+    "created_tick": 395,
+    "dataset_manifests": [
+     {
+      "dataset_id": "DS-WITHDRAWAL_RISK-v1-e601fe5c17",
+      "row_fingerprint": "e601fe5c17ae5dcc924354787380a568cf55259bc4e116d0b4c98886b9becf9e",
+      "rows": 170
+     }
+    ],
+    "domains": [
+     "ONLINE"
+    ],
+    "evaluation": {
+     "decision": "PASS",
+     "evidence_id": "EV-M-WITHDRAWAL_RISK-v1-252794f259",
+     "evidence_sha256": "566383d0467336db1a25a9f9d1e293759c268e041cbb02ecd46acbe900381d2f"
+    },
+    "evidence_class": "SIMULATED",
+    "explanation_config": {
+     "dictionary_version": "qisha-canonical-features/1.0",
+     "explains": "logit before calibration",
+     "method": "linear_shapley",
+     "non_causal": true,
+     "supports_explanation": true
+    },
+    "feature_profile": {
+     "dictionary_version": "qisha-canonical-features/1.0",
+     "excluded": {},
+     "missing_behaviour": {
+      "optional": "MODEL_MISSING_INDICATOR_NOT_ZERO",
+      "required": "ABSTAIN_NO_SCORE"
+     },
+     "observation_window": {
+      "availability_time_at_or_before_cutoff": true,
+      "cutoff_rule": "ENROLMENT_PLUS_OFFSET_DAYS",
+      "event_time_at_or_before_cutoff": true,
+      "offset_days": 14.0
+     },
+     "optional": [
+      "C-PARTICIPATION-RECENCY",
+      "O-ACTIVITY-RECENCY"
+     ],
+     "required": [
+      "C-ASSESSMENT-PARTICIPATION",
+      "C-ASSESSMENTS-SUBMITTED",
+      "C-ENROLMENT-DURATION",
+      "... 4 more items omitted from this example"
+     ],
+     "semantic_signatures": {
+      "C-ASSESSMENT-PARTICIPATION": "std",
+      "C-ASSESSMENTS-SUBMITTED": "std",
+      "C-ENROLMENT-DURATION": "std",
+      "C-PARTICIPATION-DAYS": "participation_sources=engagement",
+      "C-PARTICIPATION-RECENCY": "participation_sources=engagement",
+      "O-ACTIVE-DAYS": "std",
+      "O-ACTIVITY-RECENCY": "std",
+      "O-DIGITAL-EVENTS": "std",
+      "O-ONLINE-SUBMISSIONS": "std"
+     }
+    },
+    "limitations": [
+     "synthetic/simulated evidence only; no real institutional validation",
+     "an explanation describes the model, not a cause",
+     "calibration and threshold come from development data",
+     "the model is bound to one institution, one objective and one feature profile"
+    ],
+    "objective": "WITHDRAWAL_RISK",
+    "record_core_sha256": "78af525da796b6b2c54128ee4b4d4298d560a017bed199236b8bcfb2de850612",
+    "request_id": "R-3f8c54cd95cdbea8",
+    "requested_by": "demo-requester",
+    "rights": {
+     "context": "SYNTHETIC_ONLY",
+     "covered_contexts": [
+      "SYNTHETIC_ONLY"
+     ]
+    },
+    "serving_blockers": [],
+    "simulated": true,
+    "state": "ACTIVE",
+    "state_history": [
+     {
+      "from": "CANDIDATE_REGISTERED",
+      "tick": 395,
+      "to": "EVALUATED_ELIGIBLE",
+      "why": "PASS"
+     },
+     {
+      "from": "EVALUATED_ELIGIBLE",
+      "tick": 395,
+      "to": "APPROVED",
+      "why": "SIMULATED_APPROVAL:SIMULATED approval"
+     },
+     {
+      "from": "APPROVED",
+      "tick": 395,
+      "to": "ACTIVE",
+      "why": "SIMULATED_ACTIVATION"
+     }
+    ],
+    "strategy": "B_INSTITUTION_ONLY",
+    "strategy_full_name": "B_INSTITUTION_ONLY",
+    "target_id": "qale21-target/withdrawal/1",
+    "tenant_id": "T-DEMO",
+    "training_config": {
+     "calibration": "platt",
+     "development_rows": 80,
+     "grid": {
+      "M2-logistic": [
+       {
+        "C": 1.0,
+        "class_weight": null
+       },
+       {
+        "C": 1.0,
+        "class_weight": "balanced"
+       }
+      ],
+      "M3-tree": [
+       {
+        "class_weight": "balanced",
+        "max_depth": 2,
+        "min_leaf": 10
+       }
+      ]
+     },
+     "model": "M2-logistic",
+     "params": {
+      "C": 1.0,
+      "class_weight": "balanced"
+     },
+     "policy_sha256": "03356906a44e62857f7b147491e1e1d41e83f76bacccb3dfa6cf119ff26852e1",
+     "seed": 11,
+     "strategy_selection_sha256": "7e321550a1a3cd885e825b29a4e9aa7f2d3735f8df161c13c98dc6c246492e4f",
+     "threshold_policy": "max_f1_on_development_oof"
+    },
+    "training_partition": {
+     "dev_cutoff": 295,
+     "eval_from": 300,
+     "eval_to": 395
+    },
+    "verified": true,
+    "version": "M-WITHDRAWAL_RISK-v1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "reviewer",
+   "method": "GET",
+   "operation": "listModelVersions",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/models",
+   "request": {},
+   "response": {
+    "active": "M-WITHDRAWAL_RISK-v1",
+    "versions": [
+     {
+      "state": "ACTIVE",
+      "strategy": "B_INSTITUTION_ONLY",
+      "version": "M-WITHDRAWAL_RISK-v1"
+     }
+    ]
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getModelAvailability",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/model-availability",
+   "request": {},
+   "response": {
+    "available": true,
+    "model_version": "M-WITHDRAWAL_RISK-v1",
+    "objective": "WITHDRAWAL_RISK",
+    "reasons": [],
+    "state": "MODEL_ELIGIBLE"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "predict",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/predictions",
+   "request": {
+    "as_of": 320.0,
+    "course_id": "C-T-DEMO-3",
+    "learner_id": "L30000"
+   },
+   "response": {
+    "as_of": 320.0,
+    "at_or_above_threshold": false,
+    "automatic_activation": false,
+    "course_id": "C-T-DEMO-3",
+    "evidence_class": "SIMULATED",
+    "learner_id": "L30000",
+    "measurements": {
+     "C-ASSESSMENT-PARTICIPATION": {
+      "state": "OBSERVED",
+      "value": 0.5
+     },
+     "C-ASSESSMENTS-SUBMITTED": {
+      "state": "OBSERVED",
+      "value": 1.0
+     },
+     "C-COVERAGE-SHARE": {
+      "state": "OBSERVED",
+      "value": 1.0
+     },
+     "C-ENROLMENT-DURATION": {
+      "state": "OBSERVED",
+      "value": 19.402198601566568
+     },
+     "C-PARTICIPATION-DAYS": {
+      "note": "sources=engagement",
+      "state": "OBSERVED",
+      "value": 11.0
+     },
+     "C-PARTICIPATION-RECENCY": {
+      "state": "OBSERVED",
+      "value": 4.0
+     },
+     "O-ACTIVE-DAYS": {
+      "state": "OBSERVED",
+      "value": 11.0
+     },
+     "O-ACTIVITY-RECENCY": {
+      "state": "OBSERVED",
+      "value": 4.0
+     },
+     "O-DIGITAL-EVENTS": {
+      "state": "OBSERVED",
+      "value": 55.0
+     },
+     "O-ONLINE-SUBMISSIONS": {
+      "state": "OBSERVED",
+      "value": 1.0
+     }
+    },
+    "model_version": "M-WITHDRAWAL_RISK-v1",
+    "objective": "WITHDRAWAL_RISK",
+    "prediction": {
+     "abstention_reason": null,
+     "dictionary_version": "qisha-canonical-features/1.0",
+     "explanation": {
+      "audience": "PRODUCTION_CANDIDATE",
+      "available": true,
+      "dictionary_version": "qisha-canonical-features/1.0",
+      "explanation_method": "linear_shapley",
+      "feature_availability": {
+       "C-ASSESSMENT-PARTICIPATION": "OBSERVED",
+       "C-ASSESSMENTS-SUBMITTED": "OBSERVED",
+       "C-ENROLMENT-DURATION": "OBSERVED",
+       "C-PARTICIPATION-DAYS": "OBSERVED",
+       "O-ACTIVE-DAYS": "OBSERVED",
+       "O-DIGITAL-EVENTS": "OBSERVED",
+       "O-ONLINE-SUBMISSIONS": "OBSERVED"
+      },
+      "limitations": [
+       "model-behaviour explanation, not a causal effect and not advice about a learner"
+      ],
+      "model_state": "ELIGIBLE",
+      "prediction_available": true,
+      "provenance": {
+       "artifact_fingerprint": "40c2986215962f96d04dc97a366c6b9e54a8f98fdbd15eeb5c43da619a196b46",
+       "evidence_class": "SIMULATED",
+       "strategy": "B_INSTITUTION_ONLY"
+      },
+      "reason": null,
+      "top_factors": [
+       {
+        "contribution": -1.5445904407555182,
+        "feature": "C-PARTICIPATION-DAYS"
+       },
+       {
+        "contribution": -1.5445904407555182,
+        "feature": "O-ACTIVE-DAYS"
+       },
+       {
+        "contribution": 0.2324053644750536,
+        "feature": "O-DIGITAL-EVENTS"
+       },
+       {
+        "contribution": 0.16067699521227355,
+        "feature": "C-PARTICIPATION-RECENCY"
+       },
+       {
+        "contribution": 0.16067699521227355,
+        "feature": "O-ACTIVITY-RECENCY"
+       }
+      ]
+     },
+     "feature_availability": {
+      "C-ASSESSMENT-PARTICIPATION": "OBSERVED",
+      "C-ASSESSMENTS-SUBMITTED": "OBSERVED",
+      "C-ENROLMENT-DURATION": "OBSERVED",
+      "C-PARTICIPATION-DAYS": "OBSERVED",
+      "O-ACTIVE-DAYS": "OBSERVED",
+      "O-DIGITAL-EVENTS": "OBSERVED",
+      "O-ONLINE-SUBMISSIONS": "OBSERVED"
+     },
+     "limitations": [
+      "research evidence is exploratory and development-only",
+      "an explanation describes the model, not a cause"
+     ],
+     "model_available": true,
+     "model_state": "ELIGIBLE",
+     "model_version": "M-WITHDRAWAL_RISK-v1@M-WITHDRAWAL_RISK-v1",
+     "provenance": {
+      "artifact_fingerprint": "40c2986215962f96d04dc97a366c6b9e54a8f98fdbd15eeb5c43da619a196b46",
+      "evidence_class": "SIMULATED",
+      "strategy": "B_INSTITUTION_ONLY"
+     },
+     "reasons": [],
+     "schema": "qisha-prediction-response/1",
+     "score": 0.11931523396625611
+    },
+    "readiness_state": "MODEL_ELIGIBLE",
+    "schema": "qale21-prediction/1",
+    "threshold_note": "the threshold was chosen on development data; it is not a business rule"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getRetrainingEligibility",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/retraining-eligibility",
+   "request": {
+    "dataset_id": "DS-WITHDRAWAL_RISK-v1-e601fe5c17"
+   },
+   "response": {
+    "automatic_activation": false,
+    "automatic_training": false,
+    "checks": {
+     "class_support": {
+      "pass": true,
+      "value": {
+       "labelled": 170,
+       "negatives": 91,
+       "positives": 79
+      }
+     },
+     "compatibility": {
+      "pass": true,
+      "reasons": []
+     },
+     "dataset_not_revoked": {
+      "pass": true,
+      "reasons": []
+     },
+     "independent_evaluation_evidence": {
+      "note": "rows that could form a fresh, learner-disjoint evaluation cohort after every consumed window",
+      "pass": false,
+      "value": {
+       "labelled": 0,
+       "negatives": 0,
+       "positives": 0
+      }
+     },
+     "mature_outcomes": {
+      "pass": false,
+      "policy": 30,
+      "value": 0
+     },
+     "previous_performance": {
+      "note": "reported; degradation is a trigger, not a requirement",
+      "pass": true,
+      "value": null
+     },
+     "quality": {
+      "note": "worst unknown rate over observable features in the new rows",
+      "pass": false,
+      "policy": 0.4,
+      "value": 1.0
+     },
+     "rights": {
+      "pass": true,
+      "reasons": []
+     },
+     "temporal_coverage": {
+      "pass": false,
+      "policy": 1,
+      "value": 0
+     }
+    },
+    "eligible": false,
+    "policy_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE",
+    "reasons": [
+     "mature_outcomes",
+     "quality",
+     "temporal_coverage",
+     "independent_evaluation_evidence",
+     "no_trigger"
+    ],
+    "request_may_be_filed": false,
+    "triggers": []
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getMonitoring",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/monitoring",
+   "request": {},
+   "response": {
+    "distribution": {
+     "coverage_share": {
+      "critical": 0.1,
+      "current_mean": 0.9950617283950618,
+      "flagged": false,
+      "ks": 0.02777777777777778,
+      "reference_mean": 0.9888888888888889
+     },
+     "current_n": 90,
+     "domain_shift": {
+      "features_no_longer_available": [],
+      "semantic_signature_changes": []
+     },
+     "features": {
+      "C-ASSESSMENT-PARTICIPATION": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.09978504761160724,
+        "flagged": false,
+        "value": 0.02102578299987884
+       },
+       "ks": {
+        "critical": 0.35000000000000003,
+        "flagged": false,
+        "value": 0.1305555555555556
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 0.5715945420764431,
+        "flagged": false,
+        "value": 0.11807826996957022
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.0,
+        "flagged": false,
+        "js": 0.0
+       }
+      },
+      "C-ASSESSMENTS-SUBMITTED": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.09978504761160724,
+        "flagged": false,
+        "value": 0.02102578299987884
+       },
+       "ks": {
+        "critical": 0.35000000000000003,
+        "flagged": false,
+        "value": 0.1305555555555556
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 0.5715945420764431,
+        "flagged": false,
+        "value": 0.11807826996957022
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.0,
+        "flagged": false,
+        "js": 0.0
+       }
+      },
+      "C-ENROLMENT-DURATION": {
+       "current_known": 90,
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.0,
+        "flagged": false,
+        "js": 0.0
+       },
+       "status": "INSUFFICIENT_KNOWN_VALUES_OR_CONSTANT"
+      },
+      "C-PARTICIPATION-DAYS": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.14115361716673763,
+        "flagged": false,
+        "value": 0.02763129945711308
+       },
+       "ks": {
+        "critical": 0.275,
+        "flagged": false,
+        "value": 0.06388888888888888
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 1.4872632684351945,
+        "flagged": false,
+        "value": 0.1550325472443447
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.051899160321315516,
+        "flagged": false,
+        "js": 0.004098835439285989
+       }
+      },
+      "C-PARTICIPATION-RECENCY": {
+       "current_known": 88,
+       "js": {
+        "critical": 0.11021974053579679,
+        "flagged": false,
+        "value": 0.03157729825030864
+       },
+       "ks": {
+        "critical": 0.3421052631578947,
+        "flagged": false,
+        "value": 0.07894736842105265
+       },
+       "missingness": {
+        "current": 0.022222222222222254,
+        "difference": -0.02777777777777778,
+        "flagged": false,
+        "reference": 0.050000000000000044
+       },
+       "psi": {
+        "critical": 0.8612221069530909,
+        "flagged": false,
+        "value": 0.1817597119254353
+       },
+       "reference_known": 76,
+       "state_distribution": {
+        "critical": 0.051899160321315516,
+        "flagged": false,
+        "js": 0.004098835439285989
+       }
+      },
+      "O-ACTIVE-DAYS": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.14115361716673763,
+        "flagged": false,
+        "value": 0.02763129945711308
+       },
+       "ks": {
+        "critical": 0.275,
+        "flagged": false,
+        "value": 0.06388888888888888
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 1.4872632684351945,
+        "flagged": false,
+        "value": 0.1550325472443447
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.051899160321315516,
+        "flagged": false,
+        "js": 0.004098835439285989
+       }
+      },
+      "O-ACTIVITY-RECENCY": {
+       "current_known": 88,
+       "js": {
+        "critical": 0.11021974053579679,
+        "flagged": false,
+        "value": 0.03157729825030864
+       },
+       "ks": {
+        "critical": 0.3421052631578947,
+        "flagged": false,
+        "value": 0.07894736842105265
+       },
+       "missingness": {
+        "current": 0.022222222222222254,
+        "difference": -0.02777777777777778,
+        "flagged": false,
+        "reference": 0.050000000000000044
+       },
+       "psi": {
+        "critical": 0.8612221069530909,
+        "flagged": false,
+        "value": 0.1817597119254353
+       },
+       "reference_known": 76,
+       "state_distribution": {
+        "critical": 0.051899160321315516,
+        "flagged": false,
+        "js": 0.004098835439285989
+       }
+      },
+      "O-DIGITAL-EVENTS": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.15312536743555727,
+        "flagged": false,
+        "value": 0.049860400345636394
+       },
+       "ks": {
+        "critical": 0.32500000000000007,
+        "flagged": false,
+        "value": 0.10416666666666669
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 1.6861169676808185,
+        "flagged": false,
+        "value": 0.28832390173813643
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.051899160321315516,
+        "flagged": false,
+        "js": 0.004098835439285989
+       }
+      },
+      "O-ONLINE-SUBMISSIONS": {
+       "current_known": 90,
+       "js": {
+        "critical": 0.09978504761160724,
+        "flagged": false,
+        "value": 0.02102578299987884
+       },
+       "ks": {
+        "critical": 0.35000000000000003,
+        "flagged": false,
+        "value": 0.1305555555555556
+       },
+       "missingness": {
+        "current": 0.0,
+        "difference": 0.0,
+        "flagged": false,
+        "reference": 0.0
+       },
+       "psi": {
+        "critical": 0.5715945420764431,
+        "flagged": false,
+        "value": 0.11807826996957022
+       },
+       "reference_known": 80,
+       "state_distribution": {
+        "critical": 0.0,
+        "flagged": false,
+        "js": 0.0
+       }
+      }
+     },
+     "flagged": true,
+     "flags": [
+      "reporting_delay"
+     ],
+     "method": "resampling null on the institution's own reference data; alpha=0.01",
+     "prevalence": {
+      "current": 0.4222222222222222,
+      "current_n": 90,
+      "difference": -0.09027777777777773,
+      "flagged": false,
+      "note": "current prevalence counts only matured outcomes; a still-open cohort biases it",
+      "reference": 0.5125,
+      "reference_n": 80
+     },
+     "reference_n": 80,
+     "reporting_delay": {
+      "critical": 0.0,
+      "current_median": 0.10000000000002274,
+      "flagged": true,
+      "ks": 1.0,
+      "reference_median": 0.09999999999999432
+     },
+     "status": "OK",
+     "thresholds_origin": "SYNTHETIC_CONFIG_NOT_A_BUSINESS_RULE"
+    },
+    "evidence_class": "SIMULATED",
+    "label_corrections_since_training": 0,
+    "model_version": "M-WITHDRAWAL_RISK-v1",
+    "monitored": true,
+    "now": 395,
+    "objective": "WITHDRAWAL_RISK",
+    "performance": {
+     "flagged": null,
+     "flags": [],
+     "n_matured_predictions": 1,
+     "reference": {
+      "average_precision": 0.647121396,
+      "brier": 0.190681628,
+      "ece": 0.0970872855
+     },
+     "status": "INSUFFICIENT_MATURED_OUTCOMES"
+    },
+    "recommendation": {
+     "action": "INVESTIGATE",
+     "automatic_activation": false,
+     "automatic_training": false,
+     "distribution_change": true,
+     "performance_degradation": false,
+     "reason": "the data distribution moved; no evidence yet that performance changed"
+    },
+    "separation_note": "distribution change and performance degradation are reported separately"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "reviewer",
+   "method": "POST",
+   "operation": "revokeData",
+   "path": "/v121/tenants/T-DEMO/revocations",
+   "request": {
+    "ids": [
+     "L10000",
+     "L10001"
+    ],
+    "reason": "CONSENT_WITHDRAWN",
+    "scope": "learners"
+   },
+   "response": {
+    "models_revoked": [
+     "M-WITHDRAWAL_RISK-v1"
+    ],
+    "revoked": {
+     "learners": [
+      "L10000",
+      "L10001"
+     ]
+    }
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "GET",
+   "operation": "getModelAvailability",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/model-availability",
+   "request": {},
+   "response": {
+    "available": false,
+    "model_version": null,
+    "objective": "WITHDRAWAL_RISK",
+    "reasons": [
+     "no_version_may_serve:M-WITHDRAWAL_RISK-v1:REVOKED"
+    ],
+    "state": "MODEL_UNAVAILABLE"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "requester",
+   "method": "POST",
+   "operation": "predict",
+   "path": "/v121/tenants/T-DEMO/objectives/WITHDRAWAL_RISK/predictions",
+   "request": {
+    "as_of": 320.0,
+    "course_id": "C-T-DEMO-3",
+    "learner_id": "L30000"
+   },
+   "response": {
+    "as_of": 320.0,
+    "automatic_activation": false,
+    "course_id": "C-T-DEMO-3",
+    "evidence_class": "SIMULATED",
+    "learner_id": "L30000",
+    "measurements": {
+     "C-ASSESSMENT-PARTICIPATION": {
+      "state": "OBSERVED",
+      "value": 0.5
+     },
+     "C-ASSESSMENTS-SUBMITTED": {
+      "state": "OBSERVED",
+      "value": 1.0
+     },
+     "C-COVERAGE-SHARE": {
+      "state": "OBSERVED",
+      "value": 1.0
+     },
+     "C-ENROLMENT-DURATION": {
+      "state": "OBSERVED",
+      "value": 19.402198601566568
+     },
+     "C-PARTICIPATION-DAYS": {
+      "note": "sources=engagement",
+      "state": "OBSERVED",
+      "value": 11.0
+     },
+     "C-PARTICIPATION-RECENCY": {
+      "state": "OBSERVED",
+      "value": 4.0
+     },
+     "O-ACTIVE-DAYS": {
+      "state": "OBSERVED",
+      "value": 11.0
+     },
+     "O-ACTIVITY-RECENCY": {
+      "state": "OBSERVED",
+      "value": 4.0
+     },
+     "O-DIGITAL-EVENTS": {
+      "state": "OBSERVED",
+      "value": 55.0
+     },
+     "O-ONLINE-SUBMISSIONS": {
+      "state": "OBSERVED",
+      "value": 1.0
+     }
+    },
+    "model_version": null,
+    "objective": "WITHDRAWAL_RISK",
+    "prediction": {
+     "abstention_reason": "model_not_eligible",
+     "dictionary_version": "qisha-canonical-features/1.0",
+     "explanation": {
+      "audience": "RESEARCH_ONLY",
+      "available": false,
+      "dictionary_version": "qisha-canonical-features/1.0",
+      "explanation_method": null,
+      "feature_availability": {},
+      "limitations": [
+       "model-behaviour explanation, not a causal effect and not advice about a learner"
+      ],
+      "model_state": "MODEL_UNAVAILABLE",
+      "prediction_available": false,
+      "provenance": {},
+      "reason": "prediction_unavailable",
+      "top_factors": []
+     },
+     "feature_availability": {},
+     "limitations": [
+      "research evidence is exploratory and development-only",
+      "an explanation describes the model, not a cause"
+     ],
+     "model_available": false,
+     "model_state": "MODEL_UNAVAILABLE",
+     "model_version": "none@none",
+     "provenance": {},
+     "reasons": [
+      "no_version_may_serve:M-WITHDRAWAL_RISK-v1:REVOKED"
+     ],
+     "schema": "qisha-prediction-response/1",
+     "score": null
+    },
+    "readiness_state": "MODEL_UNAVAILABLE",
+    "schema": "qale21-prediction/1"
+   },
+   "status": 200
+  },
+  {
+   "as_role": "reviewer",
+   "method": "GET",
+   "operation": "getLifecycleEvents",
+   "path": "/v121/tenants/T-DEMO/lifecycle-events",
+   "request": {},
+   "response": [
+    {
+     "actor_role": "platform_operator",
+     "entry_sha256": "5a15c559b3e754d8683790bd0bbf4ce23adf33a7a558b4fcb8dc88de802db45a",
+     "seq": 0,
+     "type": "TENANT_REGISTERED"
+    },
+    {
+     "actor_role": "platform_operator",
+     "context": "SYNTHETIC_ONLY",
+     "entry_sha256": "3a12c7cfb8a621792d1bbc36ab794143c580ddd449abc3ebec4ca88f77f5a1e7",
+     "expires_at": null,
+     "seq": 1,
+     "type": "RIGHTS_SET"
+    },
+    {
+     "actor_role": "institution_requester",
+     "config_version": 1,
+     "entry_sha256": "9e0bb1ab93bbffb10db2ee611e6e1e73230b0a9edb3ec72f34ab665adcd3ec3a",
+     "seq": 2,
+     "type": "CONFIG_SET"
+    },
+    "... 16 more items omitted from this example"
+   ],
+   "status": 200
+  }
+ ]
+}

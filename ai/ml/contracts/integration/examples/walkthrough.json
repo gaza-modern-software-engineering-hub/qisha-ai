@@ -1,0 +1,1053 @@
+{
+ "calls": [
+  {
+   "method": "POST",
+   "name": "register source mapping",
+   "path": "/tenants/{tenant_id}/source-mappings",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "mapping": {
+     "features_as_of_field": "snapshot_tick",
+     "fields": {
+      "active_days": {
+       "available_at_prediction": true,
+       "canonical": "F-T01-ACT-DAYS",
+       "definition": "ACTIVE_DAYS_BEFORE_PREDICTION",
+       "unit": "days"
+      },
+      "n_submitted": {
+       "available_at_prediction": true,
+       "canonical": "F-T01-SUBMITTED",
+       "definition": "ASSESSMENTS_SUBMITTED_BEFORE_PREDICTION",
+       "unit": "count"
+      }
+     },
+     "id_field": "student_id",
+     "label_field": "withdrew",
+     "label_mature_field": "outcome_final",
+     "label_observed_field": "outcome_tick",
+     "label_source": "observed_outcome",
+     "period_field": "term",
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_sha256": "d056936ed566995faeaafa68a7410c7baa4d41849e0a12d000e1573a5ee9f4be",
+   "response": {
+    "mapped": [
+     "F-T01-ACT-DAYS",
+     "F-T01-SUBMITTED"
+    ],
+    "mapping_sha256": "1b0dfca0c0f2228bf082b7b3cd6c0fcad80fd0da23ece48ef4147aed3a921265",
+    "schema": "inst-a-sis@1",
+    "unmapped": []
+   },
+   "response_schema": "SourceMappingResult",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "submit institutional data b1",
+   "path": "/tenants/{tenant_id}/datasets",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_id": "b1",
+    "rows": [
+     {
+      "active_days": 3,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 190,
+      "snapshot_tick": 110,
+      "student_id": "L1-0",
+      "term": 1,
+      "withdrew": 0
+     },
+     {
+      "active_days": null,
+      "n_submitted": 1,
+      "outcome_final": true,
+      "outcome_tick": 190,
+      "snapshot_tick": 110,
+      "student_id": "L1-1",
+      "term": 1,
+      "withdrew": 0
+     }
+    ],
+    "source_schema": {
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_rows_total": 450,
+   "request_sha256": "84968e8b3e2c4f4fde22afc07c8e3278f812b9564398bfca19a4e7d6b851f355",
+   "response": {
+    "accepted": 450,
+    "dataset_id": "b1",
+    "dataset_manifest_sha256": "0a97f4a1464a6dcd50f1474b06593e95dc4c4d04e474f4aab6e066225028e12c",
+    "duplicate_identical": 0,
+    "received": 450,
+    "rejected": {},
+    "state": "DATA_RECEIVED",
+    "unmapped_features": []
+   },
+   "response_schema": "DatasetAccepted",
+   "response_status": 202
+  },
+  {
+   "method": "GET",
+   "name": "batch validation / readiness b1",
+   "path": "/tenants/{tenant_id}/datasets/{dataset_id}/readiness",
+   "path_params": {
+    "dataset_id": "b1",
+    "tenant_id": "A"
+   },
+   "response": {
+    "blocking_reasons": [],
+    "checks": [
+     {
+      "check": "schema",
+      "status": "PASS"
+     },
+     {
+      "check": "feature_target_compatibility",
+      "status": "PASS"
+     },
+     {
+      "check": "dataset_authorization",
+      "status": "PASS"
+     },
+     {
+      "check": "mature_label_count",
+      "status": "PASS"
+     },
+     {
+      "check": "class_support",
+      "status": "PASS"
+     },
+     {
+      "check": "unknown_rate",
+      "status": "PASS"
+     }
+    ],
+    "dataset_id": "b1",
+    "dataset_manifest_sha256": "0a97f4a1464a6dcd50f1474b06593e95dc4c4d04e474f4aab6e066225028e12c",
+    "ready": true,
+    "records": 450,
+    "scope": "BATCH"
+   },
+   "response_schema": "DatasetReadiness",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "submit institutional data b2",
+   "path": "/tenants/{tenant_id}/datasets",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_id": "b2",
+    "rows": [
+     {
+      "active_days": 13,
+      "n_submitted": 3,
+      "outcome_final": true,
+      "outcome_tick": 290,
+      "snapshot_tick": 210,
+      "student_id": "L2-0",
+      "term": 2,
+      "withdrew": 1
+     },
+     {
+      "active_days": 8,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 290,
+      "snapshot_tick": 210,
+      "student_id": "L2-1",
+      "term": 2,
+      "withdrew": 0
+     }
+    ],
+    "source_schema": {
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_rows_total": 450,
+   "request_sha256": "290b56724e7669f4a8768ac988ae4dbb123929e9ca047fe20f54ec4bb71d3fd3",
+   "response": {
+    "accepted": 450,
+    "dataset_id": "b2",
+    "dataset_manifest_sha256": "2eb6ab02d93549eeb6c8430059e7d1520c1406939b6dc09e9aed899a566ad1d0",
+    "duplicate_identical": 0,
+    "received": 450,
+    "rejected": {},
+    "state": "DATA_RECEIVED",
+    "unmapped_features": []
+   },
+   "response_schema": "DatasetAccepted",
+   "response_status": 202
+  },
+  {
+   "method": "GET",
+   "name": "batch validation / readiness b2",
+   "path": "/tenants/{tenant_id}/datasets/{dataset_id}/readiness",
+   "path_params": {
+    "dataset_id": "b2",
+    "tenant_id": "A"
+   },
+   "response": {
+    "blocking_reasons": [],
+    "checks": [
+     {
+      "check": "schema",
+      "status": "PASS"
+     },
+     {
+      "check": "feature_target_compatibility",
+      "status": "PASS"
+     },
+     {
+      "check": "dataset_authorization",
+      "status": "PASS"
+     },
+     {
+      "check": "mature_label_count",
+      "status": "PASS"
+     },
+     {
+      "check": "class_support",
+      "status": "PASS"
+     },
+     {
+      "check": "unknown_rate",
+      "status": "PASS"
+     }
+    ],
+    "dataset_id": "b2",
+    "dataset_manifest_sha256": "2eb6ab02d93549eeb6c8430059e7d1520c1406939b6dc09e9aed899a566ad1d0",
+    "ready": true,
+    "records": 450,
+    "scope": "BATCH"
+   },
+   "response_schema": "DatasetReadiness",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "tenant-level readiness",
+   "path": "/tenants/{tenant_id}/readiness",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "response": {
+    "blocking_reasons": [],
+    "checks": [
+     {
+      "check": "schema",
+      "status": "PASS"
+     },
+     {
+      "check": "feature_target_compatibility",
+      "status": "PASS"
+     },
+     {
+      "check": "dataset_authorization",
+      "status": "PASS"
+     },
+     {
+      "check": "mature_label_count",
+      "status": "PASS"
+     },
+     {
+      "check": "class_support",
+      "status": "PASS"
+     },
+     {
+      "check": "unknown_rate",
+      "status": "PASS"
+     }
+    ],
+    "dataset_id": "TENANT",
+    "dataset_manifest_sha256": "21befa45802effedc1bc11117c8b72ffc0b217b05d73780a7c0d4f7d7b496fbc",
+    "ready": true,
+    "records": 900,
+    "scope": "TENANT"
+   },
+   "response_schema": "DatasetReadiness",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "model availability before any model",
+   "path": "/tenants/{tenant_id}/model",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "response": {
+    "model_version": null,
+    "reason": "no_approved_model",
+    "state": "MODEL_UNAVAILABLE"
+   },
+   "response_schema": "ModelAvailability",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "initial training request",
+   "path": "/tenants/{tenant_id}/training-requests",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_ids": [
+     "b1",
+     "b2"
+    ],
+    "kind": "initial",
+    "partition": {
+     "dev_cutoff": 190,
+     "eval_from": 200,
+     "eval_to": 290
+    },
+    "reason": "first model"
+   },
+   "request_sha256": "bd7fd53c9c983570fd2f218b320c5854db0247a862c9c846ced2b7e61cf7b9b3",
+   "response": {
+    "candidate_state": "PENDING_REVIEW",
+    "candidate_version": "v1",
+    "eligibility": {
+     "eligible": true,
+     "reasons": []
+    },
+    "kind": "initial",
+    "request_id": "tr-001",
+    "status": "PENDING_REVIEW"
+   },
+   "response_schema": "TrainingRequestStatus",
+   "response_status": 202
+  },
+  {
+   "method": "GET",
+   "name": "training status",
+   "path": "/tenants/{tenant_id}/training-requests/{request_id}",
+   "path_params": {
+    "request_id": "tr-001",
+    "tenant_id": "A"
+   },
+   "response": {
+    "candidate_state": "PENDING_REVIEW",
+    "candidate_version": "v1",
+    "eligibility": {
+     "eligible": true,
+     "reasons": []
+    },
+    "kind": "initial",
+    "request_id": "tr-001",
+    "status": "PENDING_REVIEW"
+   },
+   "response_schema": "TrainingRequestStatus",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "model version lookup",
+   "path": "/tenants/{tenant_id}/models/{model_version}",
+   "path_params": {
+    "model_version": "v1",
+    "tenant_id": "A"
+   },
+   "response": {
+    "dataset_id": "dataset-version:d36b4069b91bd8c9",
+    "eval_manifest_sha256": "6bdb22ce36a63f1d200e215b01c24969d7789ba4e498c0953feff6dd0289e5c1",
+    "evaluation": {
+     "baseline_value": 0.351111111,
+     "metric": "average_precision",
+     "scope": "SYNTHETIC_NOT_PRODUCTION_VALIDATED",
+     "value": 0.55451788
+    },
+    "lineage_batches": [
+     "b1",
+     "b2"
+    ],
+    "model_version": "v1",
+    "previous_version": null,
+    "provenance_sha256": "77d10eec025cdc8b2345b7350de703417dcfb17c8e3e687c941ec2f9932a68ba",
+    "state": "PENDING_REVIEW",
+    "train_manifest_sha256": "74989fcef5b5efe61852dc66464e8aa08db35e38dc9ef46eba989ba52cd8f44c",
+    "training_config_sha256": "deb6c48f9494828826296f4b16fdf9646b602d35b37c94d47aaf3c76fa4626c5"
+   },
+   "response_schema": "ModelVersion",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "provenance verification",
+   "path": "/tenants/{tenant_id}/models/{model_version}/provenance",
+   "path_params": {
+    "model_version": "v1",
+    "tenant_id": "A"
+   },
+   "response": {
+    "eligible_for_use": false,
+    "findings": [],
+    "model_version": "v1",
+    "verified": true
+   },
+   "response_schema": "ProvenanceVerification",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "candidate review (simulated approval)",
+   "path": "/tenants/{tenant_id}/models/{model_version}/review",
+   "path_params": {
+    "model_version": "v1",
+    "tenant_id": "A"
+   },
+   "request": {
+    "decision": "APPROVE",
+    "note": "SIMULATED review"
+   },
+   "request_sha256": "2b923c9bb09ec07d74f942a3a47f23f69e461dc243ca13c4284a7480d71a5b54",
+   "response": {
+    "event_seq": 6,
+    "model_version": "v1",
+    "simulated": true,
+    "state": "ACTIVE"
+   },
+   "response_schema": "ReviewResult",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "model availability after activation",
+   "path": "/tenants/{tenant_id}/model",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "response": {
+    "model_version": "v1",
+    "reason": null,
+    "state": "ACTIVE"
+   },
+   "response_schema": "ModelAvailability",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "prediction",
+   "path": "/tenants/{tenant_id}/predictions",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "records": [
+     {
+      "F-T01-ACT-DAYS": 12,
+      "F-T01-SUBMITTED": 0
+     },
+     {
+      "F-T01-ACT-DAYS": null,
+      "F-T01-SUBMITTED": null
+     }
+    ]
+   },
+   "request_sha256": "ca504300795ff179ede49e90dba924ab7c8e5fded8afd523297e40407089e8aa",
+   "response": {
+    "available": true,
+    "model_version": "v1",
+    "predictions": [
+     {
+      "record_index": 0,
+      "score": 0.8371650418791771,
+      "status": "SCORED"
+     },
+     {
+      "record_index": 1,
+      "score": null,
+      "status": "UNKNOWN_INPUT"
+     }
+    ],
+    "state": "ACTIVE"
+   },
+   "response_schema": "PredictionResult",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "submit institutional data b3",
+   "path": "/tenants/{tenant_id}/datasets",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_id": "b3",
+    "rows": [
+     {
+      "active_days": 8,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 390,
+      "snapshot_tick": 310,
+      "student_id": "L3-0",
+      "term": 3,
+      "withdrew": 1
+     },
+     {
+      "active_days": 9,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 390,
+      "snapshot_tick": 310,
+      "student_id": "L3-1",
+      "term": 3,
+      "withdrew": 1
+     }
+    ],
+    "source_schema": {
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_rows_total": 600,
+   "request_sha256": "b50247e9ca86a84560227629399954452fa3f68b4286b9f0a255de8f163af982",
+   "response": {
+    "accepted": 600,
+    "dataset_id": "b3",
+    "dataset_manifest_sha256": "871e49ee8c9ac976e0098c1082b9910ed5a54b3748519afc9dad98e877be27a6",
+    "duplicate_identical": 0,
+    "received": 600,
+    "rejected": {},
+    "state": "DATA_RECEIVED",
+    "unmapped_features": []
+   },
+   "response_schema": "DatasetAccepted",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "submit institutional data b4",
+   "path": "/tenants/{tenant_id}/datasets",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_id": "b4",
+    "rows": [
+     {
+      "active_days": 11,
+      "n_submitted": 1,
+      "outcome_final": true,
+      "outcome_tick": 490,
+      "snapshot_tick": 410,
+      "student_id": "L4-0",
+      "term": 4,
+      "withdrew": 0
+     },
+     {
+      "active_days": 5,
+      "n_submitted": 1,
+      "outcome_final": true,
+      "outcome_tick": 490,
+      "snapshot_tick": 410,
+      "student_id": "L4-1",
+      "term": 4,
+      "withdrew": 1
+     }
+    ],
+    "source_schema": {
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_rows_total": 600,
+   "request_sha256": "10580fb533cd27882a0db3a85701e7131f4f2ca315dd00d89216c31fcb7de480",
+   "response": {
+    "accepted": 600,
+    "dataset_id": "b4",
+    "dataset_manifest_sha256": "2986970274effa141476815c1684c6cb9c76f072d4b0211121fc8b486308d66a",
+    "duplicate_identical": 0,
+    "received": 600,
+    "rejected": {},
+    "state": "DATA_RECEIVED",
+    "unmapped_features": []
+   },
+   "response_schema": "DatasetAccepted",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "retraining request",
+   "path": "/tenants/{tenant_id}/training-requests",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_ids": [
+     "b3",
+     "b4"
+    ],
+    "kind": "retraining",
+    "partition": {
+     "dev_cutoff": 390,
+     "eval_from": 400,
+     "eval_to": 490
+    },
+    "reason": "new mature labels"
+   },
+   "request_sha256": "23163b7b72d39ff0bcf25e93269e8d08b29fdf213490e24aaf34fdb4bafe90c6",
+   "response": {
+    "candidate_state": "PENDING_REVIEW",
+    "candidate_version": "v2",
+    "eligibility": {
+     "eligible": true,
+     "reasons": []
+    },
+    "kind": "retraining",
+    "request_id": "tr-002",
+    "status": "PENDING_REVIEW"
+   },
+   "response_schema": "TrainingRequestStatus",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "candidate review v2",
+   "path": "/tenants/{tenant_id}/models/{model_version}/review",
+   "path_params": {
+    "model_version": "v2",
+    "tenant_id": "A"
+   },
+   "request": {
+    "decision": "APPROVE",
+    "note": "SIMULATED review"
+   },
+   "request_sha256": "2b923c9bb09ec07d74f942a3a47f23f69e461dc243ca13c4284a7480d71a5b54",
+   "response": {
+    "event_seq": 14,
+    "model_version": "v2",
+    "simulated": true,
+    "state": "ACTIVE"
+   },
+   "response_schema": "ReviewResult",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "submit late records b5",
+   "path": "/tenants/{tenant_id}/datasets",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_id": "b5",
+    "rows": [
+     {
+      "active_days": 2,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 390,
+      "snapshot_tick": 310,
+      "student_id": "L3-1000",
+      "term": 3,
+      "withdrew": 1
+     },
+     {
+      "active_days": 7,
+      "n_submitted": 2,
+      "outcome_final": true,
+      "outcome_tick": 390,
+      "snapshot_tick": 310,
+      "student_id": "L3-1001",
+      "term": 3,
+      "withdrew": 0
+     }
+    ],
+    "source_schema": {
+     "schema_id": "inst-a-sis",
+     "schema_version": 1
+    }
+   },
+   "request_rows_total": 400,
+   "request_sha256": "ae38e74e3a013e85b8619e50d90409b20c76521f9504437bfe7d0897257e6522",
+   "response": {
+    "accepted": 400,
+    "dataset_id": "b5",
+    "dataset_manifest_sha256": "03d4df35c54009826cef3d0ff1dde3efbf09db09fc64ff3bca76643510728525",
+    "duplicate_identical": 0,
+    "received": 400,
+    "rejected": {},
+    "state": "DATA_RECEIVED",
+    "unmapped_features": []
+   },
+   "response_schema": "DatasetAccepted",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "retraining on a consumed evaluation window is refused",
+   "path": "/tenants/{tenant_id}/training-requests",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_ids": [
+     "b3",
+     "b4",
+     "b5"
+    ],
+    "kind": "retraining",
+    "partition": {
+     "dev_cutoff": 390,
+     "eval_from": 400,
+     "eval_to": 490
+    },
+    "reason": "tuning attempt"
+   },
+   "request_sha256": "3266e3b00d01a002bcf447a10c8aaabb32a8eb7282f10fd47dd6fdf7079832da",
+   "response": {
+    "candidate_state": null,
+    "candidate_version": null,
+    "eligibility": {
+     "eligible": false,
+     "reasons": [
+      "evaluation_window_not_after_consumed_window"
+     ]
+    },
+    "kind": "retraining",
+    "request_id": "tr-003",
+    "status": "REFUSED_EVALUATION_REUSE"
+   },
+   "response_schema": "TrainingRequestStatus",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "retraining deferred: too little fresh evaluation data",
+   "path": "/tenants/{tenant_id}/training-requests",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "dataset_ids": [
+     "b3",
+     "b4",
+     "b5"
+    ],
+    "kind": "retraining",
+    "partition": {
+     "dev_cutoff": 490,
+     "eval_from": 500,
+     "eval_to": 590
+    },
+    "reason": "fresh window empty"
+   },
+   "request_sha256": "8c366d443e3e0fa349810e4ae6315170c620baace7897e9e480ceace82a58b05",
+   "response": {
+    "candidate_state": null,
+    "candidate_version": null,
+    "eligibility": {
+     "eligible": false,
+     "reasons": [
+      "insufficient_evaluation_labels",
+      "insufficient_evaluation_class_support"
+     ]
+    },
+    "kind": "retraining",
+    "request_id": "tr-004",
+    "status": "DEFERRED_INSUFFICIENT_EVALUATION_DATA"
+   },
+   "response_schema": "TrainingRequestStatus",
+   "response_status": 202
+  },
+  {
+   "method": "POST",
+   "name": "rollback (simulated)",
+   "path": "/tenants/{tenant_id}/models/{model_version}/review",
+   "path_params": {
+    "model_version": "v2",
+    "tenant_id": "A"
+   },
+   "request": {
+    "decision": "ROLLBACK",
+    "note": "SIMULATED rollback"
+   },
+   "request_sha256": "4831fb771bdea58ce3bf9544108f308234fe7cde1d7fc1b8c059e4897825cdce",
+   "response": {
+    "event_seq": 21,
+    "model_version": "v2",
+    "simulated": true,
+    "state": "ROLLED_BACK"
+   },
+   "response_schema": "ReviewResult",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "rollback again is a state conflict",
+   "path": "/tenants/{tenant_id}/models/{model_version}/review",
+   "path_params": {
+    "model_version": "v2",
+    "tenant_id": "A"
+   },
+   "request": {
+    "decision": "ROLLBACK",
+    "note": "again"
+   },
+   "request_sha256": "df076ff268f70f926999faf47b073cc59c3acb1a0def13a32fcbfdb39bfc0392",
+   "response": {
+    "code": "STATE_CONFLICT",
+    "message": "state_conflict"
+   },
+   "response_schema": "Error",
+   "response_status": 409
+  },
+  {
+   "method": "POST",
+   "name": "dataset revocation (simulated)",
+   "path": "/tenants/{tenant_id}/datasets/{dataset_id}/revocation",
+   "path_params": {
+    "dataset_id": "b3",
+    "tenant_id": "A"
+   },
+   "request": {
+    "reason_code": "RIGHTS_WITHDRAWN"
+   },
+   "request_sha256": "e4d49912f4e3ac90a390756478cf37d493eb0d0b52543e6c96d07c132fbf88d0",
+   "response": {
+    "affected_models": [
+     {
+      "model_version": "v2",
+      "state": "REVOKED_DATA"
+     }
+    ],
+    "dataset_id": "b3",
+    "simulated": true,
+    "state": "REVOKED"
+   },
+   "response_schema": "RevocationResult",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "model availability after revoking v2's data (v1 unaffected)",
+   "path": "/tenants/{tenant_id}/model",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "response": {
+    "model_version": "v1",
+    "reason": null,
+    "state": "ACTIVE"
+   },
+   "response_schema": "ModelAvailability",
+   "response_status": 200
+  },
+  {
+   "method": "POST",
+   "name": "retention dry run",
+   "path": "/tenants/{tenant_id}/retention",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "request": {
+    "current_tick": 700,
+    "dry_run": true,
+    "max_age_ticks": 250,
+    "purge_revoked": true
+   },
+   "request_sha256": "36b135898fe4bf641403949c0a6d7c200eb455824f3d1605616534b49fecb962",
+   "response": {
+    "dry_run": true,
+    "simulated": true,
+    "would_purge": {
+     "expired": 1000,
+     "revoked_batch": 600
+    }
+   },
+   "response_schema": "RetentionResult",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "lifecycle events",
+   "path": "/tenants/{tenant_id}/lifecycle-events",
+   "path_params": {
+    "tenant_id": "A"
+   },
+   "response": {
+    "events": [
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 0,
+      "type": "DATASET_RECEIVED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 1,
+      "type": "DATASET_RECEIVED"
+     },
+     {
+      "actor_role": "institution_requester",
+      "model_version": null,
+      "seq": 2,
+      "type": "TRAINING_REQUESTED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v1",
+      "seq": 3,
+      "type": "CANDIDATE_FROZEN"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v1",
+      "seq": 4,
+      "type": "CANDIDATE_TRAINED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v1",
+      "seq": 5,
+      "type": "EVALUATION_RECORDED"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": "v1",
+      "seq": 6,
+      "type": "REVIEW_APPROVED"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": "v1",
+      "seq": 7,
+      "type": "ACTIVATED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 8,
+      "type": "DATASET_RECEIVED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 9,
+      "type": "DATASET_RECEIVED"
+     },
+     {
+      "actor_role": "institution_requester",
+      "model_version": null,
+      "seq": 10,
+      "type": "TRAINING_REQUESTED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v2",
+      "seq": 11,
+      "type": "CANDIDATE_FROZEN"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v2",
+      "seq": 12,
+      "type": "CANDIDATE_TRAINED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v2",
+      "seq": 13,
+      "type": "EVALUATION_RECORDED"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": "v2",
+      "seq": 14,
+      "type": "REVIEW_APPROVED"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": "v2",
+      "seq": 15,
+      "type": "ACTIVATED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 16,
+      "type": "DATASET_RECEIVED"
+     },
+     {
+      "actor_role": "institution_requester",
+      "model_version": null,
+      "seq": 17,
+      "type": "TRAINING_REQUESTED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": null,
+      "seq": 18,
+      "type": "EVALUATION_REUSE_REFUSED"
+     },
+     {
+      "actor_role": "institution_requester",
+      "model_version": null,
+      "seq": 19,
+      "type": "TRAINING_REQUESTED"
+     },
+     {
+      "actor_role": "system",
+      "model_version": "v2",
+      "seq": 20,
+      "type": "PROMOTION_DEFERRED"
+     },
+     {
+      "actor_role": "platform_reviewer",
+      "model_version": "v2",
+      "seq": 21,
+      "type": "ROLLED_BACK"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": null,
+      "seq": 22,
+      "type": "DATASET_REVOKED"
+     },
+     {
+      "actor_role": "institution_reviewer",
+      "model_version": "v2",
+      "seq": 23,
+      "type": "MODEL_REVOKED"
+     }
+    ]
+   },
+   "response_schema": "LifecycleEvents",
+   "response_status": 200
+  },
+  {
+   "method": "GET",
+   "name": "tenant mismatch is denied (A authenticated, B requested)",
+   "path": "/tenants/{tenant_id}/model",
+   "path_params": {
+    "tenant_id": "B"
+   },
+   "response": {
+    "code": "TENANT_MISMATCH",
+    "message": "denied"
+   },
+   "response_schema": "Error",
+   "response_status": 403
+  }
+ ],
+ "label": "SYNTHETIC_DEMONSTRATION_NOT_A_RESEARCH_RESULT",
+ "note": "Every response below was produced by the synthetic QALE prototype; approvals are SIMULATED; no endpoint is deployed."
+}

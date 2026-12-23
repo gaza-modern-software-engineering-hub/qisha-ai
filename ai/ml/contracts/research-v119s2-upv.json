@@ -1,0 +1,40 @@
+{
+ "schema": "qisha-research-v119s2-upv/2",
+ "seed": 20261211,
+ "years": [2018, 2021, 2022],
+ "windows": {"Sep": [9]},
+ "outer_folds": 5,
+ "inner_folds": 3,
+ "bins": 5,
+ "bootstrap_resamples": 1000,
+ "primary_resamples": 5000,
+ "budgets": [0.05, 0.1, 0.2],
+ "representations": ["raw", "binned_inductive"],
+ "models": {"names": ["LR", "HGB"], "LR": {"C": [0.1, 1.0, 10.0]},
+            "HGB": {"draws": 6, "space": {"learning_rate": [0.03, 0.05, 0.1], "max_leaf_nodes": [4, 7, 15], "min_samples_leaf": [20, 50, 100], "l2_regularization": [0.0, 1.0], "max_iter": [100, 200]}}},
+ "tasks": [
+  {"name": "within2018", "kind": "within_year", "year": 2018},
+  {"name": "within2021", "kind": "within_year", "year": 2021},
+  {"name": "within2022", "kind": "within_year", "year": 2022},
+  {"name": "fwd2018_to_2021_overlap_removed", "kind": "forward", "train": [2018], "test": 2021, "overlap": "remove"},
+  {"name": "fwd2018_to_2021_overlap_kept", "kind": "forward", "train": [2018], "test": 2021, "overlap": "keep"},
+  {"name": "fwd2018+2021_to_2022_overlap_removed", "kind": "forward", "train": [2018, 2021], "test": 2022, "overlap": "remove"},
+  {"name": "fwd2018+2021_to_2022_overlap_kept", "kind": "forward", "train": [2018, 2021], "test": 2022, "overlap": "keep"},
+  {"name": "fwd2021_to_2022_overlap_removed", "kind": "forward", "train": [2021], "test": 2022, "overlap": "remove"}
+ ],
+ "feature_sets": {
+  "S0_start_of_year_facts": ["S-PART-TIME", "S-YEARS-SINCE-ENROL"],
+  "SE0_plus_lms_events": ["S-PART-TIME", "S-YEARS-SINCE-ENROL", "E-EVENTS-SUM", "E-EVENTS-PER-COURSE", "E-ACTIVE-COURSE-SHARE", "E-RESOURCE-EVENTS-SUM"],
+  "S2_plus_enrolment_load_UNCERTAIN_TIMING": ["S-PART-TIME", "S-YEARS-SINCE-ENROL", "S-CREDITS-ENROLLED", "S-N-COURSES"],
+  "SE2_load_and_lms_UNCERTAIN_TIMING": ["S-PART-TIME", "S-YEARS-SINCE-ENROL", "S-CREDITS-ENROLLED", "S-N-COURSES", "E-EVENTS-SUM", "E-EVENTS-PER-COURSE", "E-ACTIVE-COURSE-SHARE", "E-RESOURCE-EVENTS-SUM"],
+  "SEMW_plus_submissions_wifi": ["S-PART-TIME", "S-YEARS-SINCE-ENROL", "E-EVENTS-SUM", "E-EVENTS-PER-COURSE", "E-ACTIVE-COURSE-SHARE", "E-RESOURCE-EVENTS-SUM", "M-LMS-SUBMISSIONS", "W-WIFI-DAYS"]
+ },
+ "baseline_of": {"SE0_plus_lms_events": "S0_start_of_year_facts", "SE2_load_and_lms_UNCERTAIN_TIMING": "S2_plus_enrolment_load_UNCERTAIN_TIMING", "SEMW_plus_submissions_wifi": "SE0_plus_lms_events"},
+ "binned_sets": ["S0_start_of_year_facts", "SE0_plus_lms_events"],
+ "set_years": {"SEMW_plus_submissions_wifi": [2021, 2022]},
+ "primary_comparison": {"key": "raw|SE0_plus_lms_events|LR", "window": "Sep", "tasks": ["within2018", "within2021", "within2022"], "multiplicity": "Holm over the three within-year tests; forward tasks and every other difference are secondary and descriptive (pooled-AP Holm family)"},
+ "metric": "within-degree AP weighted by positives over degrees with at least 10 positives and 10 negatives (primary); pooled AP, AUROC, Brier, calibration, budgets reported; student-clustered bootstrap",
+ "polarity_assumption": "source label A is the dropout class (not stated by the publisher); chosen from the same file, so the check supports it only weakly and a wrong polarity voids Part B",
+ "delay_sensitivity": "NOT TESTABLE: LMS values are monthly aggregates",
+ "window_not_run": "SepOct was built but not evaluated, to bound the compute budget"
+}

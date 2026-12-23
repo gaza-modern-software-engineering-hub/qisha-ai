@@ -1,0 +1,102 @@
+"""Operator actions. These are NOT reachable through HTTP: a tenant credential cannot perform them.
+
+    python -I -B pipeline/l2/service/svc_admin.py migrate|init|register-tenant (--rights sets the data-rights context)|set-clock|create-logins|downgrade|dev-token ...
+The database URL comes from ML_ADMIN_DATABASE_URL (an owner/superuser connection)."""
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import svc_paths  # noqa: E402,F401
+import svc_config  # noqa: E402
+import svc_db as db  # noqa: E402
+
+LOGINS = {"qisha_api_login": ("qisha_app",), "qisha_worker_login": ("qisha_app", "qisha_worker")}
+
+
+def platform(url, settings):
+    from svc_platform import ServicePlatform
+    return ServicePlatform(db.connect(url), settings)
+
+
+def create_logins(url, passwords):
+    """Login users for the API and the worker; members of the restricted roles, never superuser, never BYPASSRLS."""
+    from psycopg import sql
+    with db.connect(url) as conn:
+        for name, roles in LOGINS.items():
+            exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone()
+            verb = "ALTER" if exists else "CREATE"
+            conn.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {}").format(sql.Identifier(name), sql.Literal(passwords[name])))
+            for r in roles:
+                conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(r), sql.Identifier(name)))
+
+
+def register_tenant(url, settings, tenant, rights=None, expires_at=None):
+    p = platform(url, settings)
+    with p.session(tenant):
+        out = p.register_tenant(tenant)
+        if rights:
+            p.set_rights(tenant, rights, expires_at)
+    p.conn.close()
+    return out
+
+
+def set_clock(url, settings, now):
+    p = platform(url, settings)
+    p.set_clock(now)
+    p.conn.close()
+
+
+def dev_token(settings, tenant, subject, roles, seconds=3600):
+    """Development/test only: a signed token for a fictional user. Production settings have no shared secret, so this cannot mint anything there."""
+    import jwt
+    if settings.auth_mode != "dev":
+        raise svc_config.ConfigError("dev tokens exist only with ML_AUTH_MODE=dev")
+    now = int(time.time())
+    return jwt.encode({"iss": settings.issuer, "aud": settings.audience, "sub": subject, settings.tenant_claim: tenant, settings.roles_claim: list(roles), "iat": now, "exp": now + seconds},
+                      settings.dev_secret, algorithm="HS256")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("migrate")
+    sub.add_parser("downgrade")
+    sub.add_parser("init")
+    sub.add_parser("create-logins")
+    r = sub.add_parser("register-tenant")
+    r.add_argument("tenant")
+    r.add_argument("--rights", default=None)
+    r.add_argument("--expires-at", type=float, default=None)
+    c = sub.add_parser("set-clock")
+    c.add_argument("now", type=float)
+    t = sub.add_parser("dev-token")
+    t.add_argument("tenant")
+    t.add_argument("subject")
+    t.add_argument("roles", nargs="+")
+    a = ap.parse_args(argv)
+    if a.cmd == "dev-token":
+        print(dev_token(svc_config.load(), a.tenant, a.subject, a.roles))
+        return 0
+    url = os.environ.get("ML_ADMIN_DATABASE_URL")
+    if not url:
+        raise SystemExit("ML_ADMIN_DATABASE_URL is required")
+    if a.cmd == "migrate":
+        db.migrate(url)
+    elif a.cmd == "downgrade":
+        db.rollback(url)
+    elif a.cmd == "create-logins":
+        create_logins(url, {"qisha_api_login": os.environ["ML_API_DB_PASSWORD"], "qisha_worker_login": os.environ["ML_WORKER_DB_PASSWORD"]})
+    elif a.cmd == "init":
+        platform(url, svc_config.load()).conn.close()  # freezes the policy and creates the platform identity
+    elif a.cmd == "register-tenant":
+        print(json.dumps(register_tenant(url, svc_config.load(), a.tenant, a.rights, a.expires_at)))
+    elif a.cmd == "set-clock":
+        set_clock(url, svc_config.load(), a.now)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

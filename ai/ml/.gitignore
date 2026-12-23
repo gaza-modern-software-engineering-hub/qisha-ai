@@ -1,0 +1,13 @@
+# Held outside this repository (ENGINEERING.md, restricted references). Never commit restored copies.
+/tests/measurement/
+/fixtures/synthetic/measurement/
+/contracts/measurement-contract.md
+/contracts/measurement-rules.tsv
+/contracts/open-measurement-questions.md
+/planning/
+/verification/
+/env/environment-report.json
+/contracts/required-release-files.txt
+/docs/QA_Review_Resolution_v1.22.md
+/docs/evidence/
+/docs/Research_Model_Eligibility_Register.tsv

@@ -1,0 +1,23 @@
+{
+ "data_kind": "SYNTHETIC",
+ "files": [
+  {
+   "path": "data/records.json",
+   "sha256": "ba9095a80a2ec8a6c885c3869080ad52b96a35a64e7fe23678008b41467d5884",
+   "size": 937
+  }
+ ],
+ "instrument_domains": {
+  "skill_post": {
+   "instrument": "INS-1",
+   "max": "100",
+   "min": "0",
+   "unit": "pts"
+  }
+ },
+ "namespace": "SYN",
+ "rights_version": "RV-1",
+ "sha256": "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2",
+ "source_id": "SYN-SRC-1",
+ "version": "v1"
+}

@@ -1,0 +1,9 @@
+{
+ "action": "research_use",
+ "authorizing_party": "SYN-PARTY",
+ "decision": "SYNTHETIC_ONLY",
+ "purpose": "l2_pipeline_test",
+ "rights_version": "RV-1",
+ "source_id": "SYN-SRC-1",
+ "version": "v1"
+}

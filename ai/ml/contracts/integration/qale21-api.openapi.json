@@ -1,0 +1,869 @@
+{
+ "info": {
+  "description": "PROPOSED contract only. Nothing is deployed and the Full-Stack repository is untouched. Additive to ml-api.openapi.json (v1.14.0-PROPOSED); the v1.14 paths are unchanged. Tenant, principal and roles come only from the authenticated credential. A path tenant that differs from it is denied and audited. No cross-tenant learning. No automatic training or activation. Operator actions are not exposed: register_tenant, issue_context, set_clock, set_rights, register_equivalence, register_public_baseline. All examples are SIMULATED synthetic data.",
+  "title": "QISHA ML service - QALE v1.21 institutional adaptive-learning contract (additive)",
+  "version": "1.21.0-PROPOSED"
+ },
+ "openapi": "3.0.3",
+ "paths": {
+  "/v121/tenants/{tenant_id}/config": {
+   "get": {
+    "operationId": "getInstitutionConfig",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "the stored configuration"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "the stored configuration",
+    "x-required-role": "any authenticated role of the tenant"
+   },
+   "put": {
+    "operationId": "configureInstitution",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: domains, objectives, prediction_offset_days. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "domains": {},
+         "objectives": {},
+         "prediction_offset_days": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "the stored configuration (domains, objectives, offset)"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "the stored configuration (domains, objectives, offset)",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/datasets/{dataset_id}/readiness": {
+   "get": {
+    "operationId": "getDatasetReadiness",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "dataset_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "supports_training with explicit reasons"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "supports_training with explicit reasons",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/feature-compatibility": {
+   "get": {
+    "operationId": "getFeatureCompatibility",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "per feature: AVAILABLE/UNAVAILABLE with reasons and semantic signature"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "per feature: AVAILABLE/UNAVAILABLE with reasons and semantic signature",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/lifecycle-events": {
+   "get": {
+    "operationId": "getLifecycleEvents",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "the hash-chained lifecycle log"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "the hash-chained lifecycle log",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/models/{version}": {
+   "get": {
+    "operationId": "getModelVersion",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "version",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "the version record with serving_blockers (empty only for a verified model)"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "the version record with serving_blockers (empty only for a verified model)",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/models/{version}/comparison": {
+   "get": {
+    "operationId": "compareCandidate",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "version",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "criteria, metrics, paired differences against the active model on the same cohort"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "criteria, metrics, paired differences against the active model on the same cohort",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/models/{version}/review": {
+   "post": {
+    "operationId": "reviewModel",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "version",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: decision=APPROVE|REJECT|ACTIVATE|RETIRE|ROLLBACK|REVOKE, note. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "decision": {},
+         "note": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "new state; APPROVE and ACTIVATE need a reviewer other than the requester; every approval in this prototype is SIMULATED"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "new state; APPROVE and ACTIVATE need a reviewer other than the requester; every approval in this prototype is SIMULATED",
+    "x-required-role": "institution_reviewer"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/datasets": {
+   "get": {
+    "operationId": "listDatasets",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "dataset manifests, versions, fingerprints"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "dataset manifests, versions, fingerprints",
+    "x-required-role": "any authenticated role of the tenant"
+   },
+   "post": {
+    "operationId": "buildDataset",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: offset_days?, label_known_at?. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "label_known_at": {},
+         "offset_days": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "dataset manifest (idempotent: UNCHANGED when the fingerprint is the same)"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "dataset manifest (idempotent: UNCHANGED when the fingerprint is the same)",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/model-availability": {
+   "get": {
+    "operationId": "getModelAvailability",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "whether a verified active model may serve"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "whether a verified active model may serve",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/models": {
+   "get": {
+    "operationId": "listModelVersions",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "versions, states, the single active version"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "versions, states, the single active version",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/monitoring": {
+   "get": {
+    "operationId": "getMonitoring",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "distribution findings and performance findings reported separately, plus a recommendation that never acts"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "distribution findings and performance findings reported separately, plus a recommendation that never acts",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/predictions": {
+   "post": {
+    "operationId": "predict",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: learner_id, course_id, as_of. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "as_of": {},
+         "course_id": {},
+         "learner_id": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "deterministic measurements always; a score and a non-causal explanation only from a verified eligible model, otherwise score null with the readiness state"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "deterministic measurements always; a score and a non-causal explanation only from a verified eligible model, otherwise score null with the readiness state",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/readiness": {
+   "get": {
+    "operationId": "getObjectiveReadiness",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "one of the eight readiness states plus reasons; no invented predictions"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "one of the eight readiness states plus reasons; no invented predictions",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/retraining-eligibility": {
+   "get": {
+    "operationId": "getRetrainingEligibility",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "eligible, triggers, reasons and nine checks"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "eligible, triggers, reasons and nine checks",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/objectives/{objective}/training-requests": {
+   "post": {
+    "operationId": "requestTraining",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "objective",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: dataset_ids, strategy, partition, reason, kind, baseline_ids?. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "baseline_ids": {},
+         "dataset_ids": {},
+         "kind": {},
+         "partition": {},
+         "reason": {},
+         "strategy": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "candidate and evaluation decision; never activates; the same request replays idempotently"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "candidate and evaluation decision; never activates; the same request replays idempotently",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/outcomes": {
+   "post": {
+    "operationId": "ingestOutcome",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: entity=outcome_event, record. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "entity": {},
+         "record": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "as ingestRecord; outcomes carry outcome_version and maturity, corrections arrive as new versions"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "as ingestRecord; outcomes carry outcome_version and maturity, corrections arrive as new versions",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/quarantine": {
+   "get": {
+    "operationId": "quarantineSummary",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "counts per entity and reason; never values"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "counts per entity and reason; never values",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  },
+  "/v121/tenants/{tenant_id}/records": {
+   "post": {
+    "operationId": "ingestRecord",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: entity, record. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "entity": {},
+         "record": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "INGESTED | DUPLICATE_IGNORED | CONFLICT_QUARANTINED | INVALID_QUARANTINED (a record naming another tenant is denied)"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "INGESTED | DUPLICATE_IGNORED | CONFLICT_QUARANTINED | INVALID_QUARANTINED (a record naming another tenant is denied)",
+    "x-required-role": "institution_requester"
+   }
+  },
+  "/v121/tenants/{tenant_id}/revocations": {
+   "post": {
+    "operationId": "revokeData",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "description": "fields: scope=learners|sources|datasets, ids, reason. Tenant, principal and roles are NEVER in a body.",
+        "properties": {
+         "ids": {},
+         "reason": {},
+         "scope": {}
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "revoked ids and the model versions revoked by lineage"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "revoked ids and the model versions revoked by lineage",
+    "x-required-role": "institution_reviewer"
+   }
+  },
+  "/v121/tenants/{tenant_id}/training-requests/{request_id}": {
+   "get": {
+    "operationId": "getTrainingStatus",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "tenant_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "request_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "status, failure reason, fingerprints"
+     },
+     "403": {
+      "description": "denied: context not authentic, tenant differs from the credential, or role not permitted (audited)"
+     },
+     "409": {
+      "description": "refused: a gate, a policy or a lifecycle rule blocked the operation (the reason is in the body)"
+     }
+    },
+    "summary": "status, failure reason, fingerprints",
+    "x-required-role": "any authenticated role of the tenant"
+   }
+  }
+ }
+}

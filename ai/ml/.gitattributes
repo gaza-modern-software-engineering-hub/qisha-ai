@@ -1,0 +1,2 @@
+# Keep committed bytes exactly: protocol freezes, fixtures and manifests are pinned by SHA-256.
+* -text

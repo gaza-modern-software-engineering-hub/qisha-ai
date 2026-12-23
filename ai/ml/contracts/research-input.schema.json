@@ -1,0 +1,328 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "$id": "qisha.research-input/0.2-proposed",
+ "title": "Proposed research input contract (ML-030-A; synthetic descriptive use only until G-ML-02/03)",
+ "definitions": {
+  "identity": {
+   "type": "string",
+   "minLength": 1,
+   "pattern": "^\\S(.*\\S)?$"
+  },
+  "sha256": {
+   "type": "string",
+   "pattern": "^[0-9a-f]{64}$"
+  },
+  "SourceRelease": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "source_id",
+    "namespace",
+    "version",
+    "sha256",
+    "files",
+    "data_kind",
+    "rights_version"
+   ],
+   "properties": {
+    "source_id": {
+     "$ref": "#/definitions/identity"
+    },
+    "namespace": {
+     "$ref": "#/definitions/identity"
+    },
+    "version": {
+     "$ref": "#/definitions/identity"
+    },
+    "sha256": {
+     "$ref": "#/definitions/sha256"
+    },
+    "files": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "path",
+       "sha256",
+       "size"
+      ],
+      "properties": {
+       "path": {
+        "type": "string"
+       },
+       "sha256": {
+        "$ref": "#/definitions/sha256"
+       },
+       "size": {
+        "type": "integer",
+        "minimum": 0
+       }
+      }
+     }
+    },
+    "data_kind": {
+     "enum": [
+      "SYNTHETIC",
+      "RESEARCH_AUTHORIZED"
+     ],
+     "description": "SYNTHETIC always; RESEARCH_AUTHORIZED is accepted by the ingestion only together with a verified gate authorization for the stage and the exact release hash (v1.8)"
+    },
+    "rights_version": {
+     "$ref": "#/definitions/identity"
+    },
+    "instrument_domains": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "instrument",
+       "unit",
+       "min",
+       "max"
+      ],
+      "properties": {
+       "instrument": {
+        "$ref": "#/definitions/identity"
+       },
+       "unit": {
+        "$ref": "#/definitions/identity"
+       },
+       "min": {
+        "$ref": "#/definitions/decimal"
+       },
+       "max": {
+        "$ref": "#/definitions/decimal"
+       }
+      }
+     }
+    }
+   }
+  },
+  "RightsReceipt": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "source_id",
+    "version",
+    "purpose",
+    "action",
+    "rights_version",
+    "authorizing_party",
+    "decision"
+   ],
+   "properties": {
+    "source_id": {
+     "$ref": "#/definitions/identity"
+    },
+    "version": {
+     "$ref": "#/definitions/identity"
+    },
+    "purpose": {
+     "$ref": "#/definitions/identity"
+    },
+    "action": {
+     "enum": [
+      "inventory",
+      "quality_review",
+      "redacted_evidence",
+      "research_use"
+     ]
+    },
+    "rights_version": {
+     "$ref": "#/definitions/identity"
+    },
+    "authorizing_party": {
+     "$ref": "#/definitions/identity"
+    },
+    "decision": {
+     "enum": [
+      "HOLD",
+      "METADATA_ONLY",
+      "SYNTHETIC_ONLY",
+      "RESEARCH_AUTHORIZED",
+      "READY_FOR_G_ML_02_EVALUATION"
+     ]
+    }
+   }
+  },
+  "EnrollmentEvent": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "enrollment_key",
+    "event_type",
+    "event_time",
+    "available_time",
+    "source_grain_key"
+   ],
+   "properties": {
+    "enrollment_key": {
+     "$ref": "#/definitions/identity"
+    },
+    "event_type": {
+     "enum": [
+      "registration",
+      "withdrawal",
+      "vle_activity",
+      "vle_opportunity",
+      "assessment_submission"
+     ]
+    },
+    "event_time": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "description": "signed day offset on a proven presentation clock; null = unverified"
+    },
+    "available_time": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "description": "first-visible day on the same clock; null = unverified, never defaulted"
+    },
+    "source_grain_key": {
+     "$ref": "#/definitions/identity"
+    },
+    "value": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 0
+    },
+    "transport_id": {
+     "$ref": "#/definitions/identity"
+    }
+   }
+  },
+  "decimal": {
+   "type": "string",
+   "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
+  },
+  "MeasurementRecord": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "participant_key",
+    "outcome",
+    "occasion",
+    "representation",
+    "value",
+    "unit",
+    "instrument"
+   ],
+   "properties": {
+    "participant_key": {
+     "$ref": "#/definitions/identity"
+    },
+    "outcome": {
+     "$ref": "#/definitions/identity"
+    },
+    "occasion": {
+     "$ref": "#/definitions/identity"
+    },
+    "representation": {
+     "enum": [
+      "wide",
+      "tidy",
+      "long"
+     ]
+    },
+    "value": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/definitions/decimal"
+      }
+     ],
+     "description": "decimal string or null (missing); null is never zero"
+    },
+    "unit": {
+     "$ref": "#/definitions/identity"
+    },
+    "instrument": {
+     "$ref": "#/definitions/identity"
+    },
+    "transport_id": {
+     "$ref": "#/definitions/identity"
+    }
+   }
+  },
+  "Dataset": {
+   "oneOf": [
+    {
+     "$ref": "#/definitions/DatasetEnrollment"
+    },
+    {
+     "$ref": "#/definitions/DatasetMeasurement"
+    }
+   ]
+  },
+  "DatasetEnrollment": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "family",
+    "records"
+   ],
+   "properties": {
+    "family": {
+     "const": "enrollment"
+    },
+    "records": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "$ref": "#/definitions/EnrollmentEvent"
+     }
+    }
+   }
+  },
+  "DatasetMeasurement": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "family",
+    "records"
+   ],
+   "properties": {
+    "family": {
+     "const": "measurement"
+    },
+    "records": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "$ref": "#/definitions/MeasurementRecord"
+     }
+    }
+   }
+  }
+ },
+ "oneOf": [
+  {
+   "$ref": "#/definitions/SourceRelease"
+  },
+  {
+   "$ref": "#/definitions/RightsReceipt"
+  },
+  {
+   "$ref": "#/definitions/EnrollmentEvent"
+  },
+  {
+   "$ref": "#/definitions/MeasurementRecord"
+  },
+  {
+   "$ref": "#/definitions/Dataset"
+  }
+ ],
+ "type": "object",
+ "$comment": "Label/target fields are NOT part of EnrollmentEvent; they live in a separate label table. No tenant, roster or intervention fields (T01 L1). Unknown fields rejected before storage."
+}

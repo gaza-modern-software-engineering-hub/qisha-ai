@@ -1,0 +1,108 @@
+"""The v1.21 platform on PostgreSQL. Domain rules are inherited; this class only adds: the persistent seams, the real-serving guard, deferred denial audit and job hooks."""
+import contextlib
+
+import svc_db as db
+import svc_obs as obs
+import svc_paths  # noqa: F401
+import q21_base as bs
+import q21_platform as pl
+from svc_artifacts import LocalArtifactStore
+from svc_store import DbCanonicalStore, DbLocks, DbStore
+
+SYNTHETIC_BLOCK = "synthetic_evidence_model_not_servable_in_real_mode"
+
+
+class ServicePlatform(pl.Platform):
+    def __init__(self, conn, settings):
+        self.conn, self.settings = conn, settings
+        self.denials = []
+        self.on_event = None
+        store = DbStore(conn, LocalArtifactStore(settings.artifact_root))
+        super().__init__(None, settings.policy, store=store, canon=DbCanonicalStore(conn), locks=DbLocks(conn))
+
+    # -- serving guard ----------------------------------------------------------------------------------------------------------------------------------------------
+    def _gates(self, t, rec, activation=False):
+        why, pipe, el = super()._gates(t, rec, activation)
+        if self.settings.serving_mode != "synthetic_demo" and rec.get("simulated", True):
+            why = sorted(set(why) | {SYNTHETIC_BLOCK})
+        return why, pipe, el
+
+    def readiness(self, ctx, objective_name, tenant_id=None):
+        r = super().readiness(ctx, objective_name, tenant_id)
+        if self.settings.serving_mode != "synthetic_demo" and r.get("state") == "MODEL_ELIGIBLE":
+            r = dict(r, state="MODEL_UNAVAILABLE", reasons=sorted(set(r.get("reasons", [])) | {SYNTHETIC_BLOCK}), model_version=None)
+        return r
+
+    # -- persistence details ----------------------------------------------------------------------------------------------------------------------------------------
+    def _log_prediction(self, t, objective_name, key, score, threshold):
+        """Append-only and lock-free, so that a running training job never blocks a prediction."""
+        self.conn.execute("INSERT INTO qisha_ml.prediction_log (tenant_id, objective, learner_id, course_id, as_of, model_version, score, threshold, tick) "
+                          "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING", (t, objective_name, *key, score, threshold, self.clock()))
+
+    def _logged_predictions(self, t, objective_name):
+        rows = self.conn.execute("SELECT learner_id, course_id, as_of, model_version, score, threshold, tick FROM qisha_ml.prediction_log WHERE tenant_id = %s AND objective = %s ORDER BY seq",
+                                 (t, objective_name)).fetchall()
+        return [list(r) for r in rows]
+
+    def quarantine_summary(self, ctx):
+        self.canon.load_quarantine(self._auth(ctx))
+        return super().quarantine_summary(ctx)
+
+    def _audit_denial(self, tenant, reason, claimed=None):
+        self.denials.append((tenant, reason, claimed))  # written after the operation's transaction has ended, so a rollback cannot erase it
+
+    def flush_denials(self):
+        while self.denials:
+            tenant, reason, claimed = self.denials.pop(0)
+            try:
+                with self._locks.get(tenant):
+                    super()._audit_denial(tenant, reason, claimed)
+            except db.Unavailable:  # never replace the original error with a lock timeout
+                obs.event("denial_audit_deferred_lock_busy", category="audit")
+                self.denials.clear()
+
+    def reset_caches(self):
+        self.canon._records.clear()
+        self.canon._digest.clear()
+        self.canon._seq.clear()
+        self.canon.quarantine.clear()
+        self._vc.clear()
+
+    def _view(self, t):
+        self.canon.sync(t)  # another unit or process may have ingested since this unit last looked
+        return super()._view(t)
+
+    def _event(self, tenant, etype, **f):
+        out = super()._event(tenant, etype, **f)
+        if self.on_event:
+            self.on_event(etype, f)
+        return out
+
+    # -- one authenticated operation --------------------------------------------------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def session(self, tenant, atomic=False):
+        """Scope the connection to the authenticated tenant. atomic=True: tenant lock plus one transaction (everything or nothing)."""
+        db.set_tenant(self.conn, tenant)
+        try:
+            if atomic:
+                with self._locks.get(tenant), self.conn.transaction():
+                    yield self
+            else:
+                yield self
+        except BaseException:
+            self.reset_caches()  # a rollback must not leave rows in memory that the database no longer has
+            raise
+        finally:
+            try:
+                self.flush_denials()
+            finally:
+                if not self.conn.closed:
+                    db.set_tenant(self.conn, "")
+
+    def context(self, tenant, principal, roles):
+        """A platform context for an identity that the token layer has already verified."""
+        db.set_tenant(self.conn, tenant)
+        try:
+            return self.issue_context(tenant, principal, roles)
+        except bs.Refused as err:
+            raise bs.Denied(str(err)) from None

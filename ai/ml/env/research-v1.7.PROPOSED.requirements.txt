@@ -1,0 +1,16 @@
+# PROPOSED, NOT APPROVED, NOT INSTALLED. Target: CPython 3.13, win_amd64 and manylinux x86_64. Only hashes read verbatim (level V) appear.
+# Entries marked INCOMPLETE must not be installed: their hashes were not read verbatim. Use with: pip install --require-hashes --no-deps  (after approval).
+scikit-learn==1.9.1 \
+    --hash=sha256:2070f271e5375dc42c6bb93b461ab1c0aa5841d4009267e0cfd95a39dca94a43 \
+    --hash=sha256:55e79d6e9b0923f1a978179822bd43d7f5543f45e970a00fe861f43486380aba
+joblib==1.6.0 \
+    --hash=sha256:3dbbf9f6e4b592a2357b854608e980fe6390d131d7a82f011a377ef2ebef7aba
+threadpoolctl==3.8.0 \
+    --hash=sha256:f1b49c82704d50f13ffae019c727b0fa4f6791a58f48f06a09c45face1be66da
+numpy==2.5.5 \
+    --hash=sha256:e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68 \
+    --hash=sha256:824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4
+pandas==3.1.2 \
+    --hash=sha256:e76df95f47c5ea3b95267c0b7c155f0ee2837cdeb61d6404a593230ec3a20f3f \
+    --hash=sha256:8b019b0f4875226840cd5ccaed037214f3498f11a28429b62e0d484686ca194f
+# INCOMPLETE (hash/version NOT_READ): scipy==1.18.1  narwhals>=2.0.1  cloudpickle>=3.0  python-dateutil>=2.9.0  six  tzdata

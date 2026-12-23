@@ -1,0 +1,15 @@
+{
+ "data_kind": "SYNTHETIC",
+ "files": [
+  {
+   "path": "data/records.json",
+   "sha256": "5f45713af6679562e453f794bc243c27dbbc6d88eee76244d1ff299d1c00204c",
+   "size": 1173
+  }
+ ],
+ "namespace": "SYN",
+ "rights_version": "RV-1",
+ "sha256": "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2",
+ "source_id": "SYN-SRC-1",
+ "version": "v1"
+}

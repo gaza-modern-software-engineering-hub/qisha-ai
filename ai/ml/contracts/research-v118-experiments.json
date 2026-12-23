@@ -1,0 +1,47 @@
+{
+ "schema": "qisha-research-experiments/1.18",
+ "seed": 20261210,
+ "seasons": ["B", "J"],
+ "cohort": "2013 development presentations, v1.16 learner isolation, label = withdrawal in (day 28, presentation end]",
+ "outer_folds": 5,
+ "inner_folds": 3,
+ "outer_repeats": 1,
+ "reference_variant": "lag0-SUM_ALL_ROWS",
+ "models": {
+  "LR": {"C": [0.1, 1.0, 10.0]},
+  "DT": {"max_depth": [2, 3], "min_samples_leaf": [50]},
+  "RF": {"min_samples_leaf": [50, 100], "n_estimators": [200]},
+  "HGB": {"learning_rate": [0.03, 0.1], "max_leaf_nodes": [7, 15], "max_iter": [100]}
+ },
+ "primary_model": "LR",
+ "experiments": {
+  "E1_historical": ["F0"],
+  "E2_plus_activity": ["F0", "F1"],
+  "E3_plus_temporal": ["F0", "F2"],
+  "E4_plus_assessment": ["F0", "F3"],
+  "E5_plus_missingness": ["F0", "F5"],
+  "E6_plus_clicks": ["F0", "F4"],
+  "E7_combined_eligible": ["F0", "F1", "F2", "F3", "F5"],
+  "E7c_combined_with_clicks": ["F0", "F1", "F2", "F3", "F4", "F5"],
+  "LOGO_without_F1": ["F0", "F2", "F3", "F5"],
+  "LOGO_without_F2": ["F0", "F1", "F3", "F5"],
+  "LOGO_without_F3": ["F0", "F1", "F2", "F5"],
+  "LOGO_without_F5": ["F0", "F1", "F2", "F3"]
+ },
+ "E0": "prevalence of the outer training folds",
+ "E8_early_grades": "NOT_RUN: grade publication time unavailable",
+ "primary_comparison": ["E7_combined_eligible", "E1_historical"],
+ "selection_metric_inner": "average_precision",
+ "alert_budgets": [0.05, 0.1, 0.2, 0.3],
+ "threshold_rule": "maximum F1 on inner out-of-fold predictions of the outer training rows (reported for comparison with v1.16; budgets are the primary alert view)",
+ "bootstrap_resamples": 1000,
+ "sensitivity": {"variants_activity_lag": ["lag7-SUM_ALL_ROWS", "lag14-SUM_ALL_ROWS"], "experiments_lag": ["E1_historical", "E4_plus_assessment", "E7_combined_eligible"],
+                 "variants_duplicates": ["lag0-DROP_EXACT_DUPLICATES", "lag0-MAX_PER_SITE_DAY"], "experiments_duplicates": ["E6_plus_clicks", "E7c_combined_with_clicks"], "models": ["LR", "HGB"]},
+ "transfer": {"experiments": ["E1_historical", "E7_combined_eligible"], "models": ["LR", "HGB"], "designs": ["leave_one_module_out", "train_2013B_test_2013J"]},
+ "research_criteria_for_v119": [
+  "primary model: paired AP difference E7 - E1 has a 95% learner-bootstrap interval above 0 in both seasons",
+  "primary model: mean leave-one-module-out AUROC of E7 is not below that of E1 in either season",
+  "no confirmed leakage defect"
+ ],
+ "never_claimed": "no result of this study is confirmatory or independent; no model is adopted or activated"
+}

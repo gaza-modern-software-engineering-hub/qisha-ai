@@ -1,0 +1,48 @@
+# NOT VERIFIED (no Docker on the build machine). Local development only. Copy env.template to .env and fill it first.
+name: qisha-ml
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: qisha_ml
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d qisha_ml"]
+      interval: 5s
+      retries: 20
+  setup:            # one-off: migrate, create restricted logins, create the platform identity
+    build: {context: .., dockerfile: docker/Dockerfile}
+    depends_on: {db: {condition: service_healthy}}
+    env_file: .env
+    environment:
+      ML_ADMIN_DATABASE_URL: postgresql://postgres@db:5432/qisha_ml
+      ML_DATABASE_URL: postgresql://qisha_api_login@db:5432/qisha_ml
+      PGPASSWORD: ${POSTGRES_PASSWORD}   # libpq: this one-off service connects as the administrator only
+      ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts
+    command: ["sh", "-c", "python pipeline/l2/service/svc_admin.py migrate && python pipeline/l2/service/svc_admin.py create-logins && python pipeline/l2/service/svc_admin.py init"]
+    volumes: [artifacts:/var/lib/qisha/artifacts]
+  api:
+    build: {context: .., dockerfile: docker/Dockerfile}
+    depends_on: {setup: {condition: service_completed_successfully}}
+    env_file: .env
+    environment:
+      ML_DATABASE_URL: postgresql://qisha_api_login@db:5432/qisha_ml
+      PGPASSWORD: ${ML_API_DB_PASSWORD}
+      ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: [artifacts:/var/lib/qisha/artifacts]
+  worker:
+    build: {context: .., dockerfile: docker/Dockerfile}
+    depends_on: {setup: {condition: service_completed_successfully}}
+    env_file: .env
+    environment:
+      ML_DATABASE_URL: postgresql://qisha_worker_login@db:5432/qisha_ml
+      PGPASSWORD: ${ML_WORKER_DB_PASSWORD}
+      ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts
+    command: ["python", "pipeline/l2/service/svc_jobs.py"]
+    healthcheck: {disable: true}
+    volumes: [artifacts:/var/lib/qisha/artifacts]
+volumes:
+  pgdata:
+  artifacts:
