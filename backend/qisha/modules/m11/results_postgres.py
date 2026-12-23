@@ -13,8 +13,15 @@ class PersistedResultSource:
             raise ValueError("application_transaction_required")
         self._open = open_application
 
+    @staticmethod
+    def current_in_transaction(sql, session_proof, request):
+        """Keep source locks through the caller-owned release-ledger transaction."""
+        rows=read_postgres_aggregate_inputs(sql,session_proof,[request])
+        result=verify_persisted_result(request,rows)
+        return result,rows[0]
+
     def current(self, session_proof, *, scope, run_id):
-        request = dict(scope, run_id=run_id)
+        request=dict(scope,run_id=run_id)
         with self._open(session_proof) as sql:
-            rows = read_postgres_aggregate_inputs(sql, session_proof, [request])
-            return verify_persisted_result(request, rows)
+            result,_=self.current_in_transaction(sql,session_proof,request)
+            return result

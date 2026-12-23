@@ -404,3 +404,17 @@ def create_postgres_aggregate_app(*,open_application,session_policy):
     """Mount API-M-08 using canonical session, source and receipt persistence."""
     from qisha.modules.m11.ports import create_postgres_aggregate_app as create
     return create(open_application=open_application,session_policy=session_policy)
+
+
+def create_metrics_profile(*,service,resolve_principal,permit,proof_key,disclosure_proof):
+    """Preserve the original PR46 adapter contract for existing bounded clients."""
+    if service is None or not all(callable(value) for value in (resolve_principal,permit,disclosure_proof)) or not proof_key:
+        raise ValueError("metrics_bindings_required")
+    try:
+        if isinstance(proof_key,str):proof_key.encode("utf-8")
+        elif not isinstance(proof_key,bytes):raise ValueError
+    except (UnicodeError,ValueError):
+        raise ValueError("metrics_bindings_required") from None
+    from qisha.modules.m06.ports import create_metrics_app
+    return create_metrics_app(service,resolve_principal=resolve_principal,permit=permit,
+                              proof_key=proof_key,disclosure_proof=disclosure_proof)
