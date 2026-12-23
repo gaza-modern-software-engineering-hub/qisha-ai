@@ -269,3 +269,17 @@ describe('Authentication boundary', () => {
     expect(screen.queryByText(/dev preview/i)).not.toBeInTheDocument();
   });
 });
+
+it('keeps server pending MFA separate from success and clears the submitted password', async () => {
+  const success = vi.fn();
+  renderLogin(async () => 'mfa_pending', success);
+  const user = userEvent.setup();
+  await user.type(idField(), IDENT);
+  await user.type(pwField(), SECRET);
+  await user.click(submit());
+  expect(
+    await screen.findByText('Additional verification is required. Sign-in is not complete.'),
+  ).toBeVisible();
+  expect(success).not.toHaveBeenCalled();
+  expect(pwField()).toHaveValue('');
+});

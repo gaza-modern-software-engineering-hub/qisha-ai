@@ -210,3 +210,10 @@ Prediction target, model/NLP specification and validation, explanation method, i
 - Not implemented by design: real PDF export or printing, backend generation, persistence, authorization, sharing, certificates, verification codes, QR. Nothing is generated or downloaded.
 - Data is the shared synthetic dataset; the sample entries in `fixtures/samples.ts` are labelled illustrative. Strings of the `reports` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
 - Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend contracts, export requirements, authorization and known limitations are documented in the Phase 11 review package (`PHASE11_*.md`), as `docs/` is local-only by repository policy.
+
+
+## Canonical M01 adapter candidate
+
+The isolated login adapter uses the existing same-origin M01 CSRF and cookie-session endpoints. Product sign-in verifies `GET /api/v1/session` is active before invoking success. A server `mfa_pending` response displays a localized pending-verification status, clears the submitted password, and never invokes success. Session tokens, credentials and role authority are not persisted in browser storage. The transport also supports logout with a fresh current-session CSRF token.
+
+MFA completion remains incomplete: the current server response supplies neither an approved factor selection nor a WebAuthn challenge, while its verification endpoint requires a configured `factor_type` and assertion. The frontend does not infer this institutional configuration. Protected application navigation and full sign-in acceptance remain pending; development previews and the contributor draft remain unchanged.

@@ -33,6 +33,7 @@
     "identifierRequired": "Enter your institutional identifier.",
     "requiredNote": "* Required fields",
     "passwordRequired": "Enter your password.",
+    "mfaPending": "Additional verification is required. Sign-in is not complete.",
     "failure": "We couldn’t sign you in. Check your details and try again.",
     "rememberMe": "Remember this device",
     "help": "Need help?",

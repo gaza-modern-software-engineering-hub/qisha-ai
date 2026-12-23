@@ -29,6 +29,11 @@ export function LoginForm({ authenticate, onSuccess }: LoginFormProps) {
 
   return (
     <form className={styles.form} noValidate onSubmit={onSubmit} aria-busy={busy}>
+      {status === 'mfa_pending' && (
+        <div className={styles.alert} role="status">
+          {t('login.mfaPending')}
+        </div>
+      )}
       {status === 'failed' && (
         <div className={styles.alert} role="alert">
           <AlertIcon />

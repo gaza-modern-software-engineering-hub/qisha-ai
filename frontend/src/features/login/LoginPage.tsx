@@ -4,7 +4,7 @@ import { AppearanceMenu } from '../../appearance/AppearanceMenu';
 import type { Locale } from '../../i18n/i18n';
 import { useLocale } from '../../i18n/useLocale';
 import { AnalyticsDeck } from './AnalyticsDeck';
-import { unavailableAuthenticator } from './authenticator';
+import { canonicalAuthenticator } from './authenticator';
 import { LanguageSwitch } from './LanguageSwitch';
 import styles from './LoginPage.module.css';
 import { SignInPanel } from './SignInPanel';
@@ -20,7 +20,7 @@ export interface LoginPageProps {
   onSuccess?: () => void;
 }
 
-export default function LoginPage({ authenticate = unavailableAuthenticator, onSuccess }: LoginPageProps) {
+export default function LoginPage({ authenticate = canonicalAuthenticator, onSuccess }: LoginPageProps) {
   const { t } = useTranslation();
   const { locale, setLocale } = useLocale();
   const reducedMotion = useReducedMotion();

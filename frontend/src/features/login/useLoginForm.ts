@@ -48,7 +48,12 @@ export function useLoginForm(authenticate: Authenticator, onSuccess?: () => void
       inFlight.current = true;
       setStatus('submitting');
       try {
-        await authenticate({ identifier, password });
+        const result = await authenticate({ identifier, password });
+        if (result === 'mfa_pending') {
+          if (mounted.current) setStatus('mfa_pending');
+          if (passwordRef.current) passwordRef.current.value = '';
+          return;
+        }
         if (mounted.current) {
           setStatus('succeeded');
           onSuccess?.();
