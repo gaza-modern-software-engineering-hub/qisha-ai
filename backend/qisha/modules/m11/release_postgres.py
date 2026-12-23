@@ -24,7 +24,7 @@ def _call(sql, statement, *values):
         return cursor.execute(statement, values).fetchone()[0]
 
 
-def _context(request, result, row, decision):
+def _context(request, row, period):
     destination, batch = row[5], str(row[6])
     versions = {"roster_version_id": request["roster_version_id"],
                 "post_occurrence_id": destination["validation"]["occurrences"]["post"]}
@@ -33,10 +33,9 @@ def _context(request, result, row, decision):
             versions[name] = destination["versions"][kind]["id"]
     return {
         "run_ref": request["run_id"], "version_set": versions,
-        "period": {"starts_at": decision["period_start"] + "T00:00:00Z",
-                   "ends_at": decision["period_end"] + "T00:00:00Z"},
-        "source_refs": [{"kind": "approved_import_batch", "ref": batch}],
-        "result_status": result["status"]}
+        "period": {"starts_at": period["period_start"] + "T00:00:00Z",
+                   "ends_at": period["period_end"] + "T00:00:00Z"},
+        "source_refs": [{"kind": "approved_import_batch", "ref": batch}]}
 
 
 class ResultReleaseService:
@@ -45,46 +44,69 @@ class ResultReleaseService:
             raise ValueError("application_transaction_required")
         self._open = open_application
 
-    def metrics(self, session_proof, run_id, *, language="en"):
-        """API-M-04 MetricSet."""
-        release = self._evaluate(session_proof, run_id, language)
+    def metrics(self, session_proof, run_id):
+        """API-M-04 MetricSet: the only read that records a release."""
+        release = self._transaction(session_proof, run_id, self._release)
         if release is None:
             return {"state": "withheld"}
-        request, context, projection = release
+        context, projection = release
         return {"state": "available", "temporal_status": "current",
                 "context": context, "denominators": projection["denominators"],
                 "metrics": projection["metrics"]}
 
-    def run(self, session_proof, run_id, *, language="en"):
-        """API-M-03 CalculationRun; exclusion cells stay omitted."""
-        release = self._evaluate(session_proof, run_id, language)
-        if release is None:
-            return {"state": "withheld"}
-        return self._detail(*release[:2])
+    def run(self, session_proof, run_id):
+        """API-M-03 CalculationRun: no counts, values or result status."""
+        return self._transaction(session_proof, run_id, self._detail)
 
-    def runs(self, session_proof, *, limit=50, after=None, language="en"):
-        """API-M-02: only runs that released something are listed."""
+    def runs(self, session_proof, *, limit=50, after=None, temporal_status=None):
+        """API-M-02: current runs of the caller's scopes."""
         with self._open(session_proof) as sql:
             candidates = _call(sql, "SELECT app.m11_list_runs(%s,%s,%s)",
                                session_proof, after, limit + 1)
         if candidates is None:
             raise PermissionError("result_unauthenticated")
-        more = len(candidates) > limit
+        if temporal_status not in (None, "current"):
+            candidates = []
         data = []
         for identifier in candidates[:limit]:
             try:
-                release = self._evaluate(session_proof, str(identifier), language)
-            except PermissionError:
-                continue
-            if release is not None:
-                data.append(self._detail(*release[:2]))
+                data.append(self.run(session_proof, str(identifier)))
+            except PermissionError as error:
+                if str(error) != "result_unavailable":
+                    raise
+        more = len(candidates) > limit
         return {"data": data, "page": {
             "has_more": more,
             "next_cursor": str(candidates[limit - 1]) if more else None}}
 
+    def _transaction(self, session_proof, run_id, read):
+        try:
+            run_id = str(UUID(run_id))
+        except (ValueError, TypeError, AttributeError):
+            # Still resolved, so that the refusal is audited like any other.
+            run_id = str(UUID(int=0))
+        refusal, outcome = "result_unavailable", None
+        # A denial audit must commit, so refusals are raised after the block.
+        with self._open(session_proof) as sql:
+            resolved = _call(sql, "SELECT app.m11_resolve_run(%s,%s)", session_proof, run_id)
+            if resolved is not None and resolved.get("session") is False:
+                refusal = "result_unauthenticated"
+            elif resolved is not None:
+                found, outcome = read(sql, session_proof, resolved)
+                if found:
+                    refusal = None
+        if refusal:
+            raise PermissionError(refusal)
+        return outcome
+
     @staticmethod
-    def _detail(request, context):
-        return {
+    def _detail(sql, proof, resolved):
+        request = resolved["request"]
+        found = PersistedResultSource.current_in_transaction(sql, proof, request)
+        if found is None:
+            return False, None
+        context = _context(request, found[1], resolved)
+        return True, {
             "state": "available", "id": context["run_ref"],
             "kind": ("cohort_skill" if "map_version_id" in context["version_set"]
                      else "cohort_indicator"),
@@ -93,38 +115,24 @@ class ResultReleaseService:
                       for key in ("program_id", "cohort_id", "group_id")},
             "context": context}
 
-    def _evaluate(self, session_proof, run_id, language):
-        """(request, context, projection), None when withheld; else refused."""
-        with self._open(session_proof) as sql:
-            outcome = self._release(sql, session_proof, run_id, language)
-        if outcome is False:
-            raise PermissionError("result_unavailable")
-        return outcome
-
-    def _release(self, sql, proof, run_id, language):
-        try:
-            run_id = str(UUID(run_id))
-        except (ValueError, TypeError, AttributeError):
-            # Still resolved, so that the refusal is audited like any other.
-            run_id = str(UUID(int=0))
-        request = _call(sql, "SELECT app.m11_resolve_run(%s,%s)", proof, run_id)
-        if request is None:
-            return False
+    @staticmethod
+    def _release(sql, proof, resolved):
+        request = resolved["request"]
         # History is locked before the source so tenant releases are ordered.
         _call(sql, "SELECT app.m11_lock_release_history(%s)", proof)
         found = PersistedResultSource.current_in_transaction(sql, proof, request)
         if found is None:
-            return False
+            return False, None
         result, row = found
         try:
             candidate = member_evidence(request, row)
         except Exception as error:
             _log.error("release_evidence_fault type=%s", type(error).__name__)
-            return None
+            return True, None
         decision = _call(sql, "SELECT app.m11_record_release(%s,%s::jsonb,%s::jsonb)",
                          proof, json.dumps(request), json.dumps(candidate))
-        projection = release_projection(
-            result, decision["released"], decision["statistics"], language=language)
+        projection = release_projection(result, decision["released"], decision["statistics"])
         if projection["state"] != "available":
-            return None
-        return request, _context(request, result, row, decision), projection
+            return True, None
+        context = dict(_context(request, row, resolved), result_status=result["status"])
+        return True, (context, projection)

@@ -40,10 +40,10 @@ def member_evidence(request, row):
     return derive(request, row)
 
 
-def release_projection(result, released, statistics, *, language="en"):
+def release_projection(result, released, statistics):
     """Closed payload for exactly the cells and statistics the ledger released."""
     from .release_evidence import release_projection as project
-    return project(result, released, statistics, language=language)
+    return project(result, released, statistics)
 
 
 def create_metrics_app(service, **bindings):

@@ -35,7 +35,7 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         self.fixture.setUp()
         self.tenant = self.fixture.tenant
 
-    def release(self, E, K=None, V=None, A=None, *, key="group-1", delta=None):
+    def release(self, E, K=None, V=None, A=None, *, key="group-1", delta=None, measure="m1"):
         K = E if K is None else K
         V = E if V is None else V
         A = [] if A is None else A
@@ -45,8 +45,8 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                          "gap": {person: "g" for person in V}}
         with self.fixture.connect() as db:
             return db.execute(
-                "SELECT m11_private.apply_release(%s,%s,%s::jsonb,%s::jsonb,'basis','manifest',%s)",
-                (self.tenant, key, json.dumps(cells), json.dumps(contributions),
+                "SELECT m11_private.apply_release(%s,%s,%s,%s::jsonb,%s::jsonb,'basis','manifest',%s)",
+                (self.tenant, key + "/" + measure, measure, json.dumps(cells), json.dumps(contributions),
                  uuid4())).fetchone()[0]
 
     def cells(self, *args, **kwargs):
@@ -113,6 +113,32 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         self.assertEqual(self.cells(people(1, 12), A=people(1, 4)), "EKV")
         self.assertNotIn("A", self.release(people(1, 12), A=people(1, 6))["released"])
 
+    def test_withheld_outcome_never_blocks_the_population_of_a_later_run(self):
+        # Otherwise a fully withheld second run would reveal that everyone attained.
+        changed = {person: "other" for person in people(1, 12)}
+        for attained, group in ((12, "group-1"), (4, "group-2")):
+            members = people(1, 12) if group == "group-1" else people(21, 32)
+            with self.subTest(attained=attained):
+                self.release(members, A=members[:attained], key=group)
+                later = self.release(members, A=[], key=group,
+                                     delta={person: "other" for person in members})
+                self.assertEqual(sorted(later["released"]), ["E", "K", "V"])
+
+    def test_suppression_does_not_cross_measures(self):
+        self.assertEqual(self.cells(people(1, 12), A=people(1, 12)), "EKV")
+        second = self.release(people(1, 12), A=people(1, 6), measure="m2",
+                              delta={person: "other" for person in people(1, 12)})
+        self.assertEqual(sorted(second["released"]), ["A", "E", "K", "V"])
+        self.assertIn("delta", second["statistics"])
+
+    def test_raw_run_does_not_suppress_the_scored_measure(self):
+        self.assertEqual(self.cells(people(1, 12), V=[], measure="raw"), "EK")
+        self.assertEqual(self.cells(people(1, 12), A=people(1, 6), measure="scored"), "AEKV")
+
+    def test_population_differencing_is_held_across_measures(self):
+        self.assertEqual(self.cells(people(1, 10)), "EKV")
+        self.assertEqual(self.release(people(1, 11), measure="m2")["released"], [])
+
     def test_incomplete_history_withholds_and_cannot_be_reopened(self):
         import psycopg
         with self.fixture.connect() as db:
@@ -135,7 +161,7 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                     db.execute(statement)
         for statement in ("SELECT * FROM gov.released_cell_ledger",
                           "SELECT * FROM m11_private.release_history",
-                          "SELECT m11_private.apply_release(NULL,'k','{}','{}','b','m',NULL)"):
+                          "SELECT m11_private.apply_release(NULL,'k','m','{}','{}','b','m',NULL)"):
             with self.subTest(statement), self.fixture.connect("qisha_app") as db:
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     db.execute(statement)
@@ -174,8 +200,9 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
             self.assertEqual(payload["metrics"]["attainment_pct"], {"state": "withheld"})
             self.assertEqual(payload["metrics"]["mean_post_pct"], {"state": "withheld"})
             self.assertEqual(Fraction(payload["metrics"]["improvement_pp"]["exact"]), -10)
-            self.assertEqual(payload["metrics"]["missing_or_insufficient"]["exact"], "0")
-            self.assertEqual(payload["metrics"]["missing_or_insufficient"]["unit"], "count")
+            self.assertEqual(payload["metrics"]["missing_or_insufficient"], {"state": "withheld"})
+            self.assertEqual(set(payload["metrics"]["improvement_pp"]),
+                             {"state", "exact", "unit", "display"})
             again = service.metrics(proof, requests[1]["run_id"])
             self.assertEqual(again, payload)
             self.assertEqual(self._releases(client), 1)
@@ -226,14 +253,19 @@ class ResultRoutePostgresTests(unittest.TestCase):
             from qisha.composition import create_app, create_postgres_results_app
             sessions = SimpleNamespace(policy=client.session_policy)
             app = create_app(sessions=sessions, results_app=create_postgres_results_app(
-                open_application=application, session_policy=client.session_policy))
+                open_application=application, session_policy=client.session_policy),
+                allowed_origins=client.session_policy.allowed_origins)
 
-            def call(path, *, method="GET", query="", cookie=True, language="en"):
+            def call(path, *, method="GET", query="", cookie=True, language="en", session=None,
+                     origin=None):
                 captured = {}
+                extra = {"HTTP_ORIGIN": origin} if origin else {}
                 environ = {"REQUEST_METHOD": method, "PATH_INFO": "/api/v1/calculation-runs" + path,
-                           "QUERY_STRING": query, "HTTP_ACCEPT_LANGUAGE": language}
+                           "QUERY_STRING": query, "HTTP_ACCEPT_LANGUAGE": language, **extra}
                 if cookie:
-                    environ["HTTP_COOKIE"] = "__Host-qisha_session=" + me.identifier
+                    known = me.identifier
+                    environ["HTTP_COOKIE"] = "__Host-qisha_session=" + (
+                        known[::-1] if session else known)
                 body = b"".join(app(environ, lambda status, headers: captured.update(
                     status=int(status[:3]), headers={k.lower(): v for k, v in headers})))
                 return captured["status"], captured["headers"], json.loads(body)
@@ -266,31 +298,52 @@ class ResultRoutePostgresTests(unittest.TestCase):
                                  set(body["context"]["version_set"]))
             self.assertEqual(body["denominators"]["E"], {"n": 6, "state": "available"})
             self.assertEqual(body["denominators"]["A"], {"state": "withheld"})
-            self.assertEqual(body["metrics"]["evidence_coverage_pct"]["display_text"],
-                             "\u0661\u0660\u0660\u066b\u0660\u0660\u066a")
+            released = self._releases(client)
             status, _, detail = call("/" + run)
             self.assertEqual(status, 200, detail)
             self.assertEqual((detail["state"], detail["id"], detail["temporal_status"]),
                              ("available", run, "current"))
             self.assertEqual(detail["scope"]["group_id"], requests[1]["group_id"])
             self.assertNotIn("exclusions", detail)
+            self.assertNotIn("result_status", detail["context"])
+            self.assertEqual(self._releases(client), released)
             status, _, small = call("/%s/metrics" % requests[0]["run_id"])
             self.assertEqual((status, small), (200, {"state": "withheld"}))
 
         self._with_app(check)
 
-    def test_list_shows_only_released_runs_of_the_callers_scope(self):
+    def test_list_pages_authorized_runs_without_consuming_releases(self):
         def check(client, call, requests):
-            status, _, body = call("")
+            both = sorted(item["run_id"] for item in requests)
+            status, _, body = call("", query="temporal_status=current&limit=200")
             self.assertEqual(status, 200, body)
-            self.assertEqual([item["id"] for item in body["data"]], [requests[1]["run_id"]])
+            self.assertEqual([item["id"] for item in body["data"]], both)
             self.assertEqual(body["page"], {"has_more": False, "next_cursor": None})
+            self.assertTrue(all("result_status" not in item["context"] for item in body["data"]))
+            first = call("", query="limit=1")[2]
+            self.assertEqual(first["page"], {"has_more": True, "next_cursor": both[0]})
+            second = call("", query="limit=1&cursor=" + both[0])[2]
+            self.assertEqual([item["id"] for item in second["data"]], both[1:])
+            self.assertEqual(call("", query="temporal_status=stale")[2]["data"], [])
+            self.assertEqual(self._releases(client), 0)
             with client.fixture.connect() as db:
                 db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),"
                            "revocation_reason='synthetic_scope_revoked' WHERE tenant_id=%s "
                            "AND user_id=%s AND group_id=%s AND duty='me'",
                            (client.tenant_id, client.identities["me"].user_id, requests[1]["group_id"]))
-            self.assertEqual(call("")[2]["data"], [])
+            self.assertEqual([item["id"] for item in call("")[2]["data"]], [requests[0]["run_id"]])
+
+        self._with_app(check)
+
+    def test_unknown_session_is_unauthenticated_on_every_read(self):
+        def check(client, call, requests):
+            run = requests[1]["run_id"]
+            for path in ("", "/" + run, "/%s/metrics" % run):
+                with self.subTest(path=path):
+                    status, headers, body = call(path, session="unknown")
+                    self.assertEqual((status, body["code"]), (401, "unauthenticated"))
+                    self.assertEqual(body["request_id"], headers["x-request-id"])
+            self.assertEqual(self._releases(client), 0)
 
         self._with_app(check)
 
@@ -307,6 +360,7 @@ class ResultRoutePostgresTests(unittest.TestCase):
                            "VALUES(%s,%s,'stale')", (client.tenant_id, run))
             stale = call("/%s/metrics" % run)
             self.assertEqual((unknown[0], stale[0]), (404, 404))
+            self.assertNotEqual(unknown[2].pop("request_id"), stale[2].pop("request_id"))
             self.assertEqual(unknown[2], stale[2])
             self.assertEqual(self._releases(client), 0)
 
@@ -338,3 +392,25 @@ class ResultRoutePostgresTests(unittest.TestCase):
             self.assertEqual(self._releases(client), 1)
 
         self._with_app(check)
+
+    def test_cross_origin_reads_carry_the_application_headers(self):
+        def check(client, call, requests):
+            origin = next(iter(client.session_policy.allowed_origins))
+            status, headers, _ = call("", origin=origin)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["access-control-allow-origin"], origin)
+            self.assertEqual(headers["access-control-allow-credentials"], "true")
+            self.assertTrue(headers["x-request-id"])
+
+        self._with_app(check)
+
+
+class ReleaseProjectionTests(unittest.TestCase):
+    def project(self, E, V):
+        from qisha.modules.m06.ports import release_projection
+        result = {"E": E, "K": V, "V": V, "A": 0, "missing_or_insufficient": E - V}
+        return release_projection(result, ["E", "K", "V"], [])["metrics"]["missing_or_insufficient"]
+
+    def test_missing_count_needs_the_floor(self):
+        self.assertEqual(self.project(12, 7), {"state": "available", "n": 5})
+        self.assertEqual(self.project(12, 12), {"state": "withheld"})

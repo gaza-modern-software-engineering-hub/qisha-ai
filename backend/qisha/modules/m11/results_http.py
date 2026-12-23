@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import secrets
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -35,23 +36,24 @@ def _language(environ):
 
 
 def _page(query):
-    if not set(query) <= {"limit", "cursor"} or any(len(v) != 1 for v in query.values()):
+    if not set(query) <= {"limit", "cursor", "temporal_status"} or any(len(v) != 1 for v in query.values()):
         raise _Refused(422, "validation_failed")
     try:
         limit = int(query.get("limit", ["50"])[0])
         cursor = query.get("cursor", [None])[0]
         cursor = None if cursor is None else str(UUID(cursor))
+        state = query.get("temporal_status", [None])[0]
     except ValueError:
         raise _Refused(422, "validation_failed") from None
-    if not 1 <= limit <= 100:
+    if not 1 <= limit <= 200 or state not in (None, "current", "stale", "superseded"):
         raise _Refused(422, "validation_failed")
-    return limit, cursor
+    return limit, cursor, state
 
 
 def create_results_app(*, open_application, session_policy):
     service = ResultReleaseService(open_application=open_application)
 
-    def dispatch(environ, language):
+    def dispatch(environ):
         match = _PATH.match(environ.get("PATH_INFO", ""))
         if not match:
             raise _Refused(404, "not_found")
@@ -65,18 +67,19 @@ def create_results_app(*, open_application, session_policy):
         query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
         run_id, metrics = match.groups()
         if run_id is None:
-            limit, cursor = _page(query)
-            return service.runs(proof, limit=limit, after=cursor, language=language)
+            limit, cursor, state = _page(query)
+            return service.runs(proof, limit=limit, after=cursor, temporal_status=state)
         if query:
             raise _Refused(422, "validation_failed")
         read = service.metrics if metrics else service.run
-        return read(proof, run_id, language=language)
+        return read(proof, run_id)
 
     def app(environ, start_response):
         language = _language(environ)
+        request_id = environ.get("qisha.request_id") or secrets.token_hex(16)
         status = 200
         try:
-            payload = dispatch(environ, language)
+            payload = dispatch(environ)
         except _Refused as refused:
             status, payload = refused.status, {"code": refused.code}
         except PermissionError as error:
@@ -87,14 +90,15 @@ def create_results_app(*, open_application, session_policy):
             _log.error("results_request_failed type=%s", type(error).__name__)
             status, payload = 503, {"code": "unavailable"}
         if status != 200:
-            payload.update(type="about:blank", status=status,
+            payload.update(type="about:blank", status=status, request_id=request_id,
                            title=_TITLES[payload["code"]][language == "ar"])
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         start_response(_STATUS[status], [
             ("Content-Type", ("application/json" if status == 200
                               else "application/problem+json") + "; charset=utf-8"),
             ("Cache-Control", "no-store"), ("Content-Language", language),
-            ("Vary", "Accept-Language"), ("Content-Length", str(len(data)))])
+            ("Vary", "Accept-Language"), ("Content-Length", str(len(data))),
+            ("X-Request-Id", request_id)])
         return [data]
 
     return app

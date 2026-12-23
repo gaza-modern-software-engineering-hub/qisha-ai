@@ -14,7 +14,7 @@ CREATE TABLE m11_private.release_history (
 );
 CREATE TABLE gov.released_cell_ledger (
  tenant_id uuid NOT NULL REFERENCES m11_private.release_history(tenant_id),
- release_id uuid NOT NULL, cell_key text NOT NULL,
+ release_id uuid NOT NULL, cell_key text NOT NULL, measure_key text NOT NULL,
  cell_name text NOT NULL CHECK (cell_name IN ('E','K','V','A')),
  state text NOT NULL CHECK (state IN ('released','withheld')),
  k_applied integer NOT NULL CHECK (k_applied >= 5),
@@ -96,8 +96,9 @@ REVOKE ALL ON FUNCTION m11_private.open_history() FROM PUBLIC;
 -- The single suppression decision. cells maps E/K/V/A to sorted member tokens;
 -- contributions maps delta/post/gap to {member token: contribution token}.
 -- Rule: across every released population, each set of persons that can be told
--- apart has at least k members.
-CREATE FUNCTION m11_private.apply_release(t uuid, p_cell_key text, p_cells jsonb,
+-- apart has at least k members. Withheld cells and earlier values persist only
+-- within one measure; the set rule above applies across all of them.
+CREATE FUNCTION m11_private.apply_release(t uuid, p_cell_key text, p_measure text, p_cells jsonb,
   p_contributions jsonb, p_basis text, p_manifest text, p_run uuid)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE history record; k integer; fp text; prior uuid; new_release uuid;
@@ -136,10 +137,12 @@ BEGIN
   IF name = 'A' THEN ok := ok AND 'V' = ANY(released) AND jsonb_array_length(p_cells->'V') - size >= k; END IF;
   -- Suppression persists for an equivalent identity, under this key or for the same persons.
   ok := ok AND NOT EXISTS (SELECT 1 FROM gov.released_cell_ledger l
-    WHERE l.tenant_id = t AND l.cell_key = p_cell_key AND l.cell_name = name AND l.state = 'withheld');
+    WHERE l.tenant_id = t AND l.cell_key = p_cell_key AND l.cell_name = name AND l.state = 'withheld'
+      AND EXISTS (SELECT 1 FROM m11_private.release_member m
+                   WHERE (m.tenant_id,m.release_id,m.cell_name)=(l.tenant_id,l.release_id,l.cell_name)));
   ok := ok AND NOT EXISTS (
     SELECT 1 FROM gov.released_cell_ledger l JOIN m11_private.release_member m USING (tenant_id,release_id,cell_name)
-     WHERE l.tenant_id = t AND l.state = 'withheld'
+     WHERE l.tenant_id = t AND l.state = 'withheld' AND l.cell_name = name AND l.measure_key = p_measure
      GROUP BY l.release_id, l.cell_name
     HAVING array_agg(m.member_token ORDER BY m.member_token COLLATE "C")
          = ARRAY(SELECT v FROM jsonb_array_elements_text(p_cells->name) v ORDER BY v COLLATE "C"));
@@ -165,15 +168,17 @@ BEGIN
   ok := ok AND NOT EXISTS (
     SELECT 1 FROM m11_private.release_contribution c
       JOIN jsonb_each_text(p_contributions->name) n ON n.key = c.member_token
-     WHERE c.tenant_id = t AND c.kind = name AND c.contribution_token <> n.value);
+     WHERE c.tenant_id = t AND c.kind = name AND c.contribution_token <> n.value
+       AND EXISTS (SELECT 1 FROM gov.released_cell_ledger l WHERE l.tenant_id = t
+                    AND l.release_id = c.release_id AND l.measure_key = p_measure));
   IF ok THEN stats := stats || name; END IF;
  END LOOP;
 
  new_release := gen_random_uuid();
  UPDATE m11_private.release_history h SET epoch = h.epoch + 1 WHERE h.tenant_id = t;
- INSERT INTO gov.released_cell_ledger(tenant_id,release_id,cell_key,cell_name,state,k_applied,
+ INSERT INTO gov.released_cell_ledger(tenant_id,release_id,cell_key,measure_key,cell_name,state,k_applied,
    history_epoch,run_id,manifest_sha256,fingerprint)
- SELECT t,new_release,p_cell_key,n,CASE WHEN n = ANY(released) THEN 'released' ELSE 'withheld' END,
+ SELECT t,new_release,p_cell_key,p_measure,n,CASE WHEN n = ANY(released) THEN 'released' ELSE 'withheld' END,
    k,history.epoch+1,p_run,p_manifest,fp FROM unnest(ARRAY['E','K','V','A']) n;
  INSERT INTO m11_private.release_member
  SELECT t,new_release,c.key,v FROM jsonb_each(p_cells) c, jsonb_array_elements_text(c.value) v;
@@ -182,16 +187,16 @@ BEGIN
  RETURN jsonb_build_object('replay',false,'release_id',new_release,
    'released',to_jsonb(released),'statistics',to_jsonb(stats));
 END $$;
-REVOKE ALL ON FUNCTION m11_private.apply_release(uuid,text,jsonb,jsonb,text,text,uuid) FROM PUBLIC, qisha_app;
+REVOKE ALL ON FUNCTION m11_private.apply_release(uuid,text,text,jsonb,jsonb,text,text,uuid) FROM PUBLIC, qisha_app;
 
 -- Resolves a run id to its exact authorized scope; unknown and foreign look alike.
 CREATE FUNCTION app.m11_resolve_run(proof text, p_run uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE actor record; request jsonb;
+DECLARE actor record; request jsonb; dates daterange;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
  SELECT * INTO actor FROM app.lock_int001_session(proof);
- IF NOT FOUND THEN RETURN NULL; END IF;
+ IF NOT FOUND THEN RETURN jsonb_build_object('session',false); END IF;
  BEGIN
   SELECT jsonb_build_object('tenant_id',r.tenant_id,'program_id',r.program_id,'cohort_id',r.cohort_id,
      'group_id',r.group_id,'roster_version_id',r.roster_version_id,'run_id',r.id) INTO request
@@ -206,7 +211,10 @@ BEGIN
       'qisha-access-matrix-1.0.0');
   RETURN NULL;
  END;
- RETURN request;
+ SELECT c.period INTO dates FROM core.cohort c
+  WHERE c.tenant_id=actor.tenant_id AND c.id=(request->>'cohort_id')::uuid;
+ RETURN jsonb_build_object('request',request,
+   'period_start',lower(dates)::text,'period_end',upper(dates)::text);
 END $$;
 REVOKE ALL ON FUNCTION app.m11_resolve_run(text,uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_resolve_run(text,uuid) TO qisha_app;
@@ -257,7 +265,7 @@ GRANT EXECUTE ON FUNCTION app.m11_list_runs(text,uuid,integer) TO qisha_app;
 CREATE FUNCTION app.m11_record_release(proof text, request jsonb, candidate jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; run record; secret bytea; eligible text[]; cells jsonb := '{}'; contributions jsonb := '{}';
-DECLARE name text; members text[]; decision jsonb;
+DECLARE name text; members text[]; decision jsonb; measure_id text;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
  PERFORM measure.authorize_aggregate_scopes(proof, jsonb_build_array(request));
@@ -279,6 +287,17 @@ BEGIN
  eligible := ARRAY(SELECT m.trainee_id::text FROM core.roster_membership m
    WHERE m.tenant_id=run.tenant_id AND m.program_id=run.program_id AND m.roster_id=run.roster_version_id
      AND m.eligible ORDER BY m.trainee_id::text COLLATE "C");
+ -- A measure is the instrument and skill-map family, not one approved version of them.
+ SELECT CASE WHEN i.code IS NULL THEN NULL ELSE concat_ws('|',i.namespace,i.code,
+     coalesce(s.namespace,'-'),coalesce(s.code,'-'),coalesce(b.destination->>'measurement_mode','scored'),
+     (b.destination->'versions' ? 'targets')::text) END INTO measure_id
+   FROM "import".import_batch b
+   LEFT JOIN defs.skill_version i ON i.tenant_id=b.tenant_id
+     AND i.id=(b.destination->'versions'->'instruments'->>'id')::uuid
+   LEFT JOIN defs.skill_version s ON s.tenant_id=b.tenant_id
+     AND s.id=(b.destination->'versions'->'skill-maps'->>'id')::uuid
+  WHERE b.tenant_id=run.tenant_id AND b.id=run.batch_id;
+ IF measure_id IS NULL THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
  DELETE FROM measure.aggregate_read_context c WHERE c.backend=pg_backend_pid() AND c.transaction_id=txid_current();
 
  -- The application derives K, V and A from evidence; the database bounds them by the roster.
@@ -303,7 +322,7 @@ BEGIN
  END LOOP;
 
  decision := m11_private.apply_release(run.tenant_id,
-   concat_ws(':',run.program_id,run.cohort_id,run.group_id,'completeness'),
+   concat_ws(':',run.program_id,run.cohort_id,run.group_id,measure_id), measure_id,
    cells, contributions, candidate->>'basis', run.input_manifest_sha256, run.id);
  INSERT INTO audit.audit_event(tenant_id,id,occurred_at,event_type,actor_id,actor_role,
      resource_type,resource_id,action,outcome,policy_version,reference)
@@ -311,9 +330,7 @@ BEGIN
      CASE WHEN (decision->>'replay')::boolean THEN 'disclosure.replay' ELSE 'disclosure.release_decision' END,
      actor.user_id::text,actor.active_role,'R13',run.id::text,'R','permitted',
      'qisha-access-matrix-1.0.0',decision->>'release_id');
- RETURN decision || (SELECT jsonb_build_object(
-     'period_start',lower(c.period)::text,'period_end',upper(c.period)::text)
-   FROM core.cohort c WHERE c.tenant_id=run.tenant_id AND c.id=run.cohort_id);
+ RETURN decision;
 END $$;
 REVOKE ALL ON FUNCTION app.m11_record_release(text,jsonb,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_record_release(text,jsonb,jsonb) TO qisha_app;

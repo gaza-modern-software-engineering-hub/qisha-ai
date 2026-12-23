@@ -202,7 +202,12 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, a
         if route is None:
             if results_app is not None and (
                     path == "/api/v1/calculation-runs" or path.startswith("/api/v1/calculation-runs/")):
-                return results_app(env, start_response)
+                extra = [("Vary", "Origin")] if allowed_origins else []
+                if origin in allowed_origins:
+                    extra += [("Access-Control-Allow-Origin", origin),
+                              ("Access-Control-Allow-Credentials", "true")]
+                return results_app(
+                    env, lambda status, headers: start_response(status, [*headers, *extra]))
             if audit_app is not None and (
                     path in ("/api/v1/audit-events", "/api/v1/audit/chain-status")
                     or path.startswith("/api/v1/audit-events/")):

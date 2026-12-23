@@ -11,7 +11,7 @@ from fractions import Fraction
 from .projection import CATALOGUE, COUNT_KEYS, _display
 from .provenance import CalculationRun, _ENGINE_HANDLERS, _INPUTS, _decode
 
-_ARABIC_DIGITS = str.maketrans("0123456789.", "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669\u066b")
+_FLOOR = 5
 _SUMS = ("E", "K", "V", "A", "sum_delta", "sum_post", "sum_gap")
 # Metrics that are exact statistics over a population, not a ratio of two cells.
 _STATISTICS = {"improvement_pp": "delta", "improvement_raw": "delta",
@@ -66,17 +66,13 @@ def member_evidence(request, row):
             "contributions": contributions}
 
 
-def _exact(value, unit, language):
+def _exact(value, unit):
     value = Fraction(value)
-    display = _display(value)
-    text = display.translate(_ARABIC_DIGITS) if language == "ar" else display
-    if unit == "pct":
-        text += "\u066a" if language == "ar" else "%"
     return {"state": "available", "exact": str(value), "unit": unit,
-            "display": display, "display_text": text}
+            "display": _display(value)}
 
 
-def release_projection(result, released, statistics, *, language="en"):
+def release_projection(result, released, statistics):
     released, statistics = set(released), set(statistics)
     if not released:
         return {"state": "withheld"}
@@ -93,15 +89,12 @@ def release_projection(result, released, statistics, *, language="en"):
             metrics[key] = dict(withheld)
         elif result.get(key) is not None:
             # A metric that does not apply to this measurement has no slot.
-            metrics[key] = _exact(result[key], unit, language)
+            metrics[key] = _exact(result[key], unit)
     if result.get("missing_or_insufficient") is not None:
+        # A derived count: published only when the difference itself meets the floor.
+        missing = result["E"] - result["V"]
         metrics["missing_or_insufficient"] = (
-            _exact(result["E"] - result["V"], "count", language)
-            if {"E", "V"} <= released else dict(withheld))
-        if "exact" in metrics["missing_or_insufficient"]:
-            count = str(result["E"] - result["V"])
-            metrics["missing_or_insufficient"].update(
-                display=count, display_text=count.translate(_ARABIC_DIGITS)
-                if language == "ar" else count)
+            {"state": "available", "n": missing}
+            if {"E", "V"} <= released and missing >= _FLOOR else dict(withheld))
     return {"state": "available", "denominators": denominators,
             "metrics": metrics}
