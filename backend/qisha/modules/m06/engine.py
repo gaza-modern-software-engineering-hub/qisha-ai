@@ -8,18 +8,20 @@ from .completion import attainment, coverage
 
 _MAX_VALUE = 10**6
 _MAX_COMPONENT_BITS = (10**32).bit_length()
+# Escaped so that a wrong code page cannot corrupt it again.
+_ARABIC_DECIMAL = "\u066b"
 
 
 def _exact(value, *, separator="."):
     if type(value) is str:
-        if len(value) > 32 or separator not in (".", ",", "ط·آ¸ط¢آ«"):
+        if len(value) > 32 or separator not in (".", ",", _ARABIC_DECIMAL):
             raise ValueError("invalid_exact_decimal")
         # The import boundary already checks digit script and declared separator.
-        if not fullmatch(r"[+-]?\d+(?:[.,ط·آ¸ط¢آ«]\d+)?", value):
+        if not fullmatch(r"[+-]?\d+(?:[.,\u066b]\d+)?", value):
             raise ValueError("invalid_exact_decimal")
-        if any(mark in value and mark not in (separator, "ط·آ¸ط¢آ«") for mark in ".,"):
+        if any(mark in value and mark not in (separator, _ARABIC_DECIMAL) for mark in ".,"):
             raise ValueError("invalid_exact_decimal")
-        value = Fraction(value.replace(separator, ".").replace("ط·آ¸ط¢آ«", "."))
+        value = Fraction(value.replace(separator, ".").replace(_ARABIC_DECIMAL, "."))
     elif type(value) is int:
         if abs(value) > _MAX_VALUE:
             raise ValueError("exact_value_out_of_bounds")

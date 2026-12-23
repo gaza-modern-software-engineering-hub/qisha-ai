@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from uuid import UUID
 
+from qisha.modules.m06 import provenance
 from qisha.modules.m06.provenance import (
     CalculationRun, manifest_digest, mark_stale, project_current,
     reconcile, register_dependent, reproduce,
@@ -103,7 +104,9 @@ class ProvenanceTests(unittest.TestCase):
             **row, "snapshot_payload": None,
         })
         self.assertEqual(reproduce(malformed)["state"], "unavailable")
-        newer_engine = row["snapshot_payload"].replace("S1-BL-026/2", "S1-BL-026/999")
+        newer_engine = row["snapshot_payload"].replace(
+            provenance._ENGINE_VERSION, "S1-BL-026/999")
+        self.assertNotEqual(newer_engine, row["snapshot_payload"])
         unsupported = CalculationRun.from_storage(self.run_record.id, **{
             **row, "snapshot_payload": newer_engine,
             "manifest_sha256": hashlib.sha256(newer_engine.encode()).hexdigest(),

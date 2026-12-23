@@ -18,7 +18,7 @@ class EngineVersionReplayTests(unittest.TestCase):
         ]
         return source
 
-    def test_old_run_reproduces_with_original_handler_new_run_uses_v2(self):
+    def test_old_run_reproduces_with_original_handler_new_run_uses_current(self):
         source = self.tagged()
         original = CalculationRun.create(snapshot={**copy.deepcopy(source), "engine_version": "S1-BL-026/1"})
         stored = CalculationRun.from_storage(original.id, **original.storage_payload())
