@@ -139,7 +139,7 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
 
-**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phase 11 (Reports) is described below; Phase 12 (Governance) exists only as a design handoff package.
+**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phase 11 (Reports) is described below; Phase 12 (Governance) is described below.
 
 ### Global appearance (Light / Dark / System) — ships in production
 
@@ -198,7 +198,7 @@ Prediction target, model/NLP specification and validation, explanation method, i
 
 ## Phase 11 — Reports (development preview)
 
-**Status: implemented locally, not committed, not pushed. Awaiting approval.**
+**Status: committed and pushed in `5bba06f` (PR #14, Draft).**
 
 - Routes (DEV-guarded, absent from production builds): `/dev/reports-preview` (Overview), `/configure`, `/training`, `/skills`, `/institution`, `/document`. Code: `src/features/reports/`. The nav item `reports` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
 - Screens: Overview (summary, seven provisional categories, illustrative sample entries with search/type/status/period filters in the URL, cards or table), Configure (type, program, cohort, period, language, title, participant detail, sections, validation that blocks the preview with a stated reason, coverage and missing-data warnings), Training and assessment, Skills and participants, Institutional (all three render the selected sections), and a paper-style A4 Document preview (Fit Width and manual zoom 30–150%, page navigation, section jump, always-light paper).
@@ -210,3 +210,17 @@ Prediction target, model/NLP specification and validation, explanation method, i
 - Not implemented by design: real PDF export or printing, backend generation, persistence, authorization, sharing, certificates, verification codes, QR. Nothing is generated or downloaded.
 - Data is the shared synthetic dataset; the sample entries in `fixtures/samples.ts` are labelled illustrative. Strings of the `reports` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
 - Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend contracts, export requirements, authorization and known limitations are documented in the Phase 11 review package (`PHASE11_*.md`), as `docs/` is local-only by repository policy.
+
+## Phase 12 — Governance (development preview)
+
+**Status: implemented locally, not committed, not pushed. Awaiting approval.**
+
+- Routes (DEV-guarded, absent from production builds): `/dev/governance-preview` (Overview), `/data`, `/privacy`, `/access`, `/model` (AI and models), `/audit`, `/policy`. Code: `src/features/governance/`. The nav item `governance` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
+- Everything is a **design proposal on synthetic data**: nothing is certified, enforced, approved or compliant, and there is no compliance score. "Reviewed" is not "Approved". Permissions are labelled "Proposed", not a security boundary; pseudonymous is not anonymous; no model accuracy, version, date, fairness or readiness is shown; every audit record is labelled synthetic.
+- States: ready, loading, empty, error, no results, insufficient, partial, restricted, unavailable, pending. Restricted hides everything derived from the restricted dataset (counts, completeness, sort keys, actors, permission levels). Missing is never shown as zero.
+- Simulated approve / defer / reject are local, reversible and in memory only; they never change a real status and are lost on reload.
+- Logic is pure and typed in `model.ts` (reconciliation with the dataset, filter and URL sanitising, duplicate-id handling, invalid-reference recovery); presentation lives in `views/`, `ui.tsx`, `drawers.tsx` and `overlays.tsx` (modal layers with focus trap, Escape layering and focus return). The only cross-feature seam is `shared.ts`.
+- Owner decisions OD-01..OD-08 remain **unresolved** and are listed, not decided. Backend dependencies BD-01..BD-08 are shown as unavailable.
+- Not implemented by design: authentication, RBAC, audit logging, retention or deletion, model training or inference, export, backend requests, persistence.
+- Strings of the `governance` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
+- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend integration requirements and known limitations are in the Phase 12 review package (`PHASE12_*.md`), as `docs/` is local-only by repository rule.
