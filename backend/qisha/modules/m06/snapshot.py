@@ -37,6 +37,8 @@ def create_committed_run(db, batch, *, scope, roster, definitions, applicability
             "roster": scope["roster_version_id"],
             "definitions": definitions["versions"],
             "instrument": definitions["versions"]["instruments"],
+            **({"source_contract": "raw-units/1"}
+               if definitions.get("measurement_mode") == "raw_units" else {}),
         },
     })
 
@@ -89,36 +91,85 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
             for kind, content in contents.items()):
         raise PermissionError("approved_definition_mismatch")
     instrument_spec = loads(contents["instruments"], parse_float=str)
-    target_spec = loads(contents["targets"], parse_float=str)
-    policy_spec = loads(contents["attempt-policies"])
-    map_spec = loads(contents["skill-maps"])
-    bounds = (instrument_spec["scale_l"], instrument_spec["scale_u"])
-    if (any(target_spec[field] != versions[kind]["id"] for field, kind in (
-            ("skill_version_id", "skills"), ("map_version_id", "skill-maps"),
-            ("instrument_version_id", "instruments")))
-            or any(map_spec[field] != target_spec[field]
-                   for field in ("skill_version_id", "instrument_version_id"))
-            or not target_spec["valid_from"] <= destination["as_of"] < target_spec["valid_until"]
-            or policy_spec["instrument_version_id"] != versions["instruments"]["id"]
-            or policy_spec["selection_rule"] != "first_valid"):
-        raise PermissionError("incompatible_measurement_definitions")
-    if (digest != validated or digest != sha256(encoded.encode()).hexdigest()
-            or destination["scope"] != scope or destination["versions"] != versions
-            or destination["target"] != versions["targets"]["id"]
-            or destination["policy"] != versions["attempt-policies"]["id"]
-            or tuple(validation["instrument"]) != instrument
-            or tuple(map(str, validation["bounds"])) != tuple(map(str, bounds))
-            or validation["eligible"] != eligible):
-        raise PermissionError("committed_snapshot_mismatch")
-    if instrument_spec["measurement_type"] not in ("knowledge", "observed_performance"):
-        raise ValueError("UNSUPPORTED_MEASUREMENT_TYPE")
+    raw = (definitions.get("measurement_mode") == "raw_units"
+           or destination.get("measurement_mode") == "raw_units")
+    if raw:
+        unit = instrument_spec.get("raw_unit")
+        policy_spec = loads(contents["attempt-policies"])
+        if (set(versions) != {"instruments", "attempt-policies"}
+                or definitions.get("measurement_mode") != "raw_units"
+                or destination.get("measurement_mode") != "raw_units"
+                or not isinstance(unit, str) or not unit.strip()
+                or "scale_l" in instrument_spec or "scale_u" in instrument_spec
+                or "target" in destination or applicability is not None
+                or validation.get("measurement_mode") != "raw_units"
+                or validation.get("bounds") is not None or validation.get("raw_unit") != unit
+                or destination.get("instrument") != versions["instruments"]["id"]
+                or policy_spec["instrument_version_id"] != versions["instruments"]["id"]
+                or policy_spec["selection_rule"] != "first_valid"
+                or digest != validated or digest != sha256(encoded.encode()).hexdigest()
+                or destination["scope"] != scope or destination["versions"] != versions
+                or destination["policy"] != versions["attempt-policies"]["id"]
+                or tuple(validation["instrument"]) != instrument or validation["eligible"] != eligible):
+            raise PermissionError("committed_raw_snapshot_mismatch")
+        if instrument_spec["measurement_type"] not in ("knowledge", "observed_performance"):
+            raise ValueError("UNSUPPORTED_MEASUREMENT_TYPE")
+        bounds, target_value, rules = None, None, {}
+    else:
+        target_spec = loads(contents["targets"], parse_float=str)
+        policy_spec = loads(contents["attempt-policies"])
+        map_spec = loads(contents["skill-maps"])
+        bounds = (instrument_spec["scale_l"], instrument_spec["scale_u"])
+        if (any(target_spec[field] != versions[kind]["id"] for field, kind in (
+                ("skill_version_id", "skills"), ("map_version_id", "skill-maps"),
+                ("instrument_version_id", "instruments")))
+                or any(map_spec[field] != target_spec[field]
+                       for field in ("skill_version_id", "instrument_version_id"))
+                or not target_spec["valid_from"] <= destination["as_of"] < target_spec["valid_until"]
+                or policy_spec["instrument_version_id"] != versions["instruments"]["id"]
+                or policy_spec["selection_rule"] != "first_valid"):
+            raise PermissionError("incompatible_measurement_definitions")
+        if (digest != validated or digest != sha256(encoded.encode()).hexdigest()
+                or destination["scope"] != scope or destination["versions"] != versions
+                or destination["target"] != versions["targets"]["id"]
+                or destination["policy"] != versions["attempt-policies"]["id"]
+                or tuple(validation["instrument"]) != instrument
+                or tuple(map(str, validation["bounds"])) != tuple(map(str, bounds))
+                or validation["eligible"] != eligible):
+            raise PermissionError("committed_snapshot_mismatch")
+        if instrument_spec["measurement_type"] not in ("knowledge", "observed_performance"):
+            raise ValueError("UNSUPPORTED_MEASUREMENT_TYPE")
 
-    # Scope and version mismatches cannot prove target applicability.
-    rules = applicability if (applicability
-                              and applicability.get("scope") == scope
-                              and applicability.get("target") == versions["targets"]) else {}
+        # Scope and version mismatches cannot prove target applicability.
+        rules = applicability if (applicability
+                                  and applicability.get("scope") == scope
+                                  and applicability.get("target") == versions["targets"]) else {}
+        approved_rule = target_spec.get("applicability")
+        if approved_rule is not None:
+            rules = {"members": {key: state == "valid" for key, state in approved_rule["assertions"].items()},
+                     "universal": approved_rule["universal"]}
+        target_value = target_spec["value"]
+    observations = _committed_observations(
+        [(cells, source_record_id, row_locator)
+         for _, _, _, cells, source_record_id, row_locator in rows],
+        validation=validation, instrument=instrument, eligible=eligible,
+    )
+    compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
+                                            for kind, ref in versions.items())))
+    return dict(
+        eligible=tuple(eligible.values()), observations=observations,
+        bounds=bounds, target=target_value, compatibility=compatibility,
+        **({"raw_unit": unit} if raw else {}),
+        applicability=rules.get("members"),
+        universal_applicability=rules.get("universal") is True,
+        policy_approved_at=definitions["policy_approved_at"],
+    ), digest
+
+
+def _committed_observations(rows, *, validation, instrument, eligible):
+    """One canonical source-to-observation transform for runs and verification."""
     observations = []
-    for _, _, _, cells, source_record_id, row_locator in rows:
+    for cells, source_record_id, row_locator in rows:
         if not cells or cells.get("trainee_pseudo_id") not in eligible:
             continue
         if ((cells.get("instrument_code"), cells.get("instrument_version")) != instrument
@@ -139,12 +190,4 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
             "attempt_seq": int(cells["attempt_seq"]),
             "status": "accepted",
         })
-    compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
-                                            for kind, ref in versions.items())))
-    return dict(
-        eligible=tuple(eligible.values()), observations=observations,
-        bounds=bounds, target=target_spec["value"], compatibility=compatibility,
-        applicability=rules.get("members"),
-        universal_applicability=rules.get("universal") is True,
-        policy_approved_at=definitions["policy_approved_at"],
-    ), digest
+    return observations

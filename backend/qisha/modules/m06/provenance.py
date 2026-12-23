@@ -11,6 +11,7 @@ from uuid import uuid4
 from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
 from .engine import compute
+from .engine_v1 import compute as compute_v1
 from .projection import project_metrics
 
 _INPUTS = {
@@ -19,7 +20,8 @@ _INPUTS = {
 }
 _BINDINGS = {"source", "scope", "versions"}
 # A semantic engine change requires a new version and a retained handler to replay this one.
-_ENGINE_VERSION = "S1-BL-026/1"
+_ENGINE_VERSION = "S1-BL-026/2"
+_ENGINE_HANDLERS = {"S1-BL-026/1": compute_v1, _ENGINE_VERSION: compute}
 _REQUIRED_INPUTS = _BINDINGS | {"eligible", "observations"}
 _DEFINITIONS = {"skills", "skill-maps", "instruments", "targets", "attempt-policies"}
 _STATES = {"current", "stale", "superseded"}
@@ -94,7 +96,7 @@ def _manifest(snapshot):
         raise ValueError("snapshot_inputs_required")
     if set(snapshot) - _INPUTS - _BINDINGS - {"engine_version"}:
         raise ValueError("unknown_snapshot_input")
-    if snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION:
+    if snapshot.get("engine_version", _ENGINE_VERSION) not in _ENGINE_HANDLERS:
         raise ValueError("engine_version_unavailable")
     scope, source, versions = (snapshot[key] for key in ("scope", "source", "versions"))
     if roster_scope_key(scope) is None:
@@ -102,12 +104,24 @@ def _manifest(snapshot):
     if (type(source) is not dict or set(source) != {"batch", "destination_sha256"}
             or canonical_id(source["batch"]) is None or not _sha256(source["destination_sha256"])):
         raise ValueError("committed_source_required")
-    if type(versions) is not dict or set(versions) != {"roster", "definitions", "instrument"}:
+    if type(versions) is not dict:
+        raise ValueError("version_set_required")
+    raw_source = versions.get("source_contract") == "raw-units/1"
+    expected_keys = {"roster", "definitions", "instrument"} | ({"source_contract"} if raw_source else set())
+    if set(versions) != expected_keys:
         raise ValueError("version_set_required")
     definitions = versions["definitions"]
+    if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION
+            or snapshot.get("bounds") is not None or snapshot.get("target") is not None
+            or not _identifier(snapshot.get("raw_unit"))
+            or snapshot.get("applicability") not in (None, {})
+            or snapshot.get("universal_applicability", False) is not False):
+        raise ValueError("invalid_raw_source_contract")
     if (versions["roster"] != scope["roster_version_id"]
             or not _identifier(versions["roster"])
-            or type(definitions) is not dict or not _DEFINITIONS <= set(definitions)
+            or type(definitions) is not dict
+            or (set(definitions) != {"instruments", "attempt-policies"} if raw_source
+                else not _DEFINITIONS <= set(definitions))
             or any(not _identifier(kind) or not _reference(ref)
                    for kind, ref in definitions.items())
             or not _reference(versions["instrument"])
@@ -127,7 +141,7 @@ def _manifest(snapshot):
         raise ValueError("invalid_applicability")
     return _payload({
         **snapshot,
-        "engine_version": _ENGINE_VERSION,
+        "engine_version": snapshot.get("engine_version", _ENGINE_VERSION),
         "eligible": sorted(eligible),
         "observations": sorted(observations, key=_payload),
     })
@@ -140,7 +154,8 @@ def manifest_digest(snapshot):
 
 def _calculate(snapshot_payload):
     snapshot = _decode(json.loads(snapshot_payload))
-    return compute(**{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
+    return _ENGINE_HANDLERS[snapshot["engine_version"]](
+        **{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
 
 
 @dataclass(frozen=True, slots=True)

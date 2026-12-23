@@ -103,7 +103,7 @@ class ProvenanceTests(unittest.TestCase):
             **row, "snapshot_payload": None,
         })
         self.assertEqual(reproduce(malformed)["state"], "unavailable")
-        newer_engine = row["snapshot_payload"].replace("S1-BL-026/1", "S1-BL-026/2")
+        newer_engine = row["snapshot_payload"].replace("S1-BL-026/2", "S1-BL-026/999")
         unsupported = CalculationRun.from_storage(self.run_record.id, **{
             **row, "snapshot_payload": newer_engine,
             "manifest_sha256": hashlib.sha256(newer_engine.encode()).hexdigest(),

@@ -6,10 +6,14 @@ from .lifecycle import Finding
 
 
 def validate_observation(row, *, eligible, instrument, occurrences, items, assessors,
-                         bounds, parse, separator):
+                         bounds, parse, separator, raw_unit=None):
     def reject(code):
         return Finding(None, None, "rejected", code)
 
+    if bounds is None and (not isinstance(raw_unit, str) or not raw_unit.strip()):
+        return reject("IMP-ROW-TYPE-INVALID")
+    if bounds is not None and raw_unit is not None:
+        return reject("IMP-ROW-TYPE-INVALID")
     if not any(row.values()):
         return reject("IMP-ROW-EMPTY")
     member = eligible.get(row.get("trainee_pseudo_id"))
@@ -62,6 +66,12 @@ def validate_observation(row, *, eligible, instrument, occurrences, items, asses
         if isinstance(number, (str, float)):
             return Fraction(str(number))
         return Fraction(number.numerator, number.denominator)
+    if bounds is None:
+        if not isinstance(raw_unit, str) or not raw_unit.strip():
+            return reject("IMP-ROW-TYPE-INVALID")
+        return Finding(key, (score, when))
+    if raw_unit is not None:
+        return reject("IMP-ROW-TYPE-INVALID")
     if not rational(bounds[0]) <= rational(score) <= rational(bounds[1]):
         return reject("EX-INVALID-RANGE")
     return Finding(key, (score, when))

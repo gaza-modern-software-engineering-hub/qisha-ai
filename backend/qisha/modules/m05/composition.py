@@ -30,10 +30,10 @@ from .worker import perform
 
 
 def destination_snapshot(actor, scope, definitions, roster_snapshot, headers,
-                         target, policy, as_of, *, resolve_assessment_context):
+                         target, policy, as_of, *, resolve_assessment_context, instrument_id=None):
     """Resolve and freeze the destination persisted on the batch."""
     versions, validation = resolve_destination(
-        actor, scope, definitions, roster_snapshot, headers, target, policy, as_of)
+        actor, scope, definitions, roster_snapshot, headers, target, policy, as_of, instrument_id=instrument_id)
     context = resolve_assessment_context(actor, scope, versions, as_of)
     if not isinstance(context, dict) or set(context) != {"occurrences", "assessors", "separator"}:
         raise PermissionError
@@ -45,6 +45,9 @@ def destination_snapshot(actor, scope, definitions, roster_snapshot, headers,
         "as_of": as_of.isoformat(),
         "validation": {**validation, **context},
     }
+    if validation.get("measurement_mode") == "raw_units":
+        snapshot.pop("target")
+        snapshot.update(instrument=instrument_id, measurement_mode="raw_units")
     # Fail closed unless the whole destination is canonical JSON: what is
     # persisted and digested must be exactly what the worker later reads.
     dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -62,6 +65,9 @@ def _validate_rows(parse_number, db, batch, rows, destination):
     if not isinstance(destination, dict) or "validation" not in destination:
         raise PermissionError("batch has no persisted destination")
     spec = destination["validation"]
+    if spec.get("bounds") is None and (spec.get("measurement_mode") != "raw_units"
+            or not isinstance(spec.get("raw_unit"), str) or not spec["raw_unit"].strip()):
+        raise PermissionError("approved_raw_unit_required")
     findings = [
         validate_observation(
             row,
@@ -70,7 +76,9 @@ def _validate_rows(parse_number, db, batch, rows, destination):
             occurrences=spec["occurrences"],
             items=set(spec["items"]),
             assessors=set(spec["assessors"]),
-            bounds=tuple(spec["bounds"]),
+            bounds=tuple(spec["bounds"]) if spec["bounds"] is not None else None,
+            **({"raw_unit": spec.get("raw_unit")} if spec["bounds"] is None
+               and spec.get("measurement_mode") == "raw_units" else {}),
             parse=parse_number,
             separator=spec.get("separator", "."),
         )
@@ -127,7 +135,8 @@ def create_import_profile(*, connect, authority, current, authenticate,
                 raise PermissionError
             bindings = destination_authorities(db, tenant, actor)
             return destination_snapshot(
-                scope=scope, target=selection["target"], policy=selection["policy"],
+                scope=scope, target=selection.get("target"), policy=selection["policy"],
+                instrument_id=selection.get("instrument"),
                 as_of=date.fromisoformat(selection["as_of"]), **bindings,
             )
         except (KeyError, ValueError, TypeError) as error:
