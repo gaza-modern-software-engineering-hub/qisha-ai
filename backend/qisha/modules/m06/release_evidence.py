@@ -8,9 +8,10 @@ import hashlib
 import json
 from fractions import Fraction
 
-from .projection import CATALOGUE, COUNT_KEYS, LABELS, _display
+from .projection import CATALOGUE, COUNT_KEYS, _display
 from .provenance import CalculationRun, _ENGINE_HANDLERS, _INPUTS, _decode
 
+_ARABIC_DIGITS = str.maketrans("0123456789.", "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669\u066b")
 _SUMS = ("E", "K", "V", "A", "sum_delta", "sum_post", "sum_gap")
 # Metrics that are exact statistics over a population, not a ratio of two cells.
 _STATISTICS = {"improvement_pp": "delta", "improvement_raw": "delta",
@@ -65,13 +66,23 @@ def member_evidence(request, row):
             "contributions": contributions}
 
 
+def _exact(value, unit, language):
+    value = Fraction(value)
+    display = _display(value)
+    text = display.translate(_ARABIC_DIGITS) if language == "ar" else display
+    if unit == "pct":
+        text += "\u066a" if language == "ar" else "%"
+    return {"state": "available", "exact": str(value), "unit": unit,
+            "display": display, "display_text": text}
+
+
 def release_projection(result, released, statistics, *, language="en"):
     released, statistics = set(released), set(statistics)
     if not released:
         return {"state": "withheld"}
     withheld = {"state": "withheld"}
     denominators = {
-        key: {"n": result[key], "state": "available"} if key in released
+        key: {"state": "available", "n": result[key]} if key in released
         else dict(withheld)
         for key in COUNT_KEYS}
     metrics = {}
@@ -80,15 +91,17 @@ def release_projection(result, released, statistics, *, language="en"):
         statistic = _STATISTICS.get(key)
         if not needed <= released or (statistic and statistic not in statistics):
             metrics[key] = dict(withheld)
-        elif result.get(key) is None:
-            metrics[key] = {"state": "unavailable", "unit": unit}
-        else:
-            exact = Fraction(result[key])
-            metrics[key] = {"exact": str(exact), "unit": unit,
-                            "display": _display(exact), "state": "available"}
-    metrics["missing_or_insufficient"] = (
-        {"n": result["E"] - result["V"], "state": "available"}
-        if {"E", "V"} <= released else dict(withheld))
+        elif result.get(key) is not None:
+            # A metric that does not apply to this measurement has no slot.
+            metrics[key] = _exact(result[key], unit, language)
+    if result.get("missing_or_insufficient") is not None:
+        metrics["missing_or_insufficient"] = (
+            _exact(result["E"] - result["V"], "count", language)
+            if {"E", "V"} <= released else dict(withheld))
+        if "exact" in metrics["missing_or_insufficient"]:
+            count = str(result["E"] - result["V"])
+            metrics["missing_or_insufficient"].update(
+                display=count, display_text=count.translate(_ARABIC_DIGITS)
+                if language == "ar" else count)
     return {"state": "available", "denominators": denominators,
-            "metrics": metrics,
-            "labels": dict(LABELS.get(language, LABELS["en"]))}
+            "metrics": metrics}

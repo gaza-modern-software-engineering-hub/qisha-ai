@@ -5,8 +5,11 @@ The service tests use the real approved-definition, worker and run producer.
 """
 import json
 import os
+import threading
 import unittest
 from fractions import Fraction
+from types import SimpleNamespace
+from unittest import mock
 from uuid import uuid4
 
 import test_s1_bl_027_aggregate_command_postgres as producer
@@ -171,8 +174,8 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
             self.assertEqual(payload["metrics"]["attainment_pct"], {"state": "withheld"})
             self.assertEqual(payload["metrics"]["mean_post_pct"], {"state": "withheld"})
             self.assertEqual(Fraction(payload["metrics"]["improvement_pp"]["exact"]), -10)
-            self.assertEqual(payload["metrics"]["missing_or_insufficient"],
-                             {"n": 0, "state": "available"})
+            self.assertEqual(payload["metrics"]["missing_or_insufficient"]["exact"], "0")
+            self.assertEqual(payload["metrics"]["missing_or_insufficient"]["unit"], "count")
             again = service.metrics(proof, requests[1]["run_id"])
             self.assertEqual(again, payload)
             self.assertEqual(self._releases(client), 1)
@@ -212,3 +215,126 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
             self.assertEqual(self._releases(client), 0)
 
         self._with_service(check)
+
+
+@unittest.skipUnless(ENABLED, "requires controlled Imports profile")
+class ResultRoutePostgresTests(unittest.TestCase):
+    """API-M-02/03/04 as mounted by create_app, on a real current session."""
+
+    def _with_app(self, check):
+        def run(client, me, application, requests):
+            from qisha.composition import create_app, create_postgres_results_app
+            sessions = SimpleNamespace(policy=client.session_policy)
+            app = create_app(sessions=sessions, results_app=create_postgres_results_app(
+                open_application=application, session_policy=client.session_policy))
+
+            def call(path, *, method="GET", query="", cookie=True, language="en"):
+                captured = {}
+                environ = {"REQUEST_METHOD": method, "PATH_INFO": "/api/v1/calculation-runs" + path,
+                           "QUERY_STRING": query, "HTTP_ACCEPT_LANGUAGE": language}
+                if cookie:
+                    environ["HTTP_COOKIE"] = "__Host-qisha_session=" + me.identifier
+                body = b"".join(app(environ, lambda status, headers: captured.update(
+                    status=int(status[:3]), headers={k.lower(): v for k, v in headers})))
+                return captured["status"], captured["headers"], json.loads(body)
+
+            check(client, call, requests)
+
+        producer.AggregateCommandPostgresTests._exercise_two_group_source(
+            self, raw_only=False, after_sources=run)
+
+    def _releases(self, client):
+        with client.fixture.connect() as db:
+            return db.execute("SELECT count(DISTINCT release_id) FROM gov.released_cell_ledger "
+                              "WHERE tenant_id=%s", (client.tenant_id,)).fetchone()[0]
+
+    def test_metrics_and_detail_release_the_contract_shape(self):
+        def check(client, call, requests):
+            run = requests[1]["run_id"]
+            status, headers, body = call("/%s/metrics" % run, language="ar-SA")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertNotIn("etag", headers)
+            self.assertEqual(headers["content-language"], "ar")
+            self.assertEqual(set(body), {"state", "temporal_status", "context",
+                                         "denominators", "metrics"})
+            self.assertEqual(body["context"]["run_ref"], run)
+            self.assertEqual(body["context"]["result_status"], "OK")
+            self.assertEqual(set(body["context"]["period"]), {"starts_at", "ends_at"})
+            self.assertLessEqual({"roster_version_id", "post_instrument_version_id",
+                                  "post_occurrence_id", "attempt_policy_version_id"},
+                                 set(body["context"]["version_set"]))
+            self.assertEqual(body["denominators"]["E"], {"n": 6, "state": "available"})
+            self.assertEqual(body["denominators"]["A"], {"state": "withheld"})
+            self.assertEqual(body["metrics"]["evidence_coverage_pct"]["display_text"],
+                             "\u0661\u0660\u0660\u066b\u0660\u0660\u066a")
+            status, _, detail = call("/" + run)
+            self.assertEqual(status, 200, detail)
+            self.assertEqual((detail["state"], detail["id"], detail["temporal_status"]),
+                             ("available", run, "current"))
+            self.assertEqual(detail["scope"]["group_id"], requests[1]["group_id"])
+            self.assertNotIn("exclusions", detail)
+            status, _, small = call("/%s/metrics" % requests[0]["run_id"])
+            self.assertEqual((status, small), (200, {"state": "withheld"}))
+
+        self._with_app(check)
+
+    def test_list_shows_only_released_runs_of_the_callers_scope(self):
+        def check(client, call, requests):
+            status, _, body = call("")
+            self.assertEqual(status, 200, body)
+            self.assertEqual([item["id"] for item in body["data"]], [requests[1]["run_id"]])
+            self.assertEqual(body["page"], {"has_more": False, "next_cursor": None})
+            with client.fixture.connect() as db:
+                db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),"
+                           "revocation_reason='synthetic_scope_revoked' WHERE tenant_id=%s "
+                           "AND user_id=%s AND group_id=%s AND duty='me'",
+                           (client.tenant_id, client.identities["me"].user_id, requests[1]["group_id"]))
+            self.assertEqual(call("")[2]["data"], [])
+
+        self._with_app(check)
+
+    def test_refusals_are_uniform_and_reveal_nothing(self):
+        def check(client, call, requests):
+            run = requests[1]["run_id"]
+            self.assertEqual(call("/%s/metrics" % run, cookie=False)[0], 401)
+            self.assertEqual(call("/%s/metrics" % run, method="POST")[0], 405)
+            self.assertEqual(call("/%s/metrics" % run, query="group=1")[0], 422)
+            self.assertEqual(call("", query="limit=0")[0], 422)
+            unknown = call("/%s/metrics" % uuid4())
+            with client.fixture.connect() as db:
+                db.execute("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
+                           "VALUES(%s,%s,'stale')", (client.tenant_id, run))
+            stale = call("/%s/metrics" % run)
+            self.assertEqual((unknown[0], stale[0]), (404, 404))
+            self.assertEqual(unknown[2], stale[2])
+            self.assertEqual(self._releases(client), 0)
+
+        self._with_app(check)
+
+    def test_failure_after_the_decision_records_and_releases_nothing(self):
+        def check(client, call, requests):
+            with mock.patch("qisha.modules.m11.release_postgres.release_projection",
+                            side_effect=RuntimeError("secret detail")):
+                status, _, body = call("/%s/metrics" % requests[1]["run_id"])
+            self.assertEqual((status, body["code"]), (503, "unavailable"))
+            self.assertNotIn("secret", json.dumps(body))
+            self.assertEqual(self._releases(client), 0)
+
+        self._with_app(check)
+
+    def test_concurrent_reads_record_one_release(self):
+        def check(client, call, requests):
+            results = []
+            threads = [threading.Thread(
+                target=lambda: results.append(call("/%s/metrics" % requests[1]["run_id"])))
+                for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+            self.assertEqual([item[0] for item in results], [200, 200])
+            self.assertEqual(results[0][2], results[1][2])
+            self.assertEqual(self._releases(client), 1)
+
+        self._with_app(check)

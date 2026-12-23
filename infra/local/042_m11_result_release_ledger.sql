@@ -226,6 +226,32 @@ END $$;
 REVOKE ALL ON FUNCTION app.m11_lock_release_history(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_lock_release_history(text) TO qisha_app;
 
+-- Candidate runs for listing: current runs in scopes the caller is assigned to.
+CREATE FUNCTION app.m11_list_runs(proof text, after_run uuid, page_size integer) RETURNS uuid[]
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE actor record; scope record; allowed jsonb := '[]';
+BEGIN
+ IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO actor FROM app.lock_int001_session(proof);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ FOR scope IN SELECT DISTINCT r.tenant_id,r.program_id,r.cohort_id,r.group_id,r.roster_version_id
+     FROM measure.calculation_run r WHERE r.tenant_id=actor.tenant_id LOOP
+  BEGIN
+   PERFORM measure.authorize_aggregate_scopes(proof, jsonb_build_array(to_jsonb(scope)));
+   allowed := allowed || jsonb_build_array(to_jsonb(scope));
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+ END LOOP;
+ RETURN ARRAY(SELECT r.id FROM measure.calculation_run r
+   JOIN jsonb_to_recordset(allowed) a(tenant_id uuid,program_id uuid,cohort_id uuid,group_id uuid,roster_version_id uuid)
+     USING (tenant_id,program_id,cohort_id,group_id,roster_version_id)
+  WHERE (after_run IS NULL OR r.id > after_run)
+    AND NOT EXISTS (SELECT 1 FROM measure.result_status_event e WHERE (e.tenant_id,e.run_id)=(r.tenant_id,r.id))
+  ORDER BY r.id LIMIT page_size);
+END $$;
+REVOKE ALL ON FUNCTION app.m11_list_runs(text,uuid,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.m11_list_runs(text,uuid,integer) TO qisha_app;
+
 -- candidate: {"manifest": sha, "basis": text, "cells": {E,K,V,A: [trainee ids]},
 --             "contributions": {delta,post,gap: {trainee id: canonical value}}}
 CREATE FUNCTION app.m11_record_release(proof text, request jsonb, candidate jsonb) RETURNS jsonb
@@ -285,7 +311,9 @@ BEGIN
      CASE WHEN (decision->>'replay')::boolean THEN 'disclosure.replay' ELSE 'disclosure.release_decision' END,
      actor.user_id::text,actor.active_role,'R13',run.id::text,'R','permitted',
      'qisha-access-matrix-1.0.0',decision->>'release_id');
- RETURN decision;
+ RETURN decision || (SELECT jsonb_build_object(
+     'period_start',lower(c.period)::text,'period_end',upper(c.period)::text)
+   FROM core.cohort c WHERE c.tenant_id=run.tenant_id AND c.id=run.cohort_id);
 END $$;
 REVOKE ALL ON FUNCTION app.m11_record_release(text,jsonb,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_record_release(text,jsonb,jsonb) TO qisha_app;

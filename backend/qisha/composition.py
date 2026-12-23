@@ -153,7 +153,8 @@ def _valid_factor(data):
             and isinstance(assertion, str) and 1 <= len(assertion) <= 4096)
 
 
-def create_app(*, sessions, import_app=None, audit_app=None, allowed_origins=(), retry_after=None):
+def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, allowed_origins=(),
+               retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
     A trusted optional limiter returns a positive Retry-After delay or None.
@@ -199,6 +200,9 @@ def create_app(*, sessions, import_app=None, audit_app=None, allowed_origins=(),
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
                                        ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")])
         if route is None:
+            if results_app is not None and (
+                    path == "/api/v1/calculation-runs" or path.startswith("/api/v1/calculation-runs/")):
+                return results_app(env, start_response)
             if audit_app is not None and (
                     path in ("/api/v1/audit-events", "/api/v1/audit/chain-status")
                     or path.startswith("/api/v1/audit-events/")):
@@ -404,6 +408,12 @@ def create_postgres_aggregate_app(*,open_application,session_policy):
     """Mount API-M-08 using canonical session, source and receipt persistence."""
     from qisha.modules.m11.ports import create_postgres_aggregate_app as create
     return create(open_application=open_application,session_policy=session_policy)
+
+
+def create_postgres_results_app(*,open_application,session_policy):
+    """Calculation-run reads; disclosure is decided by the M11 release ledger."""
+    from qisha.modules.m11.ports import create_results_app
+    return create_results_app(open_application=open_application,session_policy=session_policy)
 
 
 def create_metrics_profile(*,service,resolve_principal,permit,proof_key):

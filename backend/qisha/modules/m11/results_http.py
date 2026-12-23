@@ -1,0 +1,100 @@
+"""API-M-02/03/04 on the current session. Refusals never describe a resource."""
+import json
+import logging
+import re
+from urllib.parse import parse_qs
+from uuid import UUID
+
+from qisha.modules.m02.ports import postgres_request_context
+from .release_postgres import ResultReleaseService
+
+_log = logging.getLogger(__name__)
+_ROOT = "/api/v1/calculation-runs"
+_PATH = re.compile(re.escape(_ROOT) + r"(?:/([^/]+)(/metrics)?)?\Z")
+_STATUS = {200: "200 OK", 401: "401 Unauthorized", 404: "404 Not Found",
+           405: "405 Method Not Allowed", 422: "422 Unprocessable Entity",
+           503: "503 Service Unavailable"}
+_TITLES = {
+    "unauthenticated": ("Unauthenticated", "\u063a\u064a\u0631 \u0645\u0635\u0627\u062f\u0642"),
+    "not_found": ("Not found", "\u063a\u064a\u0631 \u0645\u0648\u062c\u0648\u062f"),
+    "method_not_allowed": ("Method not allowed", "\u0627\u0644\u0637\u0631\u064a\u0642\u0629 \u063a\u064a\u0631 \u0645\u0633\u0645\u0648\u062d\u0629"),
+    "validation_failed": ("Validation failed", "\u0641\u0634\u0644 \u0627\u0644\u062a\u062d\u0642\u0642"),
+    "unavailable": ("Service unavailable", "\u0627\u0644\u062e\u062f\u0645\u0629 \u063a\u064a\u0631 \u0645\u062a\u0627\u062d\u0629"),
+}
+
+
+class _Refused(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status, self.code = status, code
+
+
+def _language(environ):
+    first = environ.get("HTTP_ACCEPT_LANGUAGE", "").split(",", 1)[0]
+    return "ar" if first.strip().lower().split(";", 1)[0].split("-", 1)[0] == "ar" else "en"
+
+
+def _page(query):
+    if not set(query) <= {"limit", "cursor"} or any(len(v) != 1 for v in query.values()):
+        raise _Refused(422, "validation_failed")
+    try:
+        limit = int(query.get("limit", ["50"])[0])
+        cursor = query.get("cursor", [None])[0]
+        cursor = None if cursor is None else str(UUID(cursor))
+    except ValueError:
+        raise _Refused(422, "validation_failed") from None
+    if not 1 <= limit <= 100:
+        raise _Refused(422, "validation_failed")
+    return limit, cursor
+
+
+def create_results_app(*, open_application, session_policy):
+    service = ResultReleaseService(open_application=open_application)
+
+    def dispatch(environ, language):
+        match = _PATH.match(environ.get("PATH_INFO", ""))
+        if not match:
+            raise _Refused(404, "not_found")
+        if environ.get("REQUEST_METHOD") != "GET":
+            raise _Refused(405, "method_not_allowed")
+        headers = {key[5:].replace("_", "-").lower(): value
+                   for key, value in environ.items() if key.startswith("HTTP_")}
+        normalized, proof, _, _ = postgres_request_context(headers, session_policy)
+        if normalized is None or not proof:
+            raise _Refused(401, "unauthenticated")
+        query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+        run_id, metrics = match.groups()
+        if run_id is None:
+            limit, cursor = _page(query)
+            return service.runs(proof, limit=limit, after=cursor, language=language)
+        if query:
+            raise _Refused(422, "validation_failed")
+        read = service.metrics if metrics else service.run
+        return read(proof, run_id, language=language)
+
+    def app(environ, start_response):
+        language = _language(environ)
+        status = 200
+        try:
+            payload = dispatch(environ, language)
+        except _Refused as refused:
+            status, payload = refused.status, {"code": refused.code}
+        except PermissionError as error:
+            status, code = ((401, "unauthenticated")
+                            if str(error) == "result_unauthenticated" else (404, "not_found"))
+            payload = {"code": code}
+        except Exception as error:
+            _log.error("results_request_failed type=%s", type(error).__name__)
+            status, payload = 503, {"code": "unavailable"}
+        if status != 200:
+            payload.update(type="about:blank", status=status,
+                           title=_TITLES[payload["code"]][language == "ar"])
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        start_response(_STATUS[status], [
+            ("Content-Type", ("application/json" if status == 200
+                              else "application/problem+json") + "; charset=utf-8"),
+            ("Cache-Control", "no-store"), ("Content-Language", language),
+            ("Vary", "Accept-Language"), ("Content-Length", str(len(data)))])
+        return [data]
+
+    return app

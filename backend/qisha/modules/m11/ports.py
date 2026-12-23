@@ -12,6 +12,12 @@ def create_postgres_aggregate_app(**bindings):
     return create_aggregate_app(**bindings)
 
 
+def create_results_app(**bindings):
+    """API-M-02/03/04 bound to the current session and the release ledger."""
+    from .results_http import create_results_app as create
+    return create(**bindings)
+
+
 def create_result_release_service(**bindings):
     """Bind the history-aware release of persisted R13 results."""
     from .release_postgres import ResultReleaseService
