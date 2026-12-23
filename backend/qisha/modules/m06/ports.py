@@ -34,6 +34,18 @@ def verify_persisted_result(request, rows):
     return _verified_evidence([request], rows).result
 
 
+def member_evidence(request, row):
+    """Private per-person cell membership and contributions for the release ledger."""
+    from .release_evidence import member_evidence as derive
+    return derive(request, row)
+
+
+def release_projection(result, released, statistics, *, language="en"):
+    """Closed payload for exactly the cells and statistics the ledger released."""
+    from .release_evidence import release_projection as project
+    return project(result, released, statistics, language=language)
+
+
 def create_metrics_app(service, **bindings):
     """Legacy composition port; concrete PostgreSQL profiles bind authority separately."""
     from .metrics_http import create_metrics_app as create

@@ -12,6 +12,12 @@ def create_postgres_aggregate_app(**bindings):
     return create_aggregate_app(**bindings)
 
 
+def create_result_release_service(**bindings):
+    """Bind the history-aware release of persisted R13 results."""
+    from .release_postgres import ResultReleaseService
+    return ResultReleaseService(**bindings)
+
+
 def create_persisted_result_source(**bindings):
     """Bind the concrete canonical R13 measurement source without a proof callback."""
     from .results_postgres import PersistedResultSource
