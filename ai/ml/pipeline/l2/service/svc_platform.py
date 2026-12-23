@@ -1,5 +1,6 @@
 """The v1.21 platform on PostgreSQL. Domain rules are inherited; this class only adds: the persistent seams, the real-serving guard, deferred denial audit and job hooks."""
 import contextlib
+import json
 
 import svc_db as db
 import svc_obs as obs
@@ -69,8 +70,32 @@ class ServicePlatform(pl.Platform):
         self._vc.clear()
 
     def _view(self, t):
-        self.canon.sync(t)  # another unit or process may have ingested since this unit last looked
+        if self.canon.sync(t):  # another unit or process may have ingested, or deleted learner data, since this unit last looked
+            self._vc.clear()
         return super()._view(t)
+
+    # -- governed deletion (the ML side of a retention-and-rights hook) --------------------------------------------------------------------------------------------
+    DELETION_CATEGORIES = ("ml.learner_data",)
+
+    def delete_learner_data(self, ctx, category, job_id, schedule_version_ref, tenant_id=None):
+        """Deletes the tenant's learner-level data (canonical records, quarantine, prediction log, dataset snapshots) and returns a verifiable receipt; a replay of the same
+        (category, job, schedule) returns the same receipt. Whether the deletion is AUTHORISED (an approved retention schedule, who may ask) is the caller's decision: this
+        only verifies the caller's tenant and role. Models trained on the deleted datasets lose their lineage and are revoked."""
+        t = self._auth(ctx, tenant_id, (pl.PLAT_REV,))
+        if category not in self.DELETION_CATEGORIES:
+            raise bs.Refused("deletion_category_unsupported")
+        bs.safe_id(job_id, "job_id")
+        bs.safe_id(schedule_version_ref, "schedule_version_ref")
+        with self._locks.get(t):
+            replay = self.conn.execute("SELECT 1 FROM qisha_ml.deletion_receipts WHERE tenant_id = %s AND category = %s AND job_id = %s AND schedule_version_ref = %s",
+                                       (t, category, job_id, schedule_version_ref)).fetchone() is not None
+            body = self.conn.execute("SELECT qisha_ml.delete_learner_data(%s, %s, %s)", (t, job_id, schedule_version_ref)).fetchone()[0]
+            receipt = json.loads(body)
+            models = self._propagate_revocation(t)
+            if not replay:
+                self._event(t, "LEARNER_DATA_DELETED", job_id=job_id, verification_ref=receipt["verification_ref"], models_revoked=models)
+        self.reset_caches()
+        return dict(receipt, replayed=replay, models_revoked=models)
 
     def _event(self, tenant, etype, **f):
         out = super()._event(tenant, etype, **f)

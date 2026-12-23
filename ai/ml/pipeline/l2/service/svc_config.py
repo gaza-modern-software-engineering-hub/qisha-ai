@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import svc_paths  # noqa: F401
 import q21_sim as sim
 
-SERVICE_VERSION = "1.22.0"
+SERVICE_VERSION = "1.23.0"
 ENVIRONMENTS = ("development", "test", "production")
 ASYMMETRIC = ("RS256", "RS384", "RS512", "ES256", "ES384", "PS256", "EdDSA")
 NON_PRODUCTION = ("development", "test")

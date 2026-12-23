@@ -197,7 +197,7 @@ def create_app(settings=None, pool_size=8):
                         audit(unit, who, who.tenant, audit_as, outcome, request)
 
     def op(method, suffix, operation_id, role, added=False, **kw):
-        extra = {"x-required-role": role, **({"x-added-in": "1.22.0"} if added else {})}
+        extra = {"x-required-role": role, **({"x-added-in": added if isinstance(added, str) else "1.22.0"} if added else {})}
         return app.api_route(BASE + suffix, methods=[method], operation_id=operation_id, openapi_extra=extra, dependencies=[__import__("fastapi").Depends(bearer)], responses=errors,
                              tags=["qale"], **kw)
 
@@ -412,6 +412,11 @@ def create_app(settings=None, pool_size=8):
     @op("POST", "/revocations", "revokeData", REV)
     def revoke(tenant_id: str, body: m.RevocationIn, request: Request):
         return operate(request, tenant_id, lambda u, c: u.revoke(c, body.scope, body.ids, body.reason), True, "revokeData")
+
+    @op("POST", "/retention/deletions", "deleteLearnerData", "platform_reviewer", added="1.23.0")
+    def delete_learner_data(tenant_id: str, body: m.DeletionIn, request: Request):
+        """Governed deletion of the tenant's learner-level data with a verifiable receipt. The caller (the retention module) decides that the deletion is authorised."""
+        return operate(request, tenant_id, lambda u, c: u.delete_learner_data(c, body.category, body.job_id, body.schedule_version_ref), True, "deleteLearnerData")
 
     @op("GET", "/lifecycle-events", "getLifecycleEvents", ANY)
     def events(tenant_id: str, request: Request):

@@ -72,6 +72,12 @@ class RevocationIn(Body):
     reason: str = Field(max_length=40)
 
 
+class DeletionIn(Body):
+    category: Literal["ml.learner_data"]
+    job_id: Ident = Field(min_length=1, max_length=96)
+    schedule_version_ref: Ident = Field(min_length=1, max_length=96)
+
+
 class LearnerQuery(Body):
     learner_id: Ident = Field(max_length=64)
     course_id: Ident = Field(max_length=64)

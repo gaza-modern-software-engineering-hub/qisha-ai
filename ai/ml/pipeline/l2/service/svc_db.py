@@ -6,7 +6,7 @@ import psycopg
 
 import svc_paths  # noqa: F401
 
-SCHEMA_HEAD = "0001"
+SCHEMA_HEAD = "0002"
 MIGRATIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
 
 

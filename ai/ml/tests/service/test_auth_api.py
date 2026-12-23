@@ -100,7 +100,8 @@ class TenantBoundary(Shared):
         for suffix, body in (("/config", {"domains": ["ONLINE"], "objectives": [kit.WD], "prediction_offset_days": 1}), ("/record-batches", {"items": [{"entity": "learner", "record": {}}]}),
                              ("/records", {"entity": "learner", "record": {}}), ("/outcomes", {"record": {}}), ("/measurements", q), ("/predictions", q), ("/datasets", {}),
                              ("/training-requests", {"dataset_ids": [self.dsb], "partition": part}), ("/evaluations", {"dataset_ids": [self.dsb], "partition": part}),
-                             ("/review", {"decision": "APPROVE"}), ("/revocations", {"scope": "learners", "ids": ["L1"], "reason": "CONSENT_WITHDRAWN"})):
+                             ("/review", {"decision": "APPROVE"}), ("/revocations", {"scope": "learners", "ids": ["L1"], "reason": "CONSENT_WITHDRAWN"}),
+                             ("/retention/deletions", {"category": "ml.learner_data", "job_id": "J1", "schedule_version_ref": "S1"})):
             if path.endswith(suffix) and method in ("post", "put"):
                 return body
         return None
@@ -154,7 +155,7 @@ class Contract(Shared):
         for path, methods in self.client.app.openapi()["paths"].items():
             if "{tenant_id}" in path:
                 for spec in methods.values():
-                    self.assertEqual(spec["operationId"] not in old, spec.get("x-added-in") == "1.22.0", spec["operationId"])
+                    self.assertEqual(spec["operationId"] not in old, bool(spec.get("x-added-in")) and spec["x-added-in"] in ("1.22.0", "1.23.0"), spec["operationId"])
                     self.assertTrue(spec.get("security"), spec["operationId"])
 
     def test_errors_have_one_shape_and_echo_no_submitted_values(self):
@@ -176,7 +177,7 @@ class Operations(Shared):
         self.assertEqual(self.client.get("/health").json(), {"status": "alive"})
         ready = self.client.get("/ready").json()
         self.assertTrue(ready["ready"], ready)
-        self.assertEqual(self.client.get("/version").json()["service_version"], "1.22.0")
+        self.assertEqual(self.client.get("/version").json()["service_version"], "1.23.0")
         text = self.client.get("/metrics").text
         self.assertIn("qisha_ml_http_requests_total", text)
         for private in ("T-A", "T-B", "L10000"):
