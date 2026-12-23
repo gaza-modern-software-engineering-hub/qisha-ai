@@ -125,7 +125,7 @@ class DashboardTests(unittest.TestCase):
         dashboard({"E": 40, "K": 25, "V": 32, "A": 16},
                   proof=lambda scope: scopes.append(scope) or True)
         self.assertNotEqual(scopes[0], scopes[1])
-        self.assertNotIn("40", repr(scopes[0][-1]))
+        self.assertRegex(scopes[0][-1], r"\A[0-9a-f]{64}\Z")
 
     def test_complement_and_boundary_hold_before_proof(self):
         calls = []
@@ -496,24 +496,26 @@ class MetricsHttpTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             create_metrics_profile(
                 service=Service(), resolve_principal=lambda environ: {},
-                permit=lambda *args: True, proof_key=bad_key,
-                disclosure_proof=lambda scope: True)
+                permit=lambda *args: True, proof_key=bad_key)
 
-    def test_composition_requires_complete_bindings(self):
-        app = create_metrics_profile(
-            service=Service(),
-            resolve_principal=lambda environ: dict(PRINCIPAL),
-            permit=lambda *args: True, proof_key="k",
-            disclosure_proof=lambda scope: True)
-        self.assertTrue(call(
-            app, "/api/v1/calculation-runs/run1/metrics")[0]
-            .startswith("200"))
-        with self.assertRaises(ValueError):
+    def test_composition_withholds_until_release_history_exists(self):
+        bindings = {
+            "service": Service(),
+            "resolve_principal": lambda environ: dict(PRINCIPAL),
+            "permit": lambda *args: True,
+        }
+        app = create_metrics_profile(proof_key="k", **bindings)
+        for suffix in ("/run1", "/run1/metrics"):
+            status, _, _ = call(app, "/api/v1/calculation-runs" + suffix)
+            self.assertTrue(status.startswith("404"), suffix)
+        _, _, body = call(app, "/api/v1/calculation-runs")
+        self.assertEqual(body["state"], "withheld")
+        self.assertEqual(body["items"], [])
+        with self.assertRaises(TypeError):
             create_metrics_profile(
-                service=Service(),
-                resolve_principal=lambda environ: dict(PRINCIPAL),
-                permit=lambda *args: True, proof_key="",
-                disclosure_proof=lambda scope: True)
+                proof_key="k", disclosure_proof=lambda scope: True, **bindings)
+        with self.assertRaises(ValueError):
+            create_metrics_profile(proof_key="", **bindings)
 
 
 if __name__ == "__main__":

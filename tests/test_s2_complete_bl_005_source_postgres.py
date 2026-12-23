@@ -4,7 +4,10 @@ Uses the real approved-definition, leased-worker and committed-run producer.
 Every read goes through the audited SQL authority; no permit callback exists.
 """
 import os
+import threading
+import time
 import unittest
+from unittest import mock
 
 import test_s1_bl_027_aggregate_command_postgres as producer
 
@@ -25,19 +28,20 @@ class PersistedResultSourcePostgresTests(unittest.TestCase):
         with client.fixture.connect() as db:
             return [tuple(row) for row in db.execute(
                 "SELECT outcome,reason_code FROM audit.audit_event "
-                "WHERE tenant_id=%s AND event_type='measurement.aggregate_access' "
+                "WHERE tenant_id=%s AND resource_type='R13' "
+                "AND event_type IN ('measurement.aggregate_access','access.decision') "
                 "ORDER BY occurred_at", (client.tenant_id,)).fetchall()]
 
     def _read(self, source, proof, request):
         scope = {k: v for k, v in request.items() if k != "run_id"}
         return source.current(proof, scope=scope, run_id=request["run_id"])
 
-    def _assert_refused(self, client, source, proof, request, event):
+    def _assert_refused(self, client, source, proof, request, *events):
         before = self._events(client)
         with self.assertRaises(PermissionError) as raised:
             self._read(source, proof, request)
         self.assertEqual(str(raised.exception), "aggregate_unavailable")
-        self.assertEqual(self._events(client)[len(before):], [event])
+        self.assertEqual(self._events(client)[len(before):], list(events))
         with client.fixture.connect() as db:
             self.assertEqual(db.execute(
                 "SELECT count(*) FROM measure.aggregate_read_context").fetchone()[0], 0)
@@ -60,6 +64,10 @@ class PersistedResultSourcePostgresTests(unittest.TestCase):
             again = self._read(source, proof, requests[0])
             self.assertEqual(first, again)
             self.assertEqual((first["E"], first["K"], first["V"], first["A"]), (2, 2, 2, 2))
+            from qisha.modules.m06.provenance_postgres import load_run
+            scope = {k: v for k, v in requests[0].items() if k != "run_id"}
+            with client.fixture.connect() as db:
+                self.assertEqual(load_run(db, scope, requests[0]["run_id"]).result, first)
             second = self._read(source, proof, requests[1])
             self.assertEqual((second["E"], second["K"], second["V"], second["A"]), (6, 6, 6, 0))
             self.assertEqual(self._events(client)[len(before):], [("permitted", None)] * 3)
@@ -75,19 +83,62 @@ class PersistedResultSourcePostgresTests(unittest.TestCase):
 
         self._with_sources(check)
 
-    def test_run_from_another_group_is_withheld_and_access_stays_audited(self):
+    def test_run_from_another_group_is_withheld_and_refusal_is_audited(self):
         def check(client, proof, application, requests, source):
             crossed = dict(requests[0], run_id=requests[1]["run_id"])
-            self._assert_refused(client, source, proof, crossed, ("permitted", None))
+            self._assert_refused(client, source, proof, crossed, ("permitted", None),
+                                 ("denied", "aggregate_unavailable"))
 
         self._with_sources(check)
 
-    def test_stale_result_is_withheld_and_access_stays_audited(self):
+    def test_stale_result_is_withheld_and_refusal_is_audited(self):
         def check(client, proof, application, requests, source):
             with client.fixture.connect() as db:
                 db.execute("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
                            "VALUES(%s,%s,'stale')", (client.tenant_id, requests[0]["run_id"]))
-            self._assert_refused(client, source, proof, requests[0], ("permitted", None))
+            self._assert_refused(client, source, proof, requests[0], ("permitted", None),
+                                 ("denied", "aggregate_unavailable"))
+
+        self._with_sources(check)
+
+    def test_verifier_fault_is_refused_without_losing_the_audit(self):
+        def check(client, proof, application, requests, source):
+            with mock.patch("qisha.modules.m11.results_postgres.verify_persisted_result",
+                            side_effect=AttributeError("malformed evidence")):
+                self._assert_refused(client, source, proof, requests[0], ("permitted", None),
+                                     ("denied", "aggregate_unavailable"))
+
+        self._with_sources(check)
+
+    def test_run_marked_stale_while_the_read_waits_is_withheld(self):
+        def check(client, proof, application, requests, source):
+            outcome = []
+
+            def read():
+                try:
+                    outcome.append(("released", self._read(source, proof, requests[0])["E"]))
+                except PermissionError as error:
+                    outcome.append(("refused", str(error)))
+
+            reader = threading.Thread(target=read, daemon=True)
+            with client.fixture.connect() as marker, client.fixture.connect() as observer:
+                marker.autocommit = observer.autocommit = True
+                with marker.transaction():
+                    marker.execute("SELECT id FROM measure.calculation_run "
+                                   "WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                                   (client.tenant_id, requests[0]["run_id"]))
+                    marker.execute("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
+                                   "VALUES(%s,%s,'stale')",
+                                   (client.tenant_id, requests[0]["run_id"]))
+                    reader.start()
+                    deadline = time.monotonic() + 20
+                    while not observer.execute(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE usename='qisha_app' AND wait_event_type='Lock'").fetchone()[0]:
+                        self.assertLess(time.monotonic(), deadline, "read never waited on the run")
+                        time.sleep(0.05)
+            reader.join(20)
+            self.assertEqual(outcome, [("refused", "aggregate_unavailable")])
 
         self._with_sources(check)
 

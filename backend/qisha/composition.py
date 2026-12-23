@@ -406,9 +406,9 @@ def create_postgres_aggregate_app(*,open_application,session_policy):
     return create(open_application=open_application,session_policy=session_policy)
 
 
-def create_metrics_profile(*,service,resolve_principal,permit,proof_key,disclosure_proof):
-    """Preserve the original PR46 adapter contract for existing bounded clients."""
-    if service is None or not all(callable(value) for value in (resolve_principal,permit,disclosure_proof)) or not proof_key:
+def create_metrics_profile(*,service,resolve_principal,permit,proof_key):
+    """PR46 read adapter. Every disclosure stays withheld: no M11 release-history proof exists."""
+    if service is None or not all(callable(value) for value in (resolve_principal,permit)) or not proof_key:
         raise ValueError("metrics_bindings_required")
     try:
         if isinstance(proof_key,str):proof_key.encode("utf-8")
@@ -417,4 +417,4 @@ def create_metrics_profile(*,service,resolve_principal,permit,proof_key,disclosu
         raise ValueError("metrics_bindings_required") from None
     from qisha.modules.m06.ports import create_metrics_app
     return create_metrics_app(service,resolve_principal=resolve_principal,permit=permit,
-                              proof_key=proof_key,disclosure_proof=disclosure_proof)
+                              proof_key=proof_key,disclosure_proof=None)

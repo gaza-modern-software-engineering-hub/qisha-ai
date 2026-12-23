@@ -3,8 +3,36 @@
 Private source only. Public release requires the actual M11 joint-history
 ledger transaction; this module grants no disclosure permission.
 """
-from qisha.modules.m02.ports import read_postgres_aggregate_inputs
+from uuid import uuid4
+
+from psycopg.rows import tuple_row
+
+from qisha.modules.m02.ports import (
+    postgres_current_session, read_postgres_aggregate_inputs,
+)
 from qisha.modules.m06.ports import verify_persisted_result
+from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
+from qisha.modules.m12.ports import append_postgres_event
+
+
+def _record_refusal(sql, session_proof):
+    """Record the outcome of an authorized read that released nothing."""
+    actor = postgres_current_session(sql, session_proof)
+    if actor is None:
+        raise OSError("result_audit_unavailable")
+    with sql.cursor(row_factory=tuple_row) as cursor:
+        now = cursor.execute("SELECT clock_timestamp()").fetchone()[0]
+    event = AuditEvent(
+        event_id=str(uuid4()), occurred_at=now,
+        event_type="access.decision",
+        tenant_id=actor.tenant_id, actor_id=actor.user_id,
+        actor_role=actor.role.value, resource_type="R13", resource_id=None,
+        action="R", outcome=AuditOutcome.DENIED,
+        reason_code="aggregate_unavailable", policy_version=None,
+        reference=None, before_reference=None, after_reference=None,
+        coi_result=None)
+    if not append_postgres_event(sql, event):
+        raise OSError("result_audit_unavailable")
 
 
 class PersistedResultSource:
@@ -24,7 +52,12 @@ class PersistedResultSource:
         rows = read_postgres_aggregate_inputs(sql, session_proof, [request])
         try:
             result = verify_persisted_result(request, rows)
-        except (PermissionError, ValueError, TypeError, KeyError):
+        except Exception:
+            # Verification is pure Python over fetched rows, so the
+            # transaction is still usable. A NULL row is the SQL denial
+            # sentinel, whose audit event already exists.
+            if not (rows and rows[0][0] is None):
+                _record_refusal(sql, session_proof)
             return None
         return result, rows[0]
 
