@@ -19,6 +19,7 @@ import svc_paths  # noqa: F401
 import svc_config
 import svc_db as db
 import svc_jobs as jobs
+from svc_limits import BodyLimitMiddleware
 import svc_models as m
 import svc_obs as obs
 import q21_base as bs
@@ -107,20 +108,17 @@ def create_app(settings=None, pool_size=8):
     bearer = HTTPBearer(auto_error=False, description="JWT from the institution's identity provider; carries the tenant and roles claims")
 
     # ---------------------------------------------------------------------------------------------------------------- middleware and errors
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)  # innermost: observe (below) still logs and counts a refusal
     @app.middleware("http")
     async def observe(request: Request, call_next):
         cid = request.headers.get("x-correlation-id", "")
         request.state.correlation_id = cid if bs.SAFE.match(cid) else uuid.uuid4().hex
         started = time.perf_counter()
-        length = request.headers.get("content-length")
-        if length is not None and (not length.isdigit() or int(length) > settings.max_body_bytes):
-            response = _error(request, 413, "validation", "body_too_large", "request body exceeds the configured limit")
-        else:
-            try:
-                response = await call_next(request)
-            except Exception as err:  # never leak internals
-                obs.event("unhandled_error", correlation_id=request.state.correlation_id, exception_type=type(err).__name__)
-                response = _error(request, 500, "internal", "internal_error", "the request failed; see the service log with the correlation id")
+        try:
+            response = await call_next(request)
+        except Exception as err:  # never leak internals
+            obs.event("unhandled_error", correlation_id=request.state.correlation_id, exception_type=type(err).__name__)
+            response = _error(request, 500, "internal", "internal_error", "the request failed; see the service log with the correlation id")
         route = getattr(request.scope.get("route"), "path", "unmatched")
         seconds = time.perf_counter() - started
         metrics.observe_request(route, request.method if request.method in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS") else "OTHER", response.status_code, seconds)
@@ -192,9 +190,11 @@ def create_app(settings=None, pool_size=8):
                 outcome = "ERROR:" + type(err).__name__
                 raise
             finally:
-                if audit_as and known and not unit.conn.closed and not unit.conn.broken:
+                denied = outcome.startswith("Denied")  # a missing permission is always audited, also on operations that are otherwise not
+                if (audit_as or denied) and known and not unit.conn.closed and not unit.conn.broken:
+                    name = audit_as or getattr(request.scope.get("route"), "operation_id", None) or "unknown_operation"
                     with unit.session(who.tenant):
-                        audit(unit, who, who.tenant, audit_as, outcome, request)
+                        audit(unit, who, who.tenant, name, outcome, request)
 
     def op(method, suffix, operation_id, role, added=False, **kw):
         extra = {"x-required-role": role, **({"x-added-in": "1.22.0"} if added else {})}

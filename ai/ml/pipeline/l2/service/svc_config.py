@@ -35,6 +35,9 @@ class Settings:
     lock_timeout_ms: int = 10000
     max_body_bytes: int = 2_000_000
     metrics_token: str = field(default="", repr=False)
+    jwks_min_refresh_seconds: int = 30  # unknown key id -> at most one re-read of the JWKS file per interval
+    jwks_max_age_seconds: int = 300  # keys are re-read at least this often while the service is in use, so a removed (revoked) key stops being trusted
+    max_token_seconds: int = 86400  # tokens whose exp - iat is longer are refused
 
 
 def load(env=None):
@@ -81,4 +84,5 @@ def load(env=None):
     return Settings(environment=mode_env, database_url=e["ML_DATABASE_URL"], artifact_root=e["ML_ARTIFACT_ROOT"], auth_mode=auth, issuer=e["ML_AUTH_ISSUER"], audience=e["ML_AUTH_AUDIENCE"],
                     algorithms=algs, public_key=public_key, jwks_file=jwks, dev_secret=secret, tenant_claim=e.get("ML_AUTH_TENANT_CLAIM", "tenant_id"), roles_claim=e.get("ML_AUTH_ROLES_CLAIM", "roles"),
                     serving_mode=serving, policy=policy, lock_timeout_ms=int(e.get("ML_LOCK_TIMEOUT_MS", "10000")), max_body_bytes=int(e.get("ML_MAX_BODY_BYTES", "2000000")),
-                    metrics_token=e.get("ML_METRICS_TOKEN", ""))
+                    metrics_token=e.get("ML_METRICS_TOKEN", ""), jwks_min_refresh_seconds=int(e.get("ML_AUTH_JWKS_MIN_REFRESH_SECONDS", "30")),
+                    max_token_seconds=int(e.get("ML_AUTH_MAX_TOKEN_SECONDS", "86400")), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))

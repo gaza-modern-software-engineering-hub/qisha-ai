@@ -112,8 +112,12 @@ class DbStore:
             return self.artifacts.load(tenant, obj["artifact_sha256"])
         return obj
 
+    fence = None  # set by a worker: called before every registry write; it raises if the worker no longer owns its job
+
     def write(self, parts, obj, exclusive=False):
         table, tenant, key = route(parts)
+        if self.fence is not None:
+            self.fence(table)
         if table == "model_artifacts" and self.artifacts is not None:
             obj = {"artifact_sha256": self.artifacts.save(tenant, obj), "format": "canonical-json"}
         payload, digest = bs.canon(obj), bs.sha(obj)

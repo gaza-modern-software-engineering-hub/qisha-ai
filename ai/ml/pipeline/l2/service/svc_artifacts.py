@@ -23,7 +23,9 @@ class LocalArtifactStore:
         digest = bs.sha(obj)
         try:
             path = self._path(tenant, digest)
-            if not os.path.exists(path):
+            if os.path.exists(path):
+                os.utime(path)  # re-use counts as fresh, so reconciliation cannot treat a file a publication is about to reference as stale
+            else:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 tmp = path + ".tmp-" + uuid.uuid4().hex
                 with open(tmp, "x", encoding="utf-8", newline="\n") as f:

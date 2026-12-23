@@ -14,9 +14,18 @@ class Unavailable(RuntimeError):
     """The database cannot be reached or is busy; the request may be retried."""
 
 
+def connect_timeout():
+    """Seconds to wait for a new database connection: ML_DB_CONNECT_TIMEOUT_SECONDS, default 5, kept within 1..120."""
+    try:
+        value = int(os.environ.get("ML_DB_CONNECT_TIMEOUT_SECONDS", "5"))
+    except ValueError:
+        return 5
+    return min(max(value, 1), 120)
+
+
 def connect(url, lock_timeout_ms=10000):
     try:
-        conn = psycopg.connect(url, autocommit=True, connect_timeout=5)
+        conn = psycopg.connect(url, autocommit=True, connect_timeout=connect_timeout())
     except psycopg.OperationalError as err:
         raise Unavailable("database_unreachable") from err
     conn.execute("SELECT set_config('lock_timeout', %s, false)", (str(int(lock_timeout_ms)),))

@@ -11,7 +11,10 @@ import os
 import signal
 import sys
 import threading
+import time
 import uuid
+
+import psycopg
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_paths  # noqa: E402,F401
@@ -24,6 +27,10 @@ from svc_platform import ServicePlatform  # noqa: E402
 ACTIVE = ("VALIDATING", "RUNNING", "EVALUATING")
 LEASE_SECONDS = 30
 COLUMNS = "job_id, tenant_id, kind, state, attempts, max_attempts, failure_reason, result, correlation_id, payload, principal, roles, request_id"
+
+
+class LeaseLost(Exception):
+    """This worker no longer owns the job (its lease expired or another worker took over). It must stop and change nothing."""
 
 
 def _job(row):
@@ -106,7 +113,7 @@ class Worker:
     def _set(self, conn, job_id, state, **fields):
         """Only the lease owner may move a job; a worker that lost its lease changes nothing."""
         sets = ["state = %s", "updated_at = now()"] + ["%s = %%s" % k for k in fields]
-        cur = conn.execute("UPDATE qisha_ml.jobs SET " + ", ".join(sets) + " WHERE job_id = %s AND lease_owner = %s AND state = ANY(%s)",
+        cur = conn.execute("UPDATE qisha_ml.jobs SET " + ", ".join(sets) + " WHERE job_id = %s AND lease_owner = %s AND state = ANY(%s) AND lease_expires_at > now()",
                            (state, *fields.values(), job_id, self.id, list(ACTIVE)))
         return cur.rowcount == 1
 
@@ -146,7 +153,7 @@ class Worker:
         return "QUEUED", why + ":requeued"
 
     # ---------------------------------------------------------------------------------------------------------------- execution
-    def _heartbeat(self, job_id, stop):
+    def _heartbeat(self, job_id, stop, lost=None):
         conn = None
         while not stop.wait(self.lease / 3.0):
             try:
@@ -158,6 +165,8 @@ class Worker:
                                        (self.lease, job_id, self.id, list(ACTIVE))).rowcount
                 if renewed != 1:
                     obs.event("lease_lost", job_id=job_id, worker_id=self.id)
+                    if lost is not None:
+                        lost.set()
                     break
             except Exception as err:  # a database blip must not silently end the heartbeat
                 obs.event("heartbeat_error", job_id=job_id, exception_type=type(err).__name__, worker_id=self.id)
@@ -167,9 +176,17 @@ class Worker:
 
     def execute(self, job):
         p, job_id, tenant, args = self.platform, job["job_id"], job["tenant_id"], dict(job["payload"])
-        stop = threading.Event()
-        hb = threading.Thread(target=self._heartbeat, args=(job_id, stop), daemon=True)
+        stop, lost = threading.Event(), threading.Event()
+        hb = threading.Thread(target=self._heartbeat, args=(job_id, stop, lost), daemon=True)
         hb.start()
+
+        def fence(table):
+            """Authoritative ownership check before any registry write: the job row must still name this worker and its lease must be live."""
+            if lost.is_set() or self.conn.execute("SELECT 1 FROM qisha_ml.jobs WHERE job_id = %s AND lease_owner = %s AND state = ANY(%s) AND lease_expires_at > now()",
+                                                  (job_id, self.id, list(ACTIVE))).fetchone() is None:
+                lost.set()
+                raise LeaseLost(job_id)
+        p.db_store.fence = fence
 
         def progress(etype, fields):
             state = {"TRAINING_REQUESTED": "RUNNING", "CANDIDATE_REGISTERED": "EVALUATING"}.get(etype)
@@ -190,8 +207,13 @@ class Worker:
                     result = p.evaluate_candidate(ctx, args["version"], args["dataset_ids"], args["partition"])
                 failed = result.get("status_of_request") == "REFUSED"
                 self._record_experiment(ctx, job, result)
-                self._set(self.conn, job_id, "FAILED" if failed else "COMPLETED", result=json.dumps(result, sort_keys=True), failure_reason=result.get("status") if failed else None,
-                          lease_expires_at=None)
+                if not self._set(self.conn, job_id, "FAILED" if failed else "COMPLETED", result=json.dumps(result, sort_keys=True), failure_reason=result.get("status") if failed else None,
+                                 lease_expires_at=None):
+                    obs.event("lease_lost_final_update_ignored", job_id=job_id, worker_id=self.id, correlation_id=job["correlation_id"])
+                    self._audit_lease_lost(tenant, job)
+        except LeaseLost:  # nothing is published, no job state is touched and no recovery runs under the new owner's feet; only an append-only audit row records it
+            obs.event("lease_lost_abort", job_id=job_id, worker_id=self.id, correlation_id=job["correlation_id"])
+            self._audit_lease_lost(tenant, job)
         except (bs.Refused, bs.Denied) as err:  # a gate said no: final, not retried
             self._fail(job_id, tenant, str(err)[:300])
         except Exception as err:  # infrastructure or defect: the platform state is reconciled first, retry only if nothing was consumed
@@ -199,6 +221,7 @@ class Worker:
             self._interrupted(job, tenant, type(err).__name__)
         finally:
             p.on_event = None
+            p.db_store.fence = None
             stop.set()
             hb.join(timeout=5)
             if not self.conn.closed:
@@ -207,6 +230,14 @@ class Worker:
         if out:
             obs.event("job_finished", job_id=job_id, job_state=out["state"], worker_id=self.id, correlation_id=job["correlation_id"], attempt=out["attempts"])
         return out
+
+    def _audit_lease_lost(self, tenant, job):
+        try:
+            db.set_tenant(self.conn, tenant)
+            self.conn.execute("INSERT INTO qisha_ml.audit_log (tenant_id, principal, operation, outcome, correlation_id, detail) VALUES (%s, %s, 'worker_lease_lost', 'aborted', %s, %s)",
+                              (tenant, "worker:" + self.id, job["correlation_id"], json.dumps({"job_id": job["job_id"]})))
+        except psycopg.Error as err:
+            obs.event("audit_failed", worker_id=self.id, exception_type=type(err).__name__)
 
     def _fail(self, job_id, tenant, reason):
         db.set_tenant(self.conn, tenant)
@@ -246,15 +277,34 @@ class Worker:
         job = self.claim()
         return self.execute(job) if job else None
 
-    def run(self, poll_seconds=1.0):
+    def reconnect(self):
+        """Replace both database connections after the database restarted or cut them off."""
+        for c in (self.conn, getattr(self.platform, "conn", None)):
+            try:
+                if c is not None and not c.closed:
+                    c.close()
+            except psycopg.Error:
+                pass
+        self.conn = db.connect(self.url, lock_timeout_ms=120000)
+        second = db.connect(self.url, lock_timeout_ms=120000)
+        self.platform = ServicePlatform(second, self.settings)
+
+    def run(self, poll_seconds=1.0, max_backoff=30.0):
         obs.event("worker_started", worker_id=self.id)
+        backoff = poll_seconds
         while not self.stopping.is_set():
             try:
                 if self.run_once() is None:
                     self.stopping.wait(poll_seconds)
-            except db.Unavailable as err:
-                obs.event("worker_waiting", worker_id=self.id, error_code=str(err))
-                self.stopping.wait(poll_seconds)
+                backoff = poll_seconds
+            except (db.Unavailable, psycopg.Error, OSError) as err:  # database restarted or unreachable: wait, reconnect, never die and never publish anything meanwhile
+                obs.event("worker_waiting", worker_id=self.id, error_code=type(err).__name__)
+                self.stopping.wait(backoff)
+                backoff = min(backoff * 2, max_backoff)
+                try:
+                    self.reconnect()
+                except (db.Unavailable, psycopg.Error, OSError):
+                    pass
 
 
 def main(argv=None):

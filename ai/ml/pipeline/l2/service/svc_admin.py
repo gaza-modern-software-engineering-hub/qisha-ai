@@ -70,6 +70,11 @@ def main(argv=None):
     r.add_argument("tenant")
     r.add_argument("--rights", default=None)
     r.add_argument("--expires-at", type=float, default=None)
+    rc = sub.add_parser("reconcile-artifacts")
+    rc.add_argument("--tenant", default=None)
+    rc.add_argument("--execute", action="store_true", help="without this flag nothing is changed (dry run)")
+    rc.add_argument("--grace-seconds", type=int, default=3600)
+    rc.add_argument("--purge-after-seconds", type=int, default=7 * 86400)
     c = sub.add_parser("set-clock")
     c.add_argument("now", type=float)
     t = sub.add_parser("dev-token")
@@ -93,6 +98,11 @@ def main(argv=None):
         platform(url, svc_config.load()).conn.close()  # freezes the policy and creates the platform identity
     elif a.cmd == "register-tenant":
         print(json.dumps(register_tenant(url, svc_config.load(), a.tenant, a.rights, a.expires_at)))
+    elif a.cmd == "reconcile-artifacts":
+        import svc_reconcile
+        conn = db.connect(url)
+        print(json.dumps(svc_reconcile.reconcile(conn, svc_config.load().artifact_root, a.tenant, a.execute, a.grace_seconds, a.purge_after_seconds), indent=1))
+        conn.close()
     elif a.cmd == "set-clock":
         set_clock(url, svc_config.load(), a.now)
     return 0

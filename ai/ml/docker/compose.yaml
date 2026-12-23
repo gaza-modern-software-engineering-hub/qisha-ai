@@ -3,6 +3,7 @@ name: qisha-ml
 services:
   db:
     image: postgres:17
+    mem_limit: 512m
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
       POSTGRES_DB: qisha_ml
@@ -23,6 +24,7 @@ services:
     command: ["sh", "-c", "python pipeline/l2/service/svc_admin.py migrate && python pipeline/l2/service/svc_admin.py create-logins && python pipeline/l2/service/svc_admin.py init"]
     volumes: [artifacts:/var/lib/qisha/artifacts]
   api:
+    mem_limit: 512m
     build: {context: .., dockerfile: docker/Dockerfile}
     depends_on: {setup: {condition: service_completed_successfully}}
     env_file: .env
@@ -33,6 +35,7 @@ services:
     ports: ["127.0.0.1:8000:8000"]
     volumes: [artifacts:/var/lib/qisha/artifacts]
   worker:
+    mem_limit: 1g
     build: {context: .., dockerfile: docker/Dockerfile}
     depends_on: {setup: {condition: service_completed_successfully}}
     env_file: .env

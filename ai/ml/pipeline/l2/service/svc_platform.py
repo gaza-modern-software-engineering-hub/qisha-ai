@@ -17,7 +17,7 @@ class ServicePlatform(pl.Platform):
         self.conn, self.settings = conn, settings
         self.denials = []
         self.on_event = None
-        store = DbStore(conn, LocalArtifactStore(settings.artifact_root))
+        store = self.db_store = DbStore(conn, LocalArtifactStore(settings.artifact_root))
         super().__init__(None, settings.policy, store=store, canon=DbCanonicalStore(conn), locks=DbLocks(conn))
 
     # -- serving guard ----------------------------------------------------------------------------------------------------------------------------------------------

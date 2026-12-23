@@ -56,6 +56,10 @@ def cluster():
     return _cluster
 
 
+# A loaded development machine can take longer than the 5 s default to accept a connection; this changes only how long a test waits.
+os.environ.setdefault("ML_DB_CONNECT_TIMEOUT_SECONDS", "60")
+
+
 class Env:
     """One migrated database, its own artifact directory, settings and tokens."""
 
@@ -73,6 +77,7 @@ class Env:
         self.vars.update(extra)
         self.policy_overrides = dict(min_labelled=40, min_positives=8, min_negatives=8, min_new_mature_labels=30, min_eval_labelled=30, min_eval_positives=6, min_eval_negatives=6,
                                      bootstrap_resamples=40, drift_null_repeats=20, min_distinct_periods=1)
+        self.policy_overrides.update(policy or {})
         self.settings = self.load()
         if migrate:
             svc_db.migrate(self.admin_url)

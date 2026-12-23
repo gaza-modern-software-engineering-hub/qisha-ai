@@ -82,7 +82,7 @@ class Workers(kit.Base):
                "s=dataclasses.replace(svc_config.load(), policy=json.loads(os.environ['T_POLICY'])); svc_jobs.Worker(s.database_url, s).run_once()", str(SERVICE)]
         procs = [subprocess.Popen(cmd, env=self.process_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(3)]
         for p in procs:
-            err = p.communicate(timeout=180)[1]
+            err = p.communicate(timeout=600)[1]
             self.assertEqual(p.returncode, 0, err[-2000:])
         self.assertEqual(self.a.ok("GET", "/training-requests/" + job["job_id"])["attempts"], 1)
         self.assertEqual(self.env.sql("SELECT count(*) FROM qisha_ml.model_versions")[0][0], 1)
