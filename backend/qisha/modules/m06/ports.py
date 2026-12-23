@@ -26,3 +26,9 @@ def committed_source_observations(rows, **bindings):
     """Canonical typed observation transform; the caller must authorize source rows."""
     from .snapshot import _committed_observations
     return _committed_observations(rows, **bindings)
+
+
+def verify_persisted_result(request, rows):
+    """Verify one private source using the same actual evidence checks as aggregates."""
+    from .aggregation_postgres import _verified_evidence
+    return _verified_evidence([request], rows).result
