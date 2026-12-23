@@ -18,7 +18,7 @@ class AggregateCommandPostgresTests(unittest.TestCase):
     def test_raw_two_group_producer_reproduce_receipt_replay_and_revocation(self):
         self._exercise_two_group_source(raw_only=True)
 
-    def _exercise_two_group_source(self, *, raw_only):
+    def _exercise_two_group_source(self, *, raw_only, after_sources=None):
         import psycopg
         from psycopg.types.json import Jsonb
         import test_s1_bl_004_snapshot as definitions
@@ -180,6 +180,8 @@ class AggregateCommandPostgresTests(unittest.TestCase):
             with client.fixture.connect("qisha_app") as db,db.transaction():
                 client.fixture.bind(db)
                 yield db
+        if after_sources:
+            return after_sources(client,me,application,requests)
         with application(me.identifier) as db:
             rows=read_postgres_aggregate_inputs(db,me.identifier,requests)
             exact=_verified_evidence(requests,rows).result

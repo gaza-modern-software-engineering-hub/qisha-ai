@@ -67,6 +67,21 @@ def metrics_app(service=None, principal=None, permit=None,
         proof_key=proof_key, disclosure_proof=proof)
 
 
+class ProofKeyBindingTests(unittest.TestCase):
+    def test_bytes_and_text_keys_bind_identically_on_every_surface(self):
+        def scopes_for(key):
+            scopes = []
+            app = metrics_app(
+                proof_key=key,
+                proof=lambda scope: scopes.append(scope) or True)
+            for suffix in ("", "/run1", "/run1/metrics"):
+                status, _, _ = call(app, "/api/v1/calculation-runs" + suffix)
+                self.assertTrue(status.startswith("200"), suffix)
+            return scopes
+
+        self.assertEqual(scopes_for(b"proof-key"), scopes_for("proof-key"))
+
+
 class DashboardTests(unittest.TestCase):
     def test_authorized_completeness_and_small_cell(self):
         result = dashboard({"E": 40, "K": 24, "V": 32, "A": 16})

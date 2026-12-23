@@ -10,13 +10,11 @@ nonexistent detail/metrics requests receive the same denial.
 """
 
 import copy
-import hashlib
-import hmac
 import json
 import re
 from urllib.parse import parse_qs, unquote
 
-from .dashboard import completeness_dashboard
+from .dashboard import _digest, _valid_proof_key, completeness_dashboard
 
 
 _ROLES = {"OrgAdmin", "TrainingManager", "Trainer", "MEOfficer",
@@ -72,25 +70,6 @@ def _language(environ, query):
         if tag == "en" or tag.startswith("en-"):
             return "en"
     return "en"
-
-
-def _valid_proof_key(proof_key):
-    if not proof_key or not isinstance(proof_key, (str, bytes)):
-        return False
-    if isinstance(proof_key, str):
-        try:
-            proof_key.encode("utf-8")
-        except UnicodeEncodeError:
-            return False
-    return True
-
-
-def _digest(proof_key, payload):
-    return hmac.new(
-        str(proof_key).encode(),
-        json.dumps(payload, sort_keys=True, ensure_ascii=False,
-                   separators=(",", ":")).encode(),
-        hashlib.sha256).hexdigest()
 
 
 def _proved(disclosure_proof, proof_key, scope):

@@ -78,6 +78,17 @@ def _valid_proof_key(proof_key):
     return True
 
 
+def _digest(proof_key, payload):
+    """Single proof binding for every surface; text keys are UTF-8 bytes."""
+    key = proof_key if isinstance(proof_key, bytes) \
+        else proof_key.encode("utf-8")
+    return hmac.new(
+        key,
+        json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                   separators=(",", ":")).encode(),
+        hashlib.sha256).hexdigest()
+
+
 def completeness_dashboard(denominators, *, tenant_id=None,
                            cohort_id=None, run_id=None,
                            proof_key=None, disclosure_proof=None,
@@ -188,15 +199,8 @@ def completeness_dashboard(denominators, *, tenant_id=None,
             "labels": dict(_LABELS[language]),
         }
 
-    key = proof_key if isinstance(proof_key, bytes) \
-        else proof_key.encode()
-    digest = hmac.new(
-        key,
-        json.dumps(
-            {"counts": [e, k, v, a], "payload": candidate},
-            sort_keys=True, ensure_ascii=False,
-            separators=(",", ":")).encode(),
-        hashlib.sha256).hexdigest()
+    digest = _digest(
+        proof_key, {"counts": [e, k, v, a], "payload": candidate})
     try:
         proved = disclosure_proof is not None and disclosure_proof(
             (tenant_id, cohort_id, run_id, "completeness", digest)

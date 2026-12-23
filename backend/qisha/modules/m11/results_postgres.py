@@ -15,13 +15,23 @@ class PersistedResultSource:
 
     @staticmethod
     def current_in_transaction(sql, session_proof, request):
-        """Keep source locks through the caller-owned release-ledger transaction."""
-        rows=read_postgres_aggregate_inputs(sql,session_proof,[request])
-        result=verify_persisted_result(request,rows)
-        return result,rows[0]
+        """Return (result, row), or None when the source is unavailable.
+
+        Source locks are held until the caller's transaction ends. The caller
+        must commit before denying: raising inside the transaction would roll
+        back the SQL access or denial audit event.
+        """
+        rows = read_postgres_aggregate_inputs(sql, session_proof, [request])
+        try:
+            result = verify_persisted_result(request, rows)
+        except (PermissionError, ValueError, TypeError, KeyError):
+            return None
+        return result, rows[0]
 
     def current(self, session_proof, *, scope, run_id):
-        request=dict(scope,run_id=run_id)
+        request = dict(scope, run_id=run_id)
         with self._open(session_proof) as sql:
-            result,_=self.current_in_transaction(sql,session_proof,request)
-            return result
+            found = self.current_in_transaction(sql, session_proof, request)
+        if found is None:
+            raise PermissionError("aggregate_unavailable")
+        return found[0]
