@@ -11,12 +11,13 @@ from uuid import UUID
 from psycopg.rows import tuple_row
 
 from qisha.modules.m06.ports import member_evidence, release_projection
-from .results_postgres import PersistedResultSource
+from .results_postgres import PersistedResultSource, record_refusal
 
 _log = logging.getLogger(__name__)
 _VERSIONS = {"instruments": "post_instrument_version_id",
              "attempt-policies": "attempt_policy_version_id",
              "skill-maps": "map_version_id", "targets": "target_version_id"}
+_SCOPES = ("program_id", "cohort_id", "group_id")
 
 
 def _call(sql, statement, *values):
@@ -67,15 +68,24 @@ class ResultReleaseService:
 
     def runs(self, session_proof, *, limit=50, after=None, filters=None):
         """API-M-02: released runs of the caller's scopes; nothing hints at others."""
-        filters, data, exhausted = filters or {}, [], False
+        filters, data = filters or {}, []
+        # Only current run results are ever released, and no aggregate runs.
+        empty = (filters.get("temporal_status", "current") != "current"
+                 or filters.get("kind") == "aggregate")
+        exhausted = False
+        scopes = json.dumps({key: filters[key] for key in _SCOPES if key in filters})
         while len(data) <= limit and not exhausted:
             with self._open(session_proof) as sql:
-                candidates = _call(sql, "SELECT app.m11_list_runs(%s,%s,%s)",
-                                   session_proof, after, limit + 1)
+                candidates = _call(sql, "SELECT app.m11_list_runs(%s,%s,%s,%s::jsonb)",
+                                   session_proof, after, limit + 1, scopes)
             if candidates is None:
                 raise PermissionError("result_unauthenticated")
+            if empty:
+                candidates = []
             exhausted = len(candidates) <= limit
             for identifier in candidates:
+                if len(data) > limit:
+                    break
                 after = identifier
                 try:
                     item = self.run(session_proof, str(identifier))
@@ -83,9 +93,7 @@ class ResultReleaseService:
                     if str(error) != "result_unavailable":
                         raise
                     continue
-                if item["state"] == "available" and all(
-                        item.get(key, item["scope"].get(key)) == value
-                        for key, value in filters.items()):
+                if item["state"] == "available" and filters.get("kind", item["kind"]) == item["kind"]:
                     data.append(item)
         more = len(data) > limit
         data = data[:limit]
@@ -127,7 +135,7 @@ class ResultReleaseService:
                      else "cohort_indicator"),
             "execution_state": "succeeded", "temporal_status": "current",
             "scope": {key: request[key]
-                      for key in ("program_id", "cohort_id", "group_id")},
+                      for key in _SCOPES},
             "context": context}
 
     @staticmethod
@@ -145,6 +153,7 @@ class ResultReleaseService:
             candidate = member_evidence(request, row)
         except Exception as error:
             _log.error("release_evidence_fault type=%s", type(error).__name__)
+            record_refusal(sql, proof)
             return True, None
         decision = _call(sql, "SELECT app.m11_record_release(%s,%s::jsonb,%s::jsonb)",
                          proof, json.dumps(request), json.dumps(candidate))

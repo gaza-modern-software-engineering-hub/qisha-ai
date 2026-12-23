@@ -379,6 +379,54 @@ class ResultRoutePostgresTests(unittest.TestCase):
 
         self._with_app(check, evidence={0: MIXED, 1: MIXED})
 
+    def test_identical_later_run_shares_the_release_and_stays_listed(self):
+        def check(client, call, requests):
+            first, second = requests[1]["run_id"], str(uuid4())
+            with client.fixture.connect() as db:
+                db.execute("""INSERT INTO measure.calculation_run(tenant_id,program_id,cohort_id,group_id,
+                       roster_version_id,id,batch_id,input_manifest_sha256,snapshot_payload,result_payload)
+                    SELECT tenant_id,program_id,cohort_id,group_id,roster_version_id,%s,batch_id,
+                       input_manifest_sha256,snapshot_payload,result_payload
+                      FROM measure.calculation_run WHERE tenant_id=%s AND id=%s""",
+                           (second, client.tenant_id, first))
+            shown = [call("/%s/metrics" % run)[2] for run in (first, second)]
+            self.assertEqual(shown[0]["denominators"], shown[1]["denominators"])
+            self.assertEqual(self._releases(client), 1)
+            for run in (first, second):
+                self.assertEqual(call("/" + run)[2]["state"], "available")
+            self.assertEqual({item["id"] for item in call("")[2]["data"]}, {first, second})
+            with client.fixture.connect() as db:
+                db.execute("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
+                           "VALUES(%s,%s,'stale')", (client.tenant_id, first))
+            self.assertEqual([item["id"] for item in call("")[2]["data"]], [second])
+
+        self._with_app(check)
+
+    def test_refused_list_and_unusable_evidence_are_audited(self):
+        def denied(client):
+            with client.fixture.connect() as db:
+                return db.execute("SELECT count(*) FROM audit.audit_event WHERE tenant_id=%s "
+                                  "AND event_type='access.decision' AND outcome='denied'",
+                                  (client.tenant_id,)).fetchone()[0]
+
+        def check(client, call, requests):
+            before = denied(client)
+            with mock.patch("qisha.modules.m11.release_postgres.member_evidence",
+                            side_effect=ValueError("release_evidence_mismatch")):
+                self.assertEqual(call("/%s/metrics" % requests[1]["run_id"])[::2],
+                                 (200, {"state": "withheld"}))
+            self.assertEqual(denied(client), before + 1)
+            self.assertEqual(self._releases(client), 0)
+            with client.fixture.connect() as db:
+                db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),"
+                           "revocation_reason='synthetic_scope_revoked' WHERE tenant_id=%s "
+                           "AND user_id=%s AND duty='me'",
+                           (client.tenant_id, client.identities["me"].user_id))
+            self.assertEqual(call("")[2]["data"], [])
+            self.assertEqual(denied(client), before + 2)
+
+        self._with_app(check)
+
     def test_open_ended_cohort_is_withheld_instead_of_failing(self):
         def check(client, call, requests):
             run = requests[1]["run_id"]
@@ -400,6 +448,7 @@ class ResultRoutePostgresTests(unittest.TestCase):
                     status, headers, body = call(path, session="unknown")
                     self.assertEqual((status, body["code"]), (401, "unauthenticated"))
                     self.assertEqual(body["request_id"], headers["x-request-id"])
+            self.assertEqual(call("", session="unknown", query="temporal_status=stale")[0], 401)
             self.assertEqual(self._releases(client), 0)
 
         self._with_app(check)

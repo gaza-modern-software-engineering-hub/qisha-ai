@@ -19,7 +19,7 @@ from qisha.modules.m12.ports import append_postgres_event
 _log = logging.getLogger(__name__)
 
 
-def _record_refusal(sql, session_proof):
+def record_refusal(sql, session_proof):
     """Record the outcome of an authorized read that released nothing."""
     actor = postgres_current_session(sql, session_proof)
     if actor is None:
@@ -64,7 +64,7 @@ class PersistedResultSource:
             # transaction is still usable. A NULL row is the SQL denial
             # sentinel, whose audit event already exists.
             if not any(row[0] is None for row in rows):
-                _record_refusal(sql, session_proof)
+                record_refusal(sql, session_proof)
             return None
         return result, rows[0]
 

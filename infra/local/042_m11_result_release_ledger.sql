@@ -29,6 +29,12 @@ CREATE TABLE m11_private.release_member (
  FOREIGN KEY (tenant_id, release_id, cell_name) REFERENCES gov.released_cell_ledger
 );
 CREATE INDEX release_member_token ON m11_private.release_member (tenant_id, member_token);
+-- Runs with identical evidence share one release.
+CREATE TABLE m11_private.release_run (
+ tenant_id uuid NOT NULL REFERENCES m11_private.release_history(tenant_id),
+ run_id uuid NOT NULL, release_id uuid NOT NULL,
+ PRIMARY KEY (tenant_id, run_id, release_id)
+);
 CREATE TABLE m11_private.release_contribution (
  tenant_id uuid NOT NULL REFERENCES m11_private.release_history(tenant_id),
  release_id uuid NOT NULL, kind text NOT NULL CHECK (kind IN ('delta','post','gap')),
@@ -60,6 +66,8 @@ CREATE TRIGGER protect_cell_ledger BEFORE UPDATE OR DELETE ON gov.released_cell_
  FOR EACH ROW EXECUTE FUNCTION m11_private.reject_history_change();
 CREATE TRIGGER protect_release_member BEFORE UPDATE OR DELETE ON m11_private.release_member
  FOR EACH ROW EXECUTE FUNCTION m11_private.reject_history_change();
+CREATE TRIGGER protect_release_run BEFORE UPDATE OR DELETE ON m11_private.release_run
+ FOR EACH ROW EXECUTE FUNCTION m11_private.reject_history_change();
 CREATE TRIGGER protect_release_contribution BEFORE UPDATE OR DELETE ON m11_private.release_contribution
  FOR EACH ROW EXECUTE FUNCTION m11_private.reject_history_change();
 
@@ -69,6 +77,8 @@ ALTER TABLE gov.released_cell_ledger ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gov.released_cell_ledger FORCE ROW LEVEL SECURITY;
 ALTER TABLE m11_private.release_member ENABLE ROW LEVEL SECURITY;
 ALTER TABLE m11_private.release_member FORCE ROW LEVEL SECURITY;
+ALTER TABLE m11_private.release_run ENABLE ROW LEVEL SECURITY;
+ALTER TABLE m11_private.release_run FORCE ROW LEVEL SECURITY;
 ALTER TABLE m11_private.release_contribution ENABLE ROW LEVEL SECURITY;
 ALTER TABLE m11_private.release_contribution FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_owner ON m11_private.release_history TO qisha_f05_03_owner
@@ -80,9 +90,12 @@ CREATE POLICY tenant_owner ON gov.released_cell_ledger TO qisha_f05_03_owner
  USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant());
 CREATE POLICY tenant_owner ON m11_private.release_member TO qisha_f05_03_owner
  USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant());
+CREATE POLICY tenant_owner ON m11_private.release_run TO qisha_f05_03_owner
+ USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant());
 CREATE POLICY tenant_owner ON m11_private.release_contribution TO qisha_f05_03_owner
  USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant());
-REVOKE ALL ON m11_private.release_history, m11_private.release_member, m11_private.release_contribution,
+REVOKE ALL ON m11_private.release_history, m11_private.release_member, m11_private.release_run,
+ m11_private.release_contribution,
  gov.released_cell_ledger FROM PUBLIC, qisha_app;
 
 CREATE FUNCTION m11_private.open_history() RETURNS trigger
@@ -123,6 +136,7 @@ BEGIN
   GROUP BY l.release_id, l.history_epoch HAVING min(l.k_applied) >= k
   ORDER BY l.history_epoch DESC LIMIT 1;
  IF FOUND THEN
+  INSERT INTO m11_private.release_run(tenant_id,run_id,release_id) VALUES(t,p_run,prior) ON CONFLICT DO NOTHING;
   RETURN jsonb_build_object('replay',true,'release_id',prior,
    'released',(SELECT coalesce(jsonb_agg(l.cell_name ORDER BY l.cell_name),'[]'::jsonb)
                  FROM gov.released_cell_ledger l
@@ -183,6 +197,7 @@ BEGIN
    history_epoch,run_id,manifest_sha256,fingerprint)
  SELECT t,new_release,p_cell_key,p_measure,n,CASE WHEN n = ANY(released) THEN 'released' ELSE 'withheld' END,
    k,history.epoch+1,p_run,p_manifest,fp FROM unnest(ARRAY['E','K','V','A']) n;
+ INSERT INTO m11_private.release_run(tenant_id,run_id,release_id) VALUES(t,p_run,new_release);
  INSERT INTO m11_private.release_member
  SELECT t,new_release,c.key,v FROM jsonb_each(p_cells) c, jsonb_array_elements_text(c.value) v;
  INSERT INTO m11_private.release_contribution(tenant_id,release_id,kind,variable_key,member_token,contribution_token)
@@ -196,9 +211,10 @@ REVOKE ALL ON FUNCTION m11_private.apply_release(uuid,text,text,text,jsonb,jsonb
 -- A run may be described only while a complete history holds a release for it.
 CREATE FUNCTION m11_private.has_release(t uuid, p_run uuid) RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
- SELECT EXISTS (SELECT 1 FROM gov.released_cell_ledger l
-   JOIN m11_private.release_history h ON h.tenant_id=l.tenant_id AND h.state='complete'
-  WHERE l.tenant_id=t AND l.run_id=p_run AND l.state='released')
+ SELECT EXISTS (SELECT 1 FROM m11_private.release_run r
+   JOIN m11_private.release_history h ON h.tenant_id=r.tenant_id AND h.state='complete'
+   JOIN gov.released_cell_ledger l ON (l.tenant_id,l.release_id)=(r.tenant_id,r.release_id) AND l.state='released'
+  WHERE r.tenant_id=t AND r.run_id=p_run)
 $$;
 REVOKE ALL ON FUNCTION m11_private.has_release(uuid,uuid) FROM PUBLIC, qisha_app;
 
@@ -247,21 +263,31 @@ REVOKE ALL ON FUNCTION app.m11_lock_release_history(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_lock_release_history(text) TO qisha_app;
 
 -- Runs for listing: current, released, and in scopes the caller is assigned to.
-CREATE FUNCTION app.m11_list_runs(proof text, after_run uuid, page_size integer) RETURNS uuid[]
+CREATE FUNCTION app.m11_list_runs(proof text, after_run uuid, page_size integer, filters jsonb) RETURNS uuid[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE actor record; scope record; allowed jsonb := '[]';
+DECLARE actor record; scope record; allowed jsonb := '[]'; refused boolean := false;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
  SELECT * INTO actor FROM app.lock_int001_session(proof);
  IF NOT FOUND THEN RETURN NULL; END IF;
  FOR scope IN SELECT DISTINCT r.tenant_id,r.program_id,r.cohort_id,r.group_id,r.roster_version_id
-     FROM measure.calculation_run r WHERE r.tenant_id=actor.tenant_id LOOP
+     FROM measure.calculation_run r WHERE r.tenant_id=actor.tenant_id
+      AND r.program_id = coalesce((filters->>'program_id')::uuid,r.program_id)
+      AND r.cohort_id = coalesce((filters->>'cohort_id')::uuid,r.cohort_id)
+      AND r.group_id = coalesce((filters->>'group_id')::uuid,r.group_id) LOOP
   BEGIN
    PERFORM measure.authorize_aggregate_scopes(proof, jsonb_build_array(to_jsonb(scope)));
    allowed := allowed || jsonb_build_array(to_jsonb(scope));
-  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  EXCEPTION WHEN insufficient_privilege THEN refused := true;
   END;
  END LOOP;
+ IF refused AND allowed = '[]' THEN
+  INSERT INTO audit.audit_event(tenant_id,id,occurred_at,event_type,actor_id,actor_role,
+      resource_type,action,outcome,reason_code,policy_version)
+  VALUES(actor.tenant_id,gen_random_uuid()::text,clock_timestamp(),'access.decision',
+      actor.user_id::text,actor.active_role,'R13','R','denied','result_unavailable',
+      'qisha-access-matrix-1.0.0');
+ END IF;
  RETURN ARRAY(SELECT r.id FROM measure.calculation_run r
    JOIN jsonb_to_recordset(allowed) a(tenant_id uuid,program_id uuid,cohort_id uuid,group_id uuid,roster_version_id uuid)
      USING (tenant_id,program_id,cohort_id,group_id,roster_version_id)
@@ -269,8 +295,8 @@ BEGIN
     AND NOT EXISTS (SELECT 1 FROM measure.result_status_event e WHERE (e.tenant_id,e.run_id)=(r.tenant_id,r.id))
   ORDER BY r.id LIMIT page_size);
 END $$;
-REVOKE ALL ON FUNCTION app.m11_list_runs(text,uuid,integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.m11_list_runs(text,uuid,integer) TO qisha_app;
+REVOKE ALL ON FUNCTION app.m11_list_runs(text,uuid,integer,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.m11_list_runs(text,uuid,integer,jsonb) TO qisha_app;
 
 -- candidate: {"manifest": sha, "basis": text, "cells": {E,K,V,A: [trainee ids]},
 --             "contributions": {delta,post,gap: {trainee id: canonical value}}}
