@@ -35,19 +35,26 @@ def _language(environ):
     return "ar" if first.strip().lower().split(";", 1)[0].split("-", 1)[0] == "ar" else "en"
 
 
+_FILTERS = {"temporal_status": ("current", "stale", "superseded"),
+            "kind": ("cohort_indicator", "cohort_skill", "aggregate")}
+_SCOPES = ("program_id", "cohort_id", "group_id")
+
+
 def _page(query):
-    if not set(query) <= {"limit", "cursor", "temporal_status"} or any(len(v) != 1 for v in query.values()):
+    known = {"limit", "cursor", *_FILTERS, *_SCOPES}
+    if not set(query) <= known or any(len(value) != 1 for value in query.values()):
         raise _Refused(422, "validation_failed")
+    values = {key: value[0] for key, value in query.items()}
     try:
-        limit = int(query.get("limit", ["50"])[0])
-        cursor = query.get("cursor", [None])[0]
-        cursor = None if cursor is None else str(UUID(cursor))
-        state = query.get("temporal_status", [None])[0]
+        limit = int(values.pop("limit", "50"))
+        for key in values.keys() - _FILTERS.keys():
+            values[key] = str(UUID(values[key]))
     except ValueError:
         raise _Refused(422, "validation_failed") from None
-    if not 1 <= limit <= 200 or state not in (None, "current", "stale", "superseded"):
+    if not 1 <= limit <= 200 or any(
+            values[key] not in allowed for key, allowed in _FILTERS.items() if key in values):
         raise _Refused(422, "validation_failed")
-    return limit, cursor, state
+    return limit, values.pop("cursor", None), values
 
 
 def create_results_app(*, open_application, session_policy):
@@ -67,8 +74,8 @@ def create_results_app(*, open_application, session_policy):
         query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
         run_id, metrics = match.groups()
         if run_id is None:
-            limit, cursor, state = _page(query)
-            return service.runs(proof, limit=limit, after=cursor, temporal_status=state)
+            limit, cursor, filters = _page(query)
+            return service.runs(proof, limit=limit, after=cursor, filters=filters)
         if query:
             raise _Refused(422, "validation_failed")
         read = service.metrics if metrics else service.run

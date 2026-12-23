@@ -32,6 +32,7 @@ CREATE INDEX release_member_token ON m11_private.release_member (tenant_id, memb
 CREATE TABLE m11_private.release_contribution (
  tenant_id uuid NOT NULL REFERENCES m11_private.release_history(tenant_id),
  release_id uuid NOT NULL, kind text NOT NULL CHECK (kind IN ('delta','post','gap')),
+ variable_key text NOT NULL,
  member_token text NOT NULL, contribution_token text NOT NULL,
  PRIMARY KEY (tenant_id, release_id, kind, member_token)
 );
@@ -96,9 +97,10 @@ REVOKE ALL ON FUNCTION m11_private.open_history() FROM PUBLIC;
 -- The single suppression decision. cells maps E/K/V/A to sorted member tokens;
 -- contributions maps delta/post/gap to {member token: contribution token}.
 -- Rule: across every released population, each set of persons that can be told
--- apart has at least k members. Withheld cells and earlier values persist only
--- within one measure; the set rule above applies across all of them.
-CREATE FUNCTION m11_private.apply_release(t uuid, p_cell_key text, p_measure text, p_cells jsonb,
+-- apart has at least k members. An empty complement is a cell of zero persons,
+-- so it is below k too. Withheld cells persist within one measure. Earlier values
+-- are compared for one variable (the instrument), whatever target or map was used.
+CREATE FUNCTION m11_private.apply_release(t uuid, p_cell_key text, p_measure text, p_variable text, p_cells jsonb,
   p_contributions jsonb, p_basis text, p_manifest text, p_run uuid)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE history record; k integer; fp text; prior uuid; new_release uuid;
@@ -132,14 +134,16 @@ BEGIN
  FOREACH name IN ARRAY ARRAY['E','K','V','A'] LOOP
   size := jsonb_array_length(p_cells->name);
   ok := size >= k;
-  IF name IN ('K','V') THEN ok := ok AND 'E' = ANY(released); END IF;
+  IF name IN ('K','V') THEN
+   ok := ok AND 'E' = ANY(released) AND jsonb_array_length(p_cells->'E') - size >= k;
+  END IF;
+  -- Equal K and V would show that nobody lacks a first result.
+  IF name = 'V' AND 'K' = ANY(released) THEN ok := ok AND p_cells->'K' <> p_cells->'V'; END IF;
   -- Attainment is an outcome: a homogeneous or nearly homogeneous split discloses individuals.
   IF name = 'A' THEN ok := ok AND 'V' = ANY(released) AND jsonb_array_length(p_cells->'V') - size >= k; END IF;
   -- Suppression persists for an equivalent identity, under this key or for the same persons.
   ok := ok AND NOT EXISTS (SELECT 1 FROM gov.released_cell_ledger l
-    WHERE l.tenant_id = t AND l.cell_key = p_cell_key AND l.cell_name = name AND l.state = 'withheld'
-      AND EXISTS (SELECT 1 FROM m11_private.release_member m
-                   WHERE (m.tenant_id,m.release_id,m.cell_name)=(l.tenant_id,l.release_id,l.cell_name)));
+    WHERE l.tenant_id = t AND l.cell_key = p_cell_key AND l.cell_name = name AND l.state = 'withheld');
   ok := ok AND NOT EXISTS (
     SELECT 1 FROM gov.released_cell_ledger l JOIN m11_private.release_member m USING (tenant_id,release_id,cell_name)
      WHERE l.tenant_id = t AND l.state = 'withheld' AND l.cell_name = name AND l.measure_key = p_measure
@@ -169,8 +173,7 @@ BEGIN
     SELECT 1 FROM m11_private.release_contribution c
       JOIN jsonb_each_text(p_contributions->name) n ON n.key = c.member_token
      WHERE c.tenant_id = t AND c.kind = name AND c.contribution_token <> n.value
-       AND EXISTS (SELECT 1 FROM gov.released_cell_ledger l WHERE l.tenant_id = t
-                    AND l.release_id = c.release_id AND l.measure_key = p_measure));
+       AND c.variable_key = p_variable);
   IF ok THEN stats := stats || name; END IF;
  END LOOP;
 
@@ -182,14 +185,23 @@ BEGIN
    k,history.epoch+1,p_run,p_manifest,fp FROM unnest(ARRAY['E','K','V','A']) n;
  INSERT INTO m11_private.release_member
  SELECT t,new_release,c.key,v FROM jsonb_each(p_cells) c, jsonb_array_elements_text(c.value) v;
- INSERT INTO m11_private.release_contribution
- SELECT t,new_release,s,n.key,n.value FROM unnest(stats) s, jsonb_each_text(p_contributions->s) n;
+ INSERT INTO m11_private.release_contribution(tenant_id,release_id,kind,variable_key,member_token,contribution_token)
+ SELECT t,new_release,s,p_variable,n.key,n.value FROM unnest(stats) s, jsonb_each_text(p_contributions->s) n;
  RETURN jsonb_build_object('replay',false,'release_id',new_release,
    'released',to_jsonb(released),'statistics',to_jsonb(stats));
 END $$;
-REVOKE ALL ON FUNCTION m11_private.apply_release(uuid,text,text,jsonb,jsonb,text,text,uuid) FROM PUBLIC, qisha_app;
+REVOKE ALL ON FUNCTION m11_private.apply_release(uuid,text,text,text,jsonb,jsonb,text,text,uuid) FROM PUBLIC, qisha_app;
 
 -- Resolves a run id to its exact authorized scope; unknown and foreign look alike.
+-- A run may be described only while a complete history holds a release for it.
+CREATE FUNCTION m11_private.has_release(t uuid, p_run uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+ SELECT EXISTS (SELECT 1 FROM gov.released_cell_ledger l
+   JOIN m11_private.release_history h ON h.tenant_id=l.tenant_id AND h.state='complete'
+  WHERE l.tenant_id=t AND l.run_id=p_run AND l.state='released')
+$$;
+REVOKE ALL ON FUNCTION m11_private.has_release(uuid,uuid) FROM PUBLIC, qisha_app;
+
 CREATE FUNCTION app.m11_resolve_run(proof text, p_run uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; request jsonb; dates daterange;
@@ -213,7 +225,7 @@ BEGIN
  END;
  SELECT c.period INTO dates FROM core.cohort c
   WHERE c.tenant_id=actor.tenant_id AND c.id=(request->>'cohort_id')::uuid;
- RETURN jsonb_build_object('request',request,
+ RETURN jsonb_build_object('request',request,'released',m11_private.has_release(actor.tenant_id,p_run),
    'period_start',lower(dates)::text,'period_end',upper(dates)::text);
 END $$;
 REVOKE ALL ON FUNCTION app.m11_resolve_run(text,uuid) FROM PUBLIC;
@@ -234,7 +246,7 @@ END $$;
 REVOKE ALL ON FUNCTION app.m11_lock_release_history(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m11_lock_release_history(text) TO qisha_app;
 
--- Candidate runs for listing: current runs in scopes the caller is assigned to.
+-- Runs for listing: current, released, and in scopes the caller is assigned to.
 CREATE FUNCTION app.m11_list_runs(proof text, after_run uuid, page_size integer) RETURNS uuid[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; scope record; allowed jsonb := '[]';
@@ -253,7 +265,7 @@ BEGIN
  RETURN ARRAY(SELECT r.id FROM measure.calculation_run r
    JOIN jsonb_to_recordset(allowed) a(tenant_id uuid,program_id uuid,cohort_id uuid,group_id uuid,roster_version_id uuid)
      USING (tenant_id,program_id,cohort_id,group_id,roster_version_id)
-  WHERE (after_run IS NULL OR r.id > after_run)
+  WHERE (after_run IS NULL OR r.id > after_run) AND m11_private.has_release(r.tenant_id,r.id)
     AND NOT EXISTS (SELECT 1 FROM measure.result_status_event e WHERE (e.tenant_id,e.run_id)=(r.tenant_id,r.id))
   ORDER BY r.id LIMIT page_size);
 END $$;
@@ -265,7 +277,7 @@ GRANT EXECUTE ON FUNCTION app.m11_list_runs(text,uuid,integer) TO qisha_app;
 CREATE FUNCTION app.m11_record_release(proof text, request jsonb, candidate jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; run record; secret bytea; eligible text[]; cells jsonb := '{}'; contributions jsonb := '{}';
-DECLARE name text; members text[]; decision jsonb; measure_id text;
+DECLARE name text; members text[]; decision jsonb; measure_id text; variable_id text;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'release unavailable' USING ERRCODE='42501'; END IF;
  PERFORM measure.authorize_aggregate_scopes(proof, jsonb_build_array(request));
@@ -288,9 +300,12 @@ BEGIN
    WHERE m.tenant_id=run.tenant_id AND m.program_id=run.program_id AND m.roster_id=run.roster_version_id
      AND m.eligible ORDER BY m.trainee_id::text COLLATE "C");
  -- A measure is the instrument and skill-map family, not one approved version of them.
- SELECT CASE WHEN i.code IS NULL THEN NULL ELSE concat_ws('|',i.namespace,i.code,
-     coalesce(s.namespace,'-'),coalesce(s.code,'-'),coalesce(b.destination->>'measurement_mode','scored'),
-     (b.destination->'versions' ? 'targets')::text) END INTO measure_id
+ SELECT CASE WHEN i.code IS NOT NULL
+      AND (s.code IS NOT NULL OR NOT b.destination->'versions' ? 'skill-maps')
+     THEN jsonb_build_array(i.namespace,i.code,s.namespace,s.code,
+       coalesce(b.destination->>'measurement_mode','scored'),b.destination->'versions' ? 'targets')::text END,
+     jsonb_build_array(i.namespace,i.code)::text
+   INTO measure_id, variable_id
    FROM "import".import_batch b
    LEFT JOIN defs.skill_version i ON i.tenant_id=b.tenant_id
      AND i.id=(b.destination->'versions'->'instruments'->>'id')::uuid
@@ -322,7 +337,7 @@ BEGIN
  END LOOP;
 
  decision := m11_private.apply_release(run.tenant_id,
-   concat_ws(':',run.program_id,run.cohort_id,run.group_id,measure_id), measure_id,
+   concat_ws(':',run.program_id,run.cohort_id,run.group_id,measure_id), measure_id, variable_id,
    cells, contributions, candidate->>'basis', run.input_manifest_sha256, run.id);
  INSERT INTO audit.audit_event(tenant_id,id,occurred_at,event_type,actor_id,actor_role,
      resource_type,resource_id,action,outcome,policy_version,reference)

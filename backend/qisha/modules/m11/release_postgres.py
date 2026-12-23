@@ -24,7 +24,12 @@ def _call(sql, statement, *values):
         return cursor.execute(statement, values).fetchone()[0]
 
 
-def _context(request, row, period):
+def _dated(resolved):
+    """The contract needs both ends of the period; an open cohort has none."""
+    return bool(resolved["period_start"] and resolved["period_end"])
+
+
+def _context(request, result, row, period):
     destination, batch = row[5], str(row[6])
     versions = {"roster_version_id": request["roster_version_id"],
                 "post_occurrence_id": destination["validation"]["occurrences"]["post"]}
@@ -35,7 +40,9 @@ def _context(request, row, period):
         "run_ref": request["run_id"], "version_set": versions,
         "period": {"starts_at": period["period_start"] + "T00:00:00Z",
                    "ends_at": period["period_end"] + "T00:00:00Z"},
-        "source_refs": [{"kind": "approved_import_batch", "ref": batch}]}
+        "source_refs": [{"kind": "approved_import_batch", "ref": batch}],
+        # Set by the run's configuration, never by anyone's results.
+        "result_status": result["status"]}
 
 
 class ResultReleaseService:
@@ -55,29 +62,35 @@ class ResultReleaseService:
                 "metrics": projection["metrics"]}
 
     def run(self, session_proof, run_id):
-        """API-M-03 CalculationRun: no counts, values or result status."""
+        """API-M-03 CalculationRun, once a release exists: no counts or values."""
         return self._transaction(session_proof, run_id, self._detail)
 
-    def runs(self, session_proof, *, limit=50, after=None, temporal_status=None):
-        """API-M-02: current runs of the caller's scopes."""
-        with self._open(session_proof) as sql:
-            candidates = _call(sql, "SELECT app.m11_list_runs(%s,%s,%s)",
-                               session_proof, after, limit + 1)
-        if candidates is None:
-            raise PermissionError("result_unauthenticated")
-        if temporal_status not in (None, "current"):
-            candidates = []
-        data = []
-        for identifier in candidates[:limit]:
-            try:
-                data.append(self.run(session_proof, str(identifier)))
-            except PermissionError as error:
-                if str(error) != "result_unavailable":
-                    raise
-        more = len(candidates) > limit
+    def runs(self, session_proof, *, limit=50, after=None, filters=None):
+        """API-M-02: released runs of the caller's scopes; nothing hints at others."""
+        filters, data, exhausted = filters or {}, [], False
+        while len(data) <= limit and not exhausted:
+            with self._open(session_proof) as sql:
+                candidates = _call(sql, "SELECT app.m11_list_runs(%s,%s,%s)",
+                                   session_proof, after, limit + 1)
+            if candidates is None:
+                raise PermissionError("result_unauthenticated")
+            exhausted = len(candidates) <= limit
+            for identifier in candidates:
+                after = identifier
+                try:
+                    item = self.run(session_proof, str(identifier))
+                except PermissionError as error:
+                    if str(error) != "result_unavailable":
+                        raise
+                    continue
+                if item["state"] == "available" and all(
+                        item.get(key, item["scope"].get(key)) == value
+                        for key, value in filters.items()):
+                    data.append(item)
+        more = len(data) > limit
+        data = data[:limit]
         return {"data": data, "page": {
-            "has_more": more,
-            "next_cursor": str(candidates[limit - 1]) if more else None}}
+            "has_more": more, "next_cursor": data[-1]["id"] if more else None}}
 
     def _transaction(self, session_proof, run_id, read):
         try:
@@ -105,7 +118,9 @@ class ResultReleaseService:
         found = PersistedResultSource.current_in_transaction(sql, proof, request)
         if found is None:
             return False, None
-        context = _context(request, found[1], resolved)
+        if not resolved["released"] or not _dated(resolved):
+            return True, {"state": "withheld"}
+        context = _context(request, *found, resolved)
         return True, {
             "state": "available", "id": context["run_ref"],
             "kind": ("cohort_skill" if "map_version_id" in context["version_set"]
@@ -124,6 +139,8 @@ class ResultReleaseService:
         if found is None:
             return False, None
         result, row = found
+        if not _dated(resolved):
+            return True, None
         try:
             candidate = member_evidence(request, row)
         except Exception as error:
@@ -134,5 +151,4 @@ class ResultReleaseService:
         projection = release_projection(result, decision["released"], decision["statistics"])
         if projection["state"] != "available":
             return True, None
-        context = dict(_context(request, row, resolved), result_status=result["status"])
-        return True, (context, projection)
+        return True, (_context(request, result, row, resolved), projection)

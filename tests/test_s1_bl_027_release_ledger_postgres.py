@@ -35,9 +35,11 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         self.fixture.setUp()
         self.tenant = self.fixture.tenant
 
-    def release(self, E, K=None, V=None, A=None, *, key="group-1", delta=None, measure="m1"):
-        K = E if K is None else K
-        V = E if V is None else V
+    def release(self, E, K=None, V=None, A=None, *, key="group-1", delta=None, measure="m1",
+                variable="instrument-1"):
+        # By default a third is paired, a third has only a post result and a third has none.
+        K = E[:len(E) // 3] if K is None else K
+        V = E[:2 * len(E) // 3] if V is None else V
         A = [] if A is None else A
         cells = {name: sorted(value) for name, value in zip("EKVA", (E, K, V, A))}
         contributions = {"delta": delta or {person: "d" for person in K},
@@ -45,9 +47,9 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                          "gap": {person: "g" for person in V}}
         with self.fixture.connect() as db:
             return db.execute(
-                "SELECT m11_private.apply_release(%s,%s,%s,%s::jsonb,%s::jsonb,'basis','manifest',%s)",
-                (self.tenant, key + "/" + measure, measure, json.dumps(cells), json.dumps(contributions),
-                 uuid4())).fetchone()[0]
+                "SELECT m11_private.apply_release(%s,%s,%s,%s,%s::jsonb,%s::jsonb,'basis','manifest',%s)",
+                (self.tenant, key + "/" + measure, measure, variable, json.dumps(cells),
+                 json.dumps(contributions), uuid4())).fetchone()[0]
 
     def cells(self, *args, **kwargs):
         return "".join(sorted(self.release(*args, **kwargs)["released"]))
@@ -59,85 +61,84 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                 (self.tenant,)).fetchone()), ("complete", 0, "created_under_ledger"))
 
     def test_small_cell_is_held_and_floor_is_shown(self):
-        self.assertEqual(self.cells(people(1, 12), A=people(1, 4)), "EKV")
-        self.assertEqual(self.cells(people(20, 31), A=people(20, 24), key="group-2"), "AEKV")
+        self.assertEqual(self.cells(people(1, 15), A=people(1, 4)), "EKV")
+        self.assertEqual(self.cells(people(21, 35), A=people(21, 25), key="group-2"), "AEKV")
 
     def test_attainment_complement_below_floor_is_held(self):
-        self.assertEqual(self.cells(people(1, 12), A=people(1, 9)), "EKV")
+        self.assertEqual(self.cells(people(1, 15), A=people(1, 6)), "EKV")
 
-    def test_homogeneous_attainment_is_held_and_completeness_is_not(self):
-        result = self.release(people(1, 12), A=people(1, 12))
+    def test_homogeneous_attainment_is_held(self):
+        result = self.release(people(1, 15), A=people(1, 10))
         self.assertEqual(sorted(result["released"]), ["E", "K", "V"])
         self.assertEqual(result["statistics"], ["delta"])
+
+    def test_empty_complement_is_a_cell_below_the_floor(self):
+        everyone = people(1, 15)
+        self.assertEqual(self.cells(everyone, K=everyone, V=everyone), "E")
+        other = people(21, 35)
+        self.assertEqual(self.cells(other, K=other[:10], V=other[:10], key="group-2"), "EK")
 
     def test_population_below_floor_releases_nothing(self):
         self.assertEqual(self.release(people(1, 4))["released"], [])
 
     def test_small_difference_between_cells_is_held(self):
-        self.assertEqual(self.cells(people(1, 12), K=people(1, 9)), "EV")
+        self.assertEqual(self.cells(people(1, 15), K=people(1, 12)), "EV")
 
     def test_successive_populations_cannot_isolate_a_person(self):
-        self.assertEqual(self.cells(people(1, 10)), "EKV")
-        for name, population in (("added", people(1, 11)), ("removed", people(1, 9)),
-                                 ("swapped", people(2, 11))):
-            with self.subTest(name):
-                self.assertEqual(self.release(population)["released"], [])
+        self.assertEqual(self.cells(people(1, 15)), "EKV")
+        for name, population in (("added", people(1, 16)), ("removed", people(1, 14)),
+                                 ("swapped", people(2, 16))):
+            for measure in ("m1", "m2"):
+                with self.subTest(name, measure=measure):
+                    self.assertEqual(self.release(population, measure=measure)["released"], [])
 
     def test_disjoint_groups_release_and_their_union_plus_one_is_held(self):
-        self.assertEqual(self.cells(people(1, 10)), "EKV")
-        self.assertEqual(self.cells(people(11, 20), key="group-2"), "EKV")
-        self.assertEqual(self.cells(people(1, 21), key="cohort"), "")
+        self.assertEqual(self.cells(people(1, 15)), "EKV")
+        self.assertEqual(self.cells(people(16, 30), key="group-2"), "EKV")
+        self.assertEqual(self.cells(people(1, 31), key="cohort"), "")
 
-    def test_changed_contribution_withholds_that_statistic_only(self):
-        first = self.release(people(1, 10))
-        self.assertEqual(sorted(first["statistics"]), ["delta"])
-        changed = {person: "d" for person in people(1, 10)}
+    def test_changed_contribution_withholds_the_statistic_under_every_measure(self):
+        self.assertEqual(self.release(people(1, 15))["statistics"], ["delta"])
+        changed = {person: "d" for person in people(1, 5)}
+        self.assertEqual(self.release(people(1, 15), measure="m2")["statistics"], ["delta"])
         changed["p003"] = "other"
-        second = self.release(people(1, 10), delta=changed)
-        self.assertEqual(sorted(second["released"]), ["E", "K", "V"])
-        self.assertEqual(second["statistics"], [])
+        for measure in ("m1", "m2", "m3"):
+            # m3 stands for another target or skill map over the same instrument.
+            with self.subTest(measure=measure):
+                second = self.release(people(1, 15), delta=changed, measure=measure)
+                self.assertEqual(sorted(second["released"]), ["E", "K", "V"])
+                self.assertEqual(second["statistics"], [])
 
     def test_exact_replay_returns_the_stored_pattern_without_advancing(self):
-        first = self.release(people(1, 12), A=people(1, 6))
-        again = self.release(people(1, 12), A=people(1, 6))
+        first = self.release(people(1, 15), A=people(1, 5))
+        again = self.release(people(1, 15), A=people(1, 5))
         self.assertTrue(again["replay"])
         self.assertEqual(again["release_id"], first["release_id"])
-        self.assertEqual(sorted(again["released"]), sorted(first["released"]))
+        self.assertEqual(sorted(again["released"]), ["A", "E", "K", "V"])
         self.assertEqual(sorted(again["statistics"]), sorted(first["statistics"]))
         with self.fixture.connect() as db:
             self.assertEqual(db.execute(
                 "SELECT epoch FROM m11_private.release_history WHERE tenant_id=%s",
                 (self.tenant,)).fetchone()[0], 1)
 
-    def test_a_withheld_cell_stays_withheld_for_the_identity(self):
-        self.assertEqual(self.cells(people(1, 12), A=people(1, 4)), "EKV")
-        self.assertNotIn("A", self.release(people(1, 12), A=people(1, 6))["released"])
-
-    def test_withheld_outcome_never_blocks_the_population_of_a_later_run(self):
-        # Otherwise a fully withheld second run would reveal that everyone attained.
-        changed = {person: "other" for person in people(1, 12)}
-        for attained, group in ((12, "group-1"), (4, "group-2")):
-            members = people(1, 12) if group == "group-1" else people(21, 32)
-            with self.subTest(attained=attained):
-                self.release(members, A=members[:attained], key=group)
-                later = self.release(members, A=[], key=group,
-                                     delta={person: "other" for person in members})
-                self.assertEqual(sorted(later["released"]), ["E", "K", "V"])
+    def test_withheld_attainment_persists_whatever_its_size(self):
+        # A later release must not tell "nobody attained" from "a few attained".
+        for size, first in ((0, 1), (4, 21), (6, 41), (10, 61)):
+            with self.subTest(attained=size):
+                members, key = people(first, first + 14), "group-%d" % first
+                self.assertEqual(self.cells(members, A=members[:size], key=key), "EKV")
+                self.assertEqual(self.cells(members, A=members[:5], key=key), "EKV")
 
     def test_suppression_does_not_cross_measures(self):
-        self.assertEqual(self.cells(people(1, 12), A=people(1, 12)), "EKV")
-        second = self.release(people(1, 12), A=people(1, 6), measure="m2",
-                              delta={person: "other" for person in people(1, 12)})
+        self.assertEqual(self.cells(people(1, 15), A=people(1, 10)), "EKV")
+        second = self.release(people(1, 15), A=people(1, 5), measure="m2", variable="instrument-2",
+                              delta={person: "other" for person in people(1, 5)})
         self.assertEqual(sorted(second["released"]), ["A", "E", "K", "V"])
         self.assertIn("delta", second["statistics"])
 
     def test_raw_run_does_not_suppress_the_scored_measure(self):
-        self.assertEqual(self.cells(people(1, 12), V=[], measure="raw"), "EK")
-        self.assertEqual(self.cells(people(1, 12), A=people(1, 6), measure="scored"), "AEKV")
-
-    def test_population_differencing_is_held_across_measures(self):
-        self.assertEqual(self.cells(people(1, 10)), "EKV")
-        self.assertEqual(self.release(people(1, 11), measure="m2")["released"], [])
+        self.assertEqual(self.cells(people(1, 15), V=[], measure="raw"), "EK")
+        self.assertEqual(self.cells(people(1, 15), A=people(1, 5), measure="scored"), "AEKV")
 
     def test_incomplete_history_withholds_and_cannot_be_reopened(self):
         import psycopg
@@ -167,16 +168,20 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                     db.execute(statement)
 
 
+# Five people with both results, five with only a post result and five with none.
+MIXED = [("70", "60")] * 5 + [(None, "90")] * 5 + [(None, None)] * 5
+
+
 @unittest.skipUnless(ENABLED, "requires controlled Imports profile")
 class ResultReleaseServicePostgresTests(unittest.TestCase):
-    def _with_service(self, check):
+    def _with_service(self, check, evidence=None):
         def run(client, me, application, requests):
             from qisha.modules.m11.ports import create_result_release_service
             service = create_result_release_service(open_application=application)
             check(client, me.identifier, service, requests)
 
         producer.AggregateCommandPostgresTests._exercise_two_group_source(
-            self, raw_only=False, after_sources=run)
+            self, raw_only=False, after_sources=run, evidence=evidence or {1: MIXED})
 
     def _count(self, client, sql):
         with client.fixture.connect() as db:
@@ -194,13 +199,15 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
         def check(client, proof, service, requests):
             payload = service.metrics(proof, requests[1]["run_id"])
             self.assertEqual(payload["state"], "available")
-            for cell in ("E", "K", "V"):
-                self.assertEqual(payload["denominators"][cell], {"n": 6, "state": "available"})
-            self.assertEqual(payload["denominators"]["A"], {"state": "withheld"})
-            self.assertEqual(payload["metrics"]["attainment_pct"], {"state": "withheld"})
-            self.assertEqual(payload["metrics"]["mean_post_pct"], {"state": "withheld"})
-            self.assertEqual(Fraction(payload["metrics"]["improvement_pp"]["exact"]), -10)
-            self.assertEqual(payload["metrics"]["missing_or_insufficient"], {"state": "withheld"})
+            for cell, count in (("E", 15), ("K", 5), ("V", 10), ("A", 5)):
+                self.assertEqual(payload["denominators"][cell], {"n": count, "state": "available"})
+            exact = {key: Fraction(payload["metrics"][key]["exact"])
+                     for key in ("improvement_pp", "pair_coverage_pct", "evidence_coverage_pct",
+                                 "attainment_pct", "mean_post_pct")}
+            self.assertEqual(exact, {
+                "improvement_pp": -10, "pair_coverage_pct": Fraction(100, 3),
+                "evidence_coverage_pct": Fraction(200, 3), "attainment_pct": 50, "mean_post_pct": 75})
+            self.assertEqual(payload["metrics"]["missing_or_insufficient"], {"state": "available", "n": 5})
             self.assertEqual(set(payload["metrics"]["improvement_pp"]),
                              {"state", "exact", "unit", "display"})
             again = service.metrics(proof, requests[1]["run_id"])
@@ -210,6 +217,17 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
             self.assertEqual(self._events(client, "disclosure.replay"), 1)
 
         self._with_service(check)
+
+    def test_complete_group_does_not_show_that_nobody_is_missing(self):
+        def check(client, proof, service, requests):
+            payload = service.metrics(proof, requests[1]["run_id"])
+            self.assertEqual(payload["denominators"], {
+                "E": {"n": 6, "state": "available"}, "K": {"state": "withheld"},
+                "V": {"state": "withheld"}, "A": {"state": "withheld"}})
+            self.assertEqual({key: value["state"] for key, value in payload["metrics"].items()
+                              if value["state"] != "withheld"}, {})
+
+        self._with_service(check, evidence={1: [("70", "60")] * 6})
 
     def test_small_group_is_recorded_and_fully_withheld(self):
         def check(client, proof, service, requests):
@@ -248,7 +266,7 @@ class ResultReleaseServicePostgresTests(unittest.TestCase):
 class ResultRoutePostgresTests(unittest.TestCase):
     """API-M-02/03/04 as mounted by create_app, on a real current session."""
 
-    def _with_app(self, check):
+    def _with_app(self, check, evidence=None):
         def run(client, me, application, requests):
             from qisha.composition import create_app, create_postgres_results_app
             sessions = SimpleNamespace(policy=client.session_policy)
@@ -273,7 +291,7 @@ class ResultRoutePostgresTests(unittest.TestCase):
             check(client, call, requests)
 
         producer.AggregateCommandPostgresTests._exercise_two_group_source(
-            self, raw_only=False, after_sources=run)
+            self, raw_only=False, after_sources=run, evidence=evidence or {1: MIXED})
 
     def _releases(self, client):
         with client.fixture.connect() as db:
@@ -296,42 +314,81 @@ class ResultRoutePostgresTests(unittest.TestCase):
             self.assertLessEqual({"roster_version_id", "post_instrument_version_id",
                                   "post_occurrence_id", "attempt_policy_version_id"},
                                  set(body["context"]["version_set"]))
-            self.assertEqual(body["denominators"]["E"], {"n": 6, "state": "available"})
-            self.assertEqual(body["denominators"]["A"], {"state": "withheld"})
+            self.assertEqual(body["denominators"]["E"], {"n": 15, "state": "available"})
+            self.assertEqual(body["denominators"]["A"], {"n": 5, "state": "available"})
             released = self._releases(client)
+            self.assertEqual(released, 1)
             status, _, detail = call("/" + run)
             self.assertEqual(status, 200, detail)
             self.assertEqual((detail["state"], detail["id"], detail["temporal_status"]),
                              ("available", run, "current"))
             self.assertEqual(detail["scope"]["group_id"], requests[1]["group_id"])
             self.assertNotIn("exclusions", detail)
-            self.assertNotIn("result_status", detail["context"])
+            self.assertEqual(set(detail["context"]), {
+                "run_ref", "version_set", "period", "source_refs", "result_status"})
             self.assertEqual(self._releases(client), released)
             status, _, small = call("/%s/metrics" % requests[0]["run_id"])
             self.assertEqual((status, small), (200, {"state": "withheld"}))
 
         self._with_app(check)
 
-    def test_list_pages_authorized_runs_without_consuming_releases(self):
+    def test_detail_and_list_need_a_recorded_release_and_never_make_one(self):
         def check(client, call, requests):
-            both = sorted(item["run_id"] for item in requests)
-            status, _, body = call("", query="temporal_status=current&limit=200")
-            self.assertEqual(status, 200, body)
-            self.assertEqual([item["id"] for item in body["data"]], both)
-            self.assertEqual(body["page"], {"has_more": False, "next_cursor": None})
-            self.assertTrue(all("result_status" not in item["context"] for item in body["data"]))
-            first = call("", query="limit=1")[2]
-            self.assertEqual(first["page"], {"has_more": True, "next_cursor": both[0]})
-            second = call("", query="limit=1&cursor=" + both[0])[2]
-            self.assertEqual([item["id"] for item in second["data"]], both[1:])
-            self.assertEqual(call("", query="temporal_status=stale")[2]["data"], [])
+            small, run = requests[0]["run_id"], requests[1]["run_id"]
+            for identifier in (small, run):
+                self.assertEqual(call("/" + identifier)[::2], (200, {"state": "withheld"}))
+            empty = {"data": [], "page": {"has_more": False, "next_cursor": None}}
+            self.assertEqual(call("")[2], empty)
             self.assertEqual(self._releases(client), 0)
+            for identifier in (small, run):
+                self.assertEqual(call("/%s/metrics" % identifier)[0], 200)
+            self.assertEqual(call("/" + small)[2], {"state": "withheld"})
+            for query in ("", "limit=1", "temporal_status=current&limit=200", "kind=cohort_skill",
+                          "group_id=" + requests[1]["group_id"],
+                          "program_id=%s&cohort_id=%s" % (requests[1]["program_id"], requests[1]["cohort_id"])):
+                with self.subTest(query=query):
+                    body = call("", query=query)[2]
+                    self.assertEqual([item["id"] for item in body["data"]], [run])
+                    # The small group has a run, but nothing says so.
+                    self.assertEqual(body["page"], empty["page"])
+            for query in ("temporal_status=stale", "kind=aggregate", "cursor=" + run,
+                          "group_id=" + requests[0]["group_id"], "group_id=" + str(uuid4())):
+                with self.subTest(query=query):
+                    self.assertEqual(call("", query=query)[2], empty)
+            self.assertEqual(self._releases(client), 2)
             with client.fixture.connect() as db:
                 db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),"
                            "revocation_reason='synthetic_scope_revoked' WHERE tenant_id=%s "
                            "AND user_id=%s AND group_id=%s AND duty='me'",
                            (client.tenant_id, client.identities["me"].user_id, requests[1]["group_id"]))
-            self.assertEqual([item["id"] for item in call("")[2]["data"]], [requests[0]["run_id"]])
+            self.assertEqual(call("")[2], empty)
+
+        self._with_app(check)
+
+    def test_list_pages_only_over_listed_runs(self):
+        def check(client, call, requests):
+            both = sorted(item["run_id"] for item in requests)
+            for identifier in both:
+                call("/%s/metrics" % identifier)
+            first = call("", query="limit=1")[2]
+            self.assertEqual([item["id"] for item in first["data"]], both[:1])
+            self.assertEqual(first["page"], {"has_more": True, "next_cursor": both[0]})
+            second = call("", query="limit=1&cursor=" + both[0])[2]
+            self.assertEqual([item["id"] for item in second["data"]], both[1:])
+            self.assertEqual(second["page"], {"has_more": False, "next_cursor": None})
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_open_ended_cohort_is_withheld_instead_of_failing(self):
+        def check(client, call, requests):
+            run = requests[1]["run_id"]
+            with client.fixture.connect() as db:
+                db.execute("UPDATE core.cohort SET period=daterange(lower(period),NULL) "
+                           "WHERE tenant_id=%s AND id=%s", (client.tenant_id, client.cohort_id))
+            self.assertEqual(call("/%s/metrics" % run)[::2], (200, {"state": "withheld"}))
+            self.assertEqual(call("/" + run)[::2], (200, {"state": "withheld"}))
+            self.assertEqual(call("")[2]["data"], [])
+            self.assertEqual(self._releases(client), 0)
 
         self._with_app(check)
 
