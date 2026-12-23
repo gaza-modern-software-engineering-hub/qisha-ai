@@ -1,4 +1,4 @@
-Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearance system (09), and development-only previews of the Dashboard (04), Smart Data Import (05), Training Programs & Participants (06), Assessments (07), Advanced Analytics (08) and AI Insights (09). Authentication, API integration and session handling are not implemented; all previews use synthetic data under `/dev/*` and are absent from production builds.
+Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearance system (09), and development-only previews of the Dashboard (04), Smart Data Import (05), Training Programs & Participants (06), Assessments (07), Advanced Analytics (08) and AI Insights (09). Login, sign-out and the session guard use the M01 session API; no product area reads server data yet. All previews use synthetic data under `/dev/*` and are absent from production builds.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearan
 
 - Routes: `/login` (product), `/` (foundation shell), and `/dev/login-preview` (development only, stripped from production builds; simulates loading, failure and success).
 - Code: `src/features/login`. The visual reference is the approved glassmorphism handoff; it is converted to React components, not embedded.
-- **Authentication boundary**: `LoginPage` takes an injectable `authenticate(credentials): Promise<void>`. The product route uses `unavailableAuthenticator`, which always rejects, so every submission shows the generic failure state until a real service is connected. Credentials are read from uncontrolled inputs at submit time and are never stored, logged or turned into a token or session. No navigation happens on success.
+- **Authentication boundary**: `LoginPage` takes an injectable `authenticate` function. The product route uses the M01 session adapter (see "Canonical M01 adapter candidate"). Credentials are read from uncontrolled inputs at submit time and are never stored, logged or turned into a token or session. `LoginPage` itself never navigates; `LoginRoute` opens the requested protected page, or `/app`, once the server session is active.
 - Remember-me and the help link are shown as in the design but inert (disabled) until requirements are confirmed. Only emptiness is validated; identifier format and password rules are undefined.
 - Chart text alternatives: bar chart and trend line are `role="img"` with localized descriptions; skill rows carry visually hidden before/after text. All figures are labelled synthetic.
 
@@ -216,4 +216,8 @@ Prediction target, model/NLP specification and validation, explanation method, i
 
 The isolated login adapter uses the existing same-origin M01 CSRF and cookie-session endpoints. Product sign-in verifies `GET /api/v1/session` is active before invoking success. A server `mfa_pending` response displays a localized pending-verification status, clears the submitted password, and never invokes success. Session tokens, credentials and role authority are not persisted in browser storage. The transport also supports logout with a fresh current-session CSRF token.
 
-MFA completion remains incomplete: the current server response supplies neither an approved factor selection nor a WebAuthn challenge, while its verification endpoint requires a configured `factor_type` and assertion. The frontend does not infer this institutional configuration. Protected application navigation and full sign-in acceptance remain pending; development previews and the contributor draft remain unchanged.
+MFA completion remains incomplete: the current server response supplies neither an approved factor selection nor a WebAuthn challenge, while its verification endpoint requires a configured `factor_type` and assertion. The frontend does not infer this institutional configuration and tells the user that the step is not supported here. Full sign-in acceptance remains pending; development previews and the contributor draft remain unchanged.
+
+Failures are reported by cause: refused details (400 or 401 on sign-in), rate limit (429), service or network failure (5xx), and any other reply. When the server sends `Retry-After` in seconds, the form shows the delay and blocks sign-in until it has passed.
+
+`RequireSession` guards protected routes. It asks `GET /api/v1/session` on every visit and renders nothing protected until the server reports an active session; without one it opens `/login`, and if the check fails it stays closed and offers a retry. `/app` is the only protected route: a landing page with sign-out, stating that no product areas are connected. `/` and `/login` are public, and the `/dev/*` previews are unguarded because they hold synthetic data and exist only in development builds.

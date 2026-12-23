@@ -1,8 +1,10 @@
 import { Outlet, type RouteObject } from 'react-router';
-import LoginPage from '../features/login/LoginPage';
+import LoginRoute from '../features/login/LoginRoute';
 import FoundationPage from '../pages/FoundationPage';
+import HomePage from '../pages/HomePage';
 import NotFoundPage from '../pages/NotFoundPage';
 import { useDocumentLocale } from '../i18n/useLocale';
+import RequireSession from './RequireSession';
 
 function Root() {
   useDocumentLocale();
@@ -192,7 +194,8 @@ export const routes: RouteObject[] = [
     element: <Root />,
     children: [
       { path: '/', element: <FoundationPage /> },
-      { path: '/login', element: <LoginPage /> },
+      { path: '/login', element: <LoginRoute /> },
+      { element: <RequireSession />, children: [{ path: '/app', element: <HomePage /> }] },
       ...devRoutes,
       { path: '*', element: <NotFoundPage /> },
     ],
