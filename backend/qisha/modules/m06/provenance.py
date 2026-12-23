@@ -104,12 +104,24 @@ def _manifest(snapshot):
     if (type(source) is not dict or set(source) != {"batch", "destination_sha256"}
             or canonical_id(source["batch"]) is None or not _sha256(source["destination_sha256"])):
         raise ValueError("committed_source_required")
-    if type(versions) is not dict or set(versions) != {"roster", "definitions", "instrument"}:
+    if type(versions) is not dict:
+        raise ValueError("version_set_required")
+    raw_source = versions.get("source_contract") == "raw-units/1"
+    expected_keys = {"roster", "definitions", "instrument"} | ({"source_contract"} if raw_source else set())
+    if set(versions) != expected_keys:
         raise ValueError("version_set_required")
     definitions = versions["definitions"]
+    if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION
+            or snapshot.get("bounds") is not None or snapshot.get("target") is not None
+            or not _identifier(snapshot.get("raw_unit"))
+            or snapshot.get("applicability") not in (None, {})
+            or snapshot.get("universal_applicability", False) is not False):
+        raise ValueError("invalid_raw_source_contract")
     if (versions["roster"] != scope["roster_version_id"]
             or not _identifier(versions["roster"])
-            or type(definitions) is not dict or not _DEFINITIONS <= set(definitions)
+            or type(definitions) is not dict
+            or (set(definitions) != {"instruments", "attempt-policies"} if raw_source
+                else not _DEFINITIONS <= set(definitions))
             or any(not _identifier(kind) or not _reference(ref)
                    for kind, ref in definitions.items())
             or not _reference(versions["instrument"])

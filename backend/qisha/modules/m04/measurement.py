@@ -139,6 +139,24 @@ def snapshot(target_id, policy_id, as_of, get):
     return {kind: {"id": row.id, "sha256": row.content_sha256} for kind, row in rows.items()}
 
 
+
+def raw_snapshot(instrument_id, policy_id, as_of, get):
+    """Resolve an approved raw instrument and its independently approved policy."""
+    require(type(as_of) is date)
+    instrument, policy = get(instrument_id), get(policy_id)
+    require(instrument.kind == "instruments" and policy.kind == "attempt-policies")
+    content, attempt = loads(instrument.content), loads(policy.content)
+    require("raw_unit" in content and "scale_l" not in content and "scale_u" not in content)
+    require(content["measurement_type"] in {"knowledge", "observed_performance"})
+    require(token(content["raw_unit"], 40))
+    require(attempt["instrument_version_id"] == instrument.id and attempt["selection_rule"] == "first_valid")
+    rows = {"instruments": instrument, "attempt-policies": policy}
+    for kind, row in rows.items():
+        require(row.kind == kind and row.tenant_id == instrument.tenant_id and row.scope == instrument.scope)
+        require(row.status == "approved" and fingerprint(row.content) == row.content_sha256)
+        check_links(row, lambda tenant, key: get(key))
+    return {kind: {"id": row.id, "sha256": row.content_sha256} for kind, row in rows.items()}
+
 def validate_applicability(value):
     """Applicability becomes evidence only within an independently approved target."""
     require(type(value) is dict and set(value) == {"universal", "assertions"})

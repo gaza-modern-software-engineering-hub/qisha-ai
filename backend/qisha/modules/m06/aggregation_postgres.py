@@ -91,28 +91,55 @@ def _verified_evidence(requests, rows):
                 raise PermissionError("aggregate_unavailable")
             contents[kind] = json.loads(text, parse_float=str)
         instrument = contents["instruments"]
-        target = contents["targets"]
-        if (instrument.get("measurement_type") not in {"knowledge","observed_performance"}
-                or tuple(Fraction(str(instrument[key])) for key in ("scale_l","scale_u")) != values["bounds"]
-                or Fraction(str(target["value"])) != values["target"]
-                or datetime.fromisoformat(payloads["attempt-policies"]["approval_time"]) != stored.get("policy_approved_at")):
-            raise PermissionError("aggregate_unavailable")
-        mapping=contents["skill-maps"]
-        policy=contents["attempt-policies"]
-        if (any(target.get(field)!=definitions[kind]["id"] for field,kind in (
-                ("skill_version_id","skills"),("map_version_id","skill-maps"),("instrument_version_id","instruments")))
-                or any(mapping.get(field)!=target.get(field) for field in ("skill_version_id","instrument_version_id"))
-                or policy.get("instrument_version_id")!=definitions["instruments"]["id"]
-                or policy.get("selection_rule")!="first_valid"
-                or destination.get("target")!=definitions["targets"]["id"]
-                or destination.get("policy")!=definitions["attempt-policies"]["id"]
-                or not target["valid_from"]<=destination["as_of"]<target["valid_until"]
-                or tuple(map(str,validation.get("bounds",()))) != tuple(map(str,(instrument["scale_l"],instrument["scale_u"])))):
-            raise PermissionError("aggregate_unavailable")
-        approved = target.get("applicability", {"universal":False,"assertions":{}})
-        if ((stored.get("applicability") or {}) != {key:state=="valid" for key,state in approved["assertions"].items()}
-                or stored.get("universal_applicability",False) is not approved["universal"]):
-            raise PermissionError("aggregate_unavailable")
+        raw = (run.versions.get("source_contract") == "raw-units/1"
+               or destination.get("measurement_mode") == "raw_units")
+        if raw:
+            unit = instrument.get("raw_unit")
+            policy = contents["attempt-policies"]
+            if (run.versions.get("source_contract") != "raw-units/1"
+                    or destination.get("measurement_mode") != "raw_units"
+                    or set(definitions) != {"instruments", "attempt-policies"}
+                    or instrument.get("measurement_type") not in {"knowledge", "observed_performance"}
+                    or not isinstance(unit, str) or not unit.strip()
+                    or "scale_l" in instrument or "scale_u" in instrument
+                    or "target" in destination or validation.get("measurement_mode") != "raw_units"
+                    or validation.get("bounds") is not None or validation.get("raw_unit") != unit
+                    or stored.get("raw_unit") != unit or stored.get("bounds") is not None
+                    or stored.get("target") is not None or stored.get("applicability") not in (None, {})
+                    or stored.get("universal_applicability", False) is not False
+                    or values["raw_unit"] != unit or values["bounds"] is not None or values["target"] is not None
+                    or values["status"] != "RAW_UNITS_ONLY" or values["V"] != 0 or values["A"] != 0
+                    or any(values[name] is not None for name in ("improvement_pp", "evidence_coverage_pct",
+                        "attainment_pct", "mean_post_pct", "mean_gap_pp", "missing_or_insufficient"))
+                    or destination.get("instrument") != definitions["instruments"]["id"]
+                    or destination.get("policy") != definitions["attempt-policies"]["id"]
+                    or policy.get("instrument_version_id") != definitions["instruments"]["id"]
+                    or policy.get("selection_rule") != "first_valid"
+                    or datetime.fromisoformat(payloads["attempt-policies"]["approval_time"]) != stored.get("policy_approved_at")):
+                raise PermissionError("aggregate_unavailable")
+        else:
+            target = contents["targets"]
+            if (instrument.get("measurement_type") not in {"knowledge","observed_performance"}
+                    or tuple(Fraction(str(instrument[key])) for key in ("scale_l","scale_u")) != values["bounds"]
+                    or Fraction(str(target["value"])) != values["target"]
+                    or datetime.fromisoformat(payloads["attempt-policies"]["approval_time"]) != stored.get("policy_approved_at")):
+                raise PermissionError("aggregate_unavailable")
+            mapping=contents["skill-maps"]
+            policy=contents["attempt-policies"]
+            if (any(target.get(field)!=definitions[kind]["id"] for field,kind in (
+                    ("skill_version_id","skills"),("map_version_id","skill-maps"),("instrument_version_id","instruments")))
+                    or any(mapping.get(field)!=target.get(field) for field in ("skill_version_id","instrument_version_id"))
+                    or policy.get("instrument_version_id")!=definitions["instruments"]["id"]
+                    or policy.get("selection_rule")!="first_valid"
+                    or destination.get("target")!=definitions["targets"]["id"]
+                    or destination.get("policy")!=definitions["attempt-policies"]["id"]
+                    or not target["valid_from"]<=destination["as_of"]<target["valid_until"]
+                    or tuple(map(str,validation.get("bounds",()))) != tuple(map(str,(instrument["scale_l"],instrument["scale_u"])))):
+                raise PermissionError("aggregate_unavailable")
+            approved = target.get("applicability", {"universal":False,"assertions":{}})
+            if ((stored.get("applicability") or {}) != {key:state=="valid" for key,state in approved["assertions"].items()}
+                    or stored.get("universal_applicability",False) is not approved["universal"]):
+                raise PermissionError("aggregate_unavailable")
         members = tuple(sorted(str(member) for member in eligible))
         if (tuple(sorted(values["members"])) != members or values["E"] != len(members)
                 or len(set(members)) != len(members)):

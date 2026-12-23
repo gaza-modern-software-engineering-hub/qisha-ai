@@ -13,6 +13,12 @@ from uuid import uuid4
 @unittest.skipUnless(os.getenv("QISHA_BL025_POSTGRES")=="1","requires controlled Imports profile")
 class AggregateCommandPostgresTests(unittest.TestCase):
     def test_two_group_approved_producer_command_replay_and_revocation(self):
+        self._exercise_two_group_source(raw_only=False)
+
+    def test_raw_two_group_producer_reproduce_receipt_replay_and_revocation(self):
+        self._exercise_two_group_source(raw_only=True)
+
+    def _exercise_two_group_source(self, *, raw_only):
         import psycopg
         from psycopg.types.json import Jsonb
         import test_s1_bl_004_snapshot as definitions
@@ -20,7 +26,8 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         import test_s1_bl_004_skill_definitions_red as contracts
         from qisha.composition import create_postgres_aggregate_app
         from qisha.modules.m06.snapshot import create_committed_run
-        from qisha.modules.m06.provenance_postgres import save_run
+        from qisha.modules.m06.provenance_postgres import save_run, load_run
+        from qisha.modules.m06.provenance import reproduce
         from qisha.modules.m06.aggregation_postgres import _verified_evidence
         from qisha.modules.m02.ports import read_postgres_aggregate_inputs
 
@@ -32,18 +39,25 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         expert=client.step_up(client.reviewer)
         me=client.step_up(client.sign_in("me"))
         tool=definitions.instrument()
-        path,tag,skill=case.draft_and_submit("skills",skill_support.DRAFT["content"])
-        client.expect(200,client.approve(path,expert,tag))
+        if raw_only:
+            tool.pop("scale_l")
+            tool.pop("scale_u")
+            tool["raw_unit"]="seconds"
+        if not raw_only:
+            path,tag,skill=case.draft_and_submit("skills",skill_support.DRAFT["content"])
+            client.expect(200,client.approve(path,expert,tag))
         path,tag,instrument=case.draft_and_submit("instruments",tool)
         client.expect(200,case.decide(path,"approve",expert,tag))
-        refs={"skill_version_id":skill,"instrument_version_id":instrument}
-        path,tag,mapping=case.draft_and_submit("skill-maps",dict(refs,coverage_threshold=100,
-            items=[{"item_version_id":tool["items"][0]["item_version_id"],"weight":"1"}]))
-        client.expect(200,case.decide(path,"approve",expert,tag))
-        path,tag,target=case.draft_and_submit("targets",dict(refs,map_version_id=mapping,value=80,
-            valid_from="2020-01-01",valid_until="2040-01-01",
-            applicability={"universal":True,"assertions":{}}))
-        client.expect(200,case.decide(path,"approve",expert,tag))
+        target,mapping=None,None
+        if not raw_only:
+            refs={"skill_version_id":skill,"instrument_version_id":instrument}
+            path,tag,mapping=case.draft_and_submit("skill-maps",dict(refs,coverage_threshold=100,
+                items=[{"item_version_id":tool["items"][0]["item_version_id"],"weight":"1"}]))
+            client.expect(200,case.decide(path,"approve",expert,tag))
+            path,tag,target=case.draft_and_submit("targets",dict(refs,map_version_id=mapping,value=80,
+                valid_from="2020-01-01",valid_until="2040-01-01",
+                applicability={"universal":True,"assertions":{}}))
+            client.expect(200,case.decide(path,"approve",expert,tag))
         path,tag,policy=case.draft_and_submit("attempt-policies",dict(instrument_version_id=instrument,selection_rule="first_valid"),me)
         case.grant("attempt-policies","approve",group=None)
         client.expect(200,case.decide(path,"approve",expert,tag,note="Independent synthetic policy review."))
@@ -106,15 +120,24 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                 return perform(db,lease,job,
                     lambda sql,t,u,b,state:sql.execute("SELECT app.import_worker_authorized(%s)",(b,)).fetchone()[0],
                     make_validate_rows(parse_number),ingest_committed,append_import_event)
-        for group,count,score in ((str(client.fixture.group),2,"90"),(str(client.fixture.other_group),6,"60")):
+        group_scores=((str(client.fixture.group),2,"13" if raw_only else "90"),
+                      (str(client.fixture.other_group),6,"11" if raw_only else "60"))
+        for group,count,score in group_scores:
             scope=dict(tenant_id=tenant,program_id=program,cohort_id=cohort,group_id=group,roster_version_id=str(uuid4()))
             destination_scope=(tenant,program,cohort,group)
-            bundle=handler.import_snapshot(headers,target,policy,date.today(),destination=destination_scope,definition_bundle=True)
+            bundle=handler.import_snapshot(headers,target,policy,date.today(),destination=destination_scope,definition_bundle=True,
+                **({"instrument_id":instrument} if raw_only else {}))
+            if raw_only:
+                self.assertEqual(set(bundle["versions"]),{"instruments","attempt-policies"})
             self.assertEqual(bundle["definition_scope"],(tenant,program,cohort,None))
             members={"L2-PSEUDO-"+uuid4().hex:str(uuid4()) for _ in range(count)}
             roster={"scope":scope,"status":"frozen","memberships":[dict(trainee_in_program_id=member,trainee_pseudo_id=pseudo,eligible=True) for pseudo,member in members.items()]}
             destination=dict(scope=scope,versions=bundle["versions"],target=target,policy=policy,as_of=date.today().isoformat(),
                 validation=dict(eligible=members,instrument=list(bundle["instrument"]),bounds=[0,100],items=[tool["items"][0]["item_version_id"]],assessors=[],occurrences=occurrences,separator="."))
+            if raw_only:
+                destination.pop("target")
+                destination.update(instrument=instrument,measurement_mode="raw_units")
+                destination["validation"].update(bounds=None,raw_unit="seconds",measurement_mode="raw_units")
             receipt=hashlib.sha256(json.dumps(destination,sort_keys=True,separators=(",",":")).encode()).hexdigest()
             batch=str(uuid4())
             # Persisted synthetic permitted source setup; this is not an upload-gate test.
@@ -130,7 +153,7 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                     (tenant,batch,program,cohort,template,template_digest,client.identities["me"].user_id,str(uuid4()),count*2,Jsonb(destination),receipt))
                 locator=0
                 for pseudo in members:
-                    for occasion,value in (("pre","70"),("post",score)):
+                    for occasion,value in (("pre","10" if raw_only else "70"),("post",score)):
                         locator+=1
                         cells=dict(trainee_pseudo_id=pseudo,occasion=occasion,raw_score=value,attempt_seq="1",instrument_code=bundle["instrument"][0],instrument_version=bundle["instrument"][1],result_status="submitted",assessment_timestamp=observed)
                         db.execute('INSERT INTO "import".source_record(tenant_id,batch_id,row_locator,cells) VALUES(%s,%s,%s,%s)',(tenant,batch,locator,Jsonb(cells)))
@@ -142,8 +165,13 @@ class AggregateCommandPostgresTests(unittest.TestCase):
             worker(store.command(import_scope,batch,"commit",version,counts,str(uuid4()),reason_code="import_confirmation_recorded"))
             with client.fixture.connect() as db:
                 run=create_committed_run(db,batch,scope=scope,roster=roster,definitions=bundle,
-                    applicability={"scope":scope,"target":bundle["versions"]["targets"],"universal":True})
+                    applicability=None if raw_only else {"scope":scope,"target":bundle["versions"]["targets"],"universal":True})
                 save_run(db,scope,batch,run)
+                restored=load_run(db,scope,run.id)
+                self.assertTrue(reproduce(restored)["match"])
+                if raw_only:
+                    self.assertEqual(restored.versions["source_contract"],"raw-units/1")
+                    self.assertEqual(restored.result["raw_unit"],"seconds")
             requests.append(dict(scope,run_id=run.id))
             components.append({k:v for k,v in scope.items() if k!="tenant_id"})
 
@@ -155,10 +183,18 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         with application(me.identifier) as db:
             rows=read_postgres_aggregate_inputs(db,me.identifier,requests)
             exact=_verified_evidence(requests,rows).result
-        self.assertEqual((exact["E"],exact["K"],exact["V"],exact["A"]),(8,8,8,2))
-        self.assertEqual(exact["improvement_pp"],Fraction(-5,2))
+        if raw_only:
+            self.assertEqual((exact["E"],exact["K"],exact["V"],exact["A"]),(8,8,0,0))
+            self.assertEqual(exact["improvement_raw"],Fraction(3,2))
+            self.assertEqual(exact["raw_unit"],"seconds")
+            for name in ("target","improvement_pp","attainment_pct","mean_gap_pp","evidence_coverage_pct"):
+                self.assertIsNone(exact[name])
+        else:
+            self.assertEqual((exact["E"],exact["K"],exact["V"],exact["A"]),(8,8,8,2))
+            self.assertEqual(exact["improvement_pp"],Fraction(-5,2))
         app=create_postgres_aggregate_app(open_application=application,session_policy=client.session_policy)
-        version_set=dict(post_instrument_version_id=instrument,post_occurrence_id=occurrences["post"],map_version_id=mapping,target_version_id=target,attempt_policy_version_id=policy)
+        version_set=dict(post_instrument_version_id=instrument,post_occurrence_id=occurrences["post"],attempt_policy_version_id=policy)
+        if not raw_only:version_set.update(map_version_id=mapping,target_version_id=target)
         body={"component_scopes":components,"version_set":version_set}
         key=str(uuid4())
         def invoke(payload=body,command_key=key):
@@ -175,6 +211,13 @@ class AggregateCommandPostgresTests(unittest.TestCase):
         self.assertEqual(projection,{"state":"withheld"})
         replay,_=invoke()
         self.assertEqual(replay["headers"].get("Idempotent-Replayed"),"true")
+        if raw_only:
+            injected={**body,"raw_unit":"minutes"}
+            rejected,_=invoke(injected,str(uuid4()))
+            self.assertEqual(rejected["status"],422)
+            targeted={**body,"version_set":{**version_set,"target_version_id":str(uuid4())}}
+            rejected,_=invoke(targeted,str(uuid4()))
+            self.assertEqual(rejected["status"],422)
         with client.fixture.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM measure.aggregate_run WHERE tenant_id=%s",(tenant,)).fetchone()[0],1)
             db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(),revocation_reason='synthetic_scope_revoked' WHERE tenant_id=%s AND user_id=%s AND duty='me'",(tenant,client.identities["me"].user_id))

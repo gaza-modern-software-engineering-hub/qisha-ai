@@ -13,7 +13,7 @@ from uuid import uuid4
 from qisha.modules.m02.ports import create_skill_definition_access
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
-from .measurement import check_links, overlaps, snapshot, validate
+from .measurement import check_links, overlaps, raw_snapshot, snapshot, validate
 from .skill_definition import (
     content_text,
     Rejected, Skill, canonical, fingerprint, identifier, scope_json,
@@ -296,10 +296,12 @@ class _DefinitionsHandler:
         return _problem(code, headers, request_id, errors=errors)
 
     def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None,
-                        import_fields=False, definition_bundle=False):
+                        import_fields=False, definition_bundle=False, instrument_id=None):
         """Resolve approved versions and optionally project typed T-08 fields internally."""
         headers = self._access.normalize_headers(headers)
-        if headers is None or not identifier(target_id) or not identifier(policy_id):
+        raw_request = target_id is None and identifier(instrument_id)
+        normalized_request = identifier(target_id) and instrument_id is None
+        if headers is None or not (raw_request or normalized_request) or not identifier(policy_id):
             raise Rejected("malformed_request")
         try:
             with self._access.session(headers, write=False) as (actor, failure):
@@ -327,7 +329,8 @@ class _DefinitionsHandler:
                         return row
 
                     try:
-                        versions = snapshot(target_id, policy_id, as_of, read)
+                        versions = (raw_snapshot(instrument_id, policy_id, as_of, read) if raw_request
+                                    else snapshot(target_id, policy_id, as_of, read))
                         if definition_bundle:
                             if destination is None:
                                 raise Rejected("not_found")
@@ -340,13 +343,21 @@ class _DefinitionsHandler:
                                     "content": {kind: row.content for kind, row in rows.items()},
                                     "instrument": (instrument.code, instrument.def_version),
                                     "policy_approved_at": policy_time,
-                                    "definition_scope": (actor.tenant_id, *rows["targets"].scope)}
+                                    "definition_scope": (actor.tenant_id, *rows["instruments" if raw_request else "targets"].scope),
+                                    **({"measurement_mode": "raw_units"} if raw_request else {})}
                         if not import_fields:
                             return versions
                         if destination is None:
                             raise Rejected("not_found")
                         instrument = read(versions["instruments"]["id"])
                         content = loads(instrument.content)
+                        if raw_request:
+                            return versions, {
+                                "instrument": [instrument.code, instrument.def_version],
+                                "items": [item["item_version_id"] for item in content["items"]],
+                                "bounds": None, "raw_unit": content["raw_unit"],
+                                "measurement_mode": "raw_units",
+                            }
                         return versions, {
                             "instrument": [instrument.code, instrument.def_version],
                             "items": [item["item_version_id"] for item in content["items"]],
