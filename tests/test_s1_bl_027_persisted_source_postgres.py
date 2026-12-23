@@ -15,14 +15,14 @@ import test_s1_bl_027_aggregate_command_postgres as producer
 @unittest.skipUnless(os.getenv("QISHA_BL025_POSTGRES") == "1",
                      "requires controlled Imports profile")
 class PersistedResultSourcePostgresTests(unittest.TestCase):
-    def _with_sources(self, check):
+    def _with_sources(self, check, *, raw_only=False):
         def run(client, me, application, requests):
             from qisha.modules.m11.ports import create_persisted_result_source
             source = create_persisted_result_source(open_application=application)
             check(client, me.identifier, application, requests, source)
 
         producer.AggregateCommandPostgresTests._exercise_two_group_source(
-            self, raw_only=False, after_sources=run)
+            self, raw_only=raw_only, after_sources=run)
 
     def _events(self, client):
         with client.fixture.connect() as db:
@@ -139,6 +139,96 @@ class PersistedResultSourcePostgresTests(unittest.TestCase):
                         time.sleep(0.05)
             reader.join(20)
             self.assertEqual(outcome, [("refused", "aggregate_unavailable")])
+
+        self._with_sources(check)
+
+    def test_crossed_request_does_not_lock_the_other_groups_run(self):
+        def check(client, proof, application, requests, source):
+            crossed = dict(requests[0], run_id=requests[1]["run_id"])
+            with application(proof) as sql:
+                self.assertIsNone(source.current_in_transaction(sql, proof, crossed))
+                with client.fixture.connect() as marker:
+                    marker.execute("SET lock_timeout='2s'")
+                    marker.execute("SELECT id FROM measure.calculation_run "
+                                   "WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                                   (client.tenant_id, requests[1]["run_id"]))
+
+        self._with_sources(check)
+
+    def test_marker_that_skips_the_run_lock_still_waits_for_the_reader(self):
+        def check(client, proof, application, requests, source):
+            import psycopg
+            with application(proof) as sql:
+                self.assertIsNotNone(source.current_in_transaction(sql, proof, requests[0]))
+                with client.fixture.connect() as marker:
+                    marker.execute("SET lock_timeout='2s'")
+                    with self.assertRaises(psycopg.errors.LockNotAvailable):
+                        marker.execute(
+                            "INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
+                            "VALUES(%s,%s,'stale')", (client.tenant_id, requests[0]["run_id"]))
+
+        self._with_sources(check)
+
+    def test_snapshot_isolation_cannot_read_a_result(self):
+        def check(client, proof, application, requests, source):
+            import psycopg
+            with client.fixture.connect("qisha_app") as db:
+                db.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+                with self.assertRaisesRegex(psycopg.errors.InsufficientPrivilege,
+                                            "Read committed is required"):
+                    with db.transaction():
+                        client.fixture.bind(db)
+
+        self._with_sources(check)
+
+    def test_sentinel_after_emitted_rows_is_not_audited_twice(self):
+        def check(client, proof, application, requests, source):
+            from qisha.modules.m02 import ports
+            sentinel = (None,) * 10
+
+            def revoked_late(sql, session_proof, request):
+                return ports.read_postgres_aggregate_inputs(sql, session_proof, request) + [sentinel]
+
+            with mock.patch("qisha.modules.m11.results_postgres.read_postgres_aggregate_inputs",
+                            side_effect=revoked_late):
+                self._assert_refused(client, source, proof, requests[0], ("permitted", None))
+
+        self._with_sources(check)
+
+    def test_verifier_fault_is_logged_without_evidence(self):
+        def check(client, proof, application, requests, source):
+            with mock.patch("qisha.modules.m11.results_postgres.verify_persisted_result",
+                            side_effect=AttributeError("trainee-secret")):
+                with self.assertLogs("qisha.modules.m11.results_postgres", "ERROR") as logs:
+                    with self.assertRaises(PermissionError):
+                        self._read(source, proof, requests[0])
+            self.assertIn("AttributeError", logs.output[0])
+            self.assertNotIn("trainee-secret", "".join(logs.output))
+
+        self._with_sources(check)
+
+    def test_raw_unit_result_reproduces_exactly(self):
+        def check(client, proof, application, requests, source):
+            from fractions import Fraction
+            result = self._read(source, proof, requests[1])
+            self.assertEqual((result["E"], result["K"], result["V"], result["A"]), (6, 6, 0, 0))
+            self.assertEqual(result["improvement_raw"], Fraction(1, 1))
+            self.assertEqual(result["raw_unit"], "seconds")
+
+        self._with_sources(check, raw_only=True)
+
+    def test_tampered_source_evidence_is_refused_and_audited(self):
+        def check(client, proof, application, requests, source):
+            with client.fixture.connect() as db, db.transaction():
+                db.execute("SET LOCAL session_replication_role=replica")
+                changed = db.execute(
+                    'UPDATE "import".source_record SET cells=jsonb_set(cells,\'{raw_score}\',\'"1"\') '
+                    'WHERE tenant_id=%s AND batch_id=(SELECT batch_id FROM measure.calculation_run '
+                    'WHERE tenant_id=%s AND id=%s)',
+                    (client.tenant_id, client.tenant_id, requests[0]["run_id"]))
+                self.assertGreater(changed.rowcount, 0)
+            self._assert_refused(client, source, proof, requests[0], ("permitted", None),
+                                 ("denied", "aggregate_unavailable"))
 
         self._with_sources(check)
 

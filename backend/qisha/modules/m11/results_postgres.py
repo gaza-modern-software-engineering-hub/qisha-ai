@@ -3,6 +3,7 @@
 Private source only. Public release requires the actual M11 joint-history
 ledger transaction; this module grants no disclosure permission.
 """
+import logging
 from uuid import uuid4
 
 from psycopg.rows import tuple_row
@@ -13,6 +14,9 @@ from qisha.modules.m02.ports import (
 from qisha.modules.m06.ports import verify_persisted_result
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 from qisha.modules.m12.ports import append_postgres_event
+
+
+_log = logging.getLogger(__name__)
 
 
 def _record_refusal(sql, session_proof):
@@ -52,11 +56,14 @@ class PersistedResultSource:
         rows = read_postgres_aggregate_inputs(sql, session_proof, [request])
         try:
             result = verify_persisted_result(request, rows)
-        except Exception:
+        except Exception as error:
+            if not isinstance(error, (PermissionError, ValueError, TypeError, KeyError)):
+                # Type name only: the message may carry evidence values.
+                _log.error("result_verification_fault type=%s", type(error).__name__)
             # Verification is pure Python over fetched rows, so the
             # transaction is still usable. A NULL row is the SQL denial
             # sentinel, whose audit event already exists.
-            if not (rows and rows[0][0] is None):
+            if not any(row[0] is None for row in rows):
                 _record_refusal(sql, session_proof)
             return None
         return result, rows[0]

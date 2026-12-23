@@ -25,7 +25,9 @@ BEGIN
   -- Wait for any concurrent stale marker in its own statement, so that the
   -- staleness predicate below is evaluated on a snapshot taken after it.
   PERFORM 1 FROM measure.calculation_run r
-   WHERE r.tenant_id=(item->>'tenant_id')::uuid AND r.id=(item->>'run_id')::uuid
+   WHERE r.tenant_id=(item->>'tenant_id')::uuid AND r.program_id=(item->>'program_id')::uuid
+    AND r.cohort_id=(item->>'cohort_id')::uuid AND r.group_id=(item->>'group_id')::uuid
+    AND r.roster_version_id=(item->>'roster_version_id')::uuid AND r.id=(item->>'run_id')::uuid
    FOR SHARE;
   RETURN QUERY SELECT r.id,r.snapshot_payload,r.result_payload,r.input_manifest_sha256,
       ARRAY(SELECT m.trainee_id FROM core.roster_membership m
@@ -86,4 +88,16 @@ EXCEPTION WHEN insufficient_privilege OR invalid_text_representation OR invalid_
  RETURN QUERY SELECT NULL::uuid,NULL::text,NULL::text,NULL::text,NULL::uuid[],
                      NULL::jsonb,NULL::uuid,NULL::text,NULL::jsonb,NULL::jsonb;
 END $$;
+
+-- Serialize every stale marker with readers, whether or not the writer locks first.
+CREATE FUNCTION measure.lock_run_before_status() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+ PERFORM 1 FROM measure.calculation_run r
+  WHERE r.tenant_id=NEW.tenant_id AND r.id=NEW.run_id FOR UPDATE;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION measure.lock_run_before_status() FROM PUBLIC;
+CREATE TRIGGER result_status_event_lock_run BEFORE INSERT ON measure.result_status_event
+ FOR EACH ROW EXECUTE FUNCTION measure.lock_run_before_status();
 RESET ROLE;
