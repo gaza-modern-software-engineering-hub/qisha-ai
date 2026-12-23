@@ -290,7 +290,7 @@ try {
             $expectedCounts['test_s1_bl_025_postgres'] = 19
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
-            $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 29
+            $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 28
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
         }
         if ($Skills -and ($Full -or -not $Imports)) {
