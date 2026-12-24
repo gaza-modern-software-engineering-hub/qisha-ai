@@ -51,3 +51,7 @@ describe('Arabic and English locale parity', () => {
     expect(differing).toEqual([]);
   });
 });
+
+it('uses the singular Arabic noun after round hundreds', () => {
+  expect(ar.analytics.k_prog_other).toBe('{{count}} برنامج'); // 100, 200, …
+});

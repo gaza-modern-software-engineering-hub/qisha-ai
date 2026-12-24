@@ -6,6 +6,36 @@
   animation: rise 0.7s 0.4s both;
 }
 
+.stepHelp {
+  display: grid;
+  gap: 6px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--color-white);
+}
+
+.restart {
+  justify-self: center;
+  min-block-size: 44px;
+  padding-inline: 12px;
+  border: 0;
+  background: none;
+  color: var(--color-white);
+  font: 600 13.5px var(--font-body);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.restart[aria-disabled] {
+  cursor: default;
+  text-decoration: none;
+}
+
+.restart:focus-visible {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
 .field {
   min-inline-size: 0;
 }

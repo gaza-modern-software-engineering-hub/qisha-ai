@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AppearanceMenu } from '../../appearance/AppearanceMenu';
 import type { Locale } from '../../i18n/i18n';
+import { useDocumentTitle } from '../../i18n/useDocumentTitle';
 import { useLocale } from '../../i18n/useLocale';
 import { AnalyticsDeck } from './AnalyticsDeck';
 import { canonicalAuthenticator } from './authenticator';
@@ -18,9 +19,14 @@ export interface LoginPageProps {
   /** Injection seam for tests and the dev-only preview. The product route uses the default. */
   authenticate?: Authenticator;
   onSuccess?: () => void;
+  headingRef?: Ref<HTMLHeadingElement>;
 }
 
-export default function LoginPage({ authenticate = canonicalAuthenticator, onSuccess }: LoginPageProps) {
+export default function LoginPage({
+  authenticate = canonicalAuthenticator,
+  onSuccess,
+  headingRef,
+}: LoginPageProps) {
   const { t } = useTranslation();
   const { locale, setLocale } = useLocale();
   const reducedMotion = useReducedMotion();
@@ -31,9 +37,7 @@ export default function LoginPage({ authenticate = canonicalAuthenticator, onSuc
 
   usePointerEffects(rootRef, panelRef, !reducedMotion);
 
-  useEffect(() => {
-    document.title = `${t('app.name')} — ${t('login.submit')}`;
-  }, [t, locale]);
+  useDocumentTitle(`${t('app.name')} — ${t('login.submit')}`);
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
@@ -61,7 +65,12 @@ export default function LoginPage({ authenticate = canonicalAuthenticator, onSuc
         <LanguageSwitch locale={locale} onChange={changeLocale} />
       </div>
       <main className={`${styles.stage} ${fading ? styles.fading : ''}`}>
-        <SignInPanel ref={panelRef} authenticate={authenticate} onSuccess={onSuccess} />
+        <SignInPanel
+          ref={panelRef}
+          authenticate={authenticate}
+          onSuccess={onSuccess}
+          headingRef={headingRef}
+        />
         <section className={styles.hero} aria-label={t('login.hero.kicker')}>
           <p className={styles.heroKicker}>{t('login.hero.kicker')}</p>
           <h2 className={styles.heroTitle}>

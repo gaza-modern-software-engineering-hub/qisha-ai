@@ -1,38 +1,21 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLang, type Lang } from '../../i18n/useLang';
-import { AlertIcon, ArrowIcon, EyeIcon, EyeOffIcon, IdIcon, LockIcon } from './icons';
+import { FailureAlert, RetryNotice, SubmitButton } from './FormParts';
+import { AlertIcon, EyeIcon, EyeOffIcon, IdIcon, LockIcon } from './icons';
 import styles from './LoginForm.module.css';
-import type { SessionFailure } from './sessionTransport';
-import type { Authenticator } from './types';
+import type { Authenticator, PendingVerification } from './types';
 import { useLoginForm } from './useLoginForm';
-
-const FAILURE_TEXT: Record<SessionFailure, string> = {
-  credentials: 'login.failure',
-  rate_limited: 'login.rateLimited',
-  unavailable: 'login.unavailable',
-  unauthenticated: 'login.incomplete',
-  unexpected: 'login.incomplete',
-};
-
-/** A server delay in seconds, or in minutes rounded up when it is longer than 90 seconds. */
-function formatWait(seconds: number, lang: Lang): string {
-  const minutes = seconds > 90;
-  return new Intl.NumberFormat(lang === 'ar' ? 'ar-u-nu-latn' : 'en', {
-    style: 'unit',
-    unit: minutes ? 'minute' : 'second',
-    unitDisplay: 'long',
-  }).format(minutes ? Math.ceil(seconds / 60) : seconds);
-}
 
 export interface LoginFormProps {
   authenticate: Authenticator;
   onSuccess?: () => void;
+  onPending?: (pending: PendingVerification) => void;
+  /** Moves focus to the first field, for a return from the verification step. */
+  focusOnMount?: boolean;
 }
 
-export function LoginForm({ authenticate, onSuccess }: LoginFormProps) {
+export function LoginForm({ authenticate, onSuccess, onPending, focusOnMount = false }: LoginFormProps) {
   const { t } = useTranslation();
-  const lang = useLang();
   const uid = useId();
   const ids = {
     identifier: `${uid}-identifier`,
@@ -40,38 +23,34 @@ export function LoginForm({ authenticate, onSuccess }: LoginFormProps) {
     password: `${uid}-password`,
     passwordError: `${uid}-password-error`,
   };
-  const { identifierRef, passwordRef, invalid, announce, status, failure, waiting, onSubmit, clearInvalid } =
-    useLoginForm(authenticate, onSuccess);
+  const {
+    identifierRef,
+    passwordRef,
+    invalid,
+    announce,
+    status,
+    mfaPending,
+    failure,
+    waiting,
+    onSubmit,
+    clearInvalid,
+  } = useLoginForm(authenticate, onSuccess, onPending);
+  useEffect(() => {
+    if (focusOnMount) identifierRef.current?.focus();
+  }, [focusOnMount, identifierRef]);
   const [revealed, setRevealed] = useState(false);
   const busy = status === 'submitting';
   const Eye = revealed ? EyeOffIcon : EyeIcon;
 
   return (
     <form className={styles.form} noValidate onSubmit={onSubmit} aria-busy={busy}>
-      {status === 'mfa_pending' && (
+      {mfaPending && (
         <div className={styles.alert} role="status">
-          <div>
-            <p>{t('login.mfaPending')}</p>
-            <p>{t('login.mfaUnsupported')}</p>
-          </div>
+          {t('login.mfaPending')}
         </div>
       )}
-      {status === 'retry_ready' && (
-        <div className={styles.alert} role="status">
-          {t('login.retryReady')}
-        </div>
-      )}
-      {status === 'failed' && (
-        <div className={styles.alert} role="alert">
-          <AlertIcon />
-          <span>
-            {t(FAILURE_TEXT[failure?.kind ?? 'credentials'])}
-            {failure?.retryAfterSeconds
-              ? ` ${t('login.retryWait', { wait: formatWait(failure.retryAfterSeconds, lang) })}`
-              : null}
-          </span>
-        </div>
-      )}
+      {status === 'failed' && <FailureAlert failure={failure} refusedText={t('login.failure')} />}
+      {status === 'retry_ready' && <RetryNotice />}
 
       <p className={styles.legend} aria-hidden="true">
         {t('login.requiredNote')}
@@ -161,18 +140,15 @@ export function LoginForm({ authenticate, onSuccess }: LoginFormProps) {
         </button>
       </div>
 
-      <button type="submit" className={styles.submit} aria-disabled={busy || waiting || undefined}>
-        <span>{busy ? t('login.verifying') : t('login.submit')}</span>
-        <span className={styles.chip} aria-hidden="true">
-          {busy ? <span className={styles.spinner} /> : <ArrowIcon className={styles.arrow} />}
-        </span>
-      </button>
+      <SubmitButton label={t('login.submit')} busy={busy} waiting={waiting} />
       <span className={styles.srOnly} role="status">
         {busy
           ? t('login.verifying')
-          : announce.field
-            ? t('login.passwordRequired') + (announce.attempt % 2 ? '' : '\u00A0')
-            : ''}
+          : status === 'retry_ready'
+            ? t('login.retryReady')
+            : announce.field
+              ? t('login.passwordRequired') + (announce.attempt % 2 ? '' : '\u00A0')
+              : ''}
       </span>
     </form>
   );
