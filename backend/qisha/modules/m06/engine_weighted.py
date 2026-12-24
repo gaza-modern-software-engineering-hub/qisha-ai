@@ -1,8 +1,12 @@
 """Weighted skill score and coverage (FR-112, BR-031, BR-032), engine S1-BL-026/4.
 
 Self-contained so that a change to the total-score engine cannot alter a stored
-weighted run. Paired change for a weighted skill has no approved definition, so
+weighted run. Paired change (BR-021, BR-028) is not delivered by this engine, so
 K and every value derived from it stay unavailable (None, never zero).
+
+Where the frozen W03 reference script and the business rules differ and no
+frozen test case settles the point, the rule is followed (BR-025, BR-032,
+BR-056). TC-M-005, 006, 035, 036 and 039 hold.
 """
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -64,9 +68,10 @@ def _select(attempts, weights, policy_effective, exclusions):
 
     Returns None and records why when no approved rule identifies one.
     """
-    # BR-014: an attempt with an out-of-range item is invalid and skipped.
+    # BR-014: an invalid attempt is skipped. BR-032 scores over valid items, so
+    # only an attempt with no in-range item is invalid as a whole.
     valid = {seq: items for seq, items in attempts.items()
-             if not any(_out_of_range(ratio) for ratio, _ in items.values())}
+             if not all(_out_of_range(ratio) for ratio, _ in items.values())}
     if len(valid) <= 1:
         return next(iter(valid.values()), {})
     if not policy_effective or any(
@@ -76,12 +81,27 @@ def _select(attempts, weights, policy_effective, exclusions):
     # BR-010 and F4: timestamp, then attempt sequence.
     order = sorted(valid, key=lambda seq: (min(when for _, when in valid[seq].values()), seq))
     first = valid[order[0]]
-    last_recorded = max(when for _, when in first.values())
-    if any(when < last_recorded for seq in order[1:] for _, when in valid[seq].values()):
-        exclusions["EX-ATTEMPT-TIE-SUSPENDED"] += 1
-        return None
-    # No source says whether a partly answered attempt is the first valid one.
-    if set(first) != set(weights):
+
+    def span(items):
+        times = [when for _, when in items.values()]
+        return min(times), max(times)
+
+    def ratios(items):
+        return {item: ratio for item, (ratio, _) in items.items()}
+
+    # BR-012, as in the frozen reference: attempts starting at the same instant
+    # with different scores are suspended; attempt_seq does not break that tie.
+    # It orders them only when their scores are identical. Attempts whose
+    # recorded times overlap have no established order either.
+    start, end = span(first)
+    for seq in order[1:]:
+        other = valid[seq]
+        if span(other)[0] < end or (span(other)[0] == start and ratios(other) != ratios(first)):
+            exclusions["EX-ATTEMPT-TIE-SUSPENDED"] += 1
+            return None
+    # No source says whether an attempt lacking a valid answer to every mapped
+    # item is the first valid one.
+    if set(first) != set(weights) or any(_out_of_range(ratio) for ratio, _ in first.values()):
         exclusions["EX-NO-POLICY-MULTI-ATTEMPT"] += 1
         return None
     return first
@@ -89,19 +109,23 @@ def _select(attempts, weights, policy_effective, exclusions):
 
 def _score(ratios, weights, threshold, target):
     """Score one attempt. A missing item stays in the coverage denominator."""
-    valid = {item: ratio for item, ratio in ratios.items() if ratio is not None}
+    valid = {item: ratio for item, ratio in ratios.items()
+             if ratio is not None and not _out_of_range(ratio)}
     valid_weight = sum((weights[item] for item in valid), Fraction(0))
     coverage = 100 * valid_weight / sum(weights.values())
-    if not valid_weight or coverage < threshold:
-        return _insufficient(coverage)
+    if not valid_weight:
+        return _insufficient("NO_VALID_ITEM", coverage)
+    if coverage < threshold:
+        return _insufficient("INSUFFICIENT_COVERAGE", coverage)
     score = 100 * sum(weights[item] * ratio for item, ratio in valid.items()) / valid_weight
     return {"status": "OK", "coverage_pct": coverage, "score": score,
-            "gap_pp": max(Fraction(0), target - score), "attained": score >= target}
+            "gap_pp": max(Fraction(0), target - score), "attained": score >= target,
+            "reason_code": None}
 
 
-def _insufficient(coverage=None):
+def _insufficient(reason_code, coverage=None):
     return {"status": "INSUFFICIENT_EVIDENCE", "coverage_pct": coverage,
-            "score": None, "gap_pp": None, "attained": None}
+            "score": None, "gap_pp": None, "attained": None, "reason_code": reason_code}
 
 
 def compute(*, eligible, observations, skill_map, target=None, applicability=None,
@@ -128,6 +152,7 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
 
     exclusions = Counter()
     recorded = {}
+    quarantined = set()
     attempts = defaultdict(lambda: defaultdict(dict))
     first_result = None
     for row in observations:
@@ -156,9 +181,10 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
         if ratio is not None and when is not None and (first_result is None or when < first_result):
             first_result = when
         if recorded.setdefault((member, seq, item), (ratio, when)) != (ratio, when):
-            raise ValueError("conflicting_item_evidence")
+            # BR-056: only this member's post occasion is quarantined.
+            quarantined.add(member)
     for (member, seq, item), (ratio, when) in recorded.items():
-        if ratio is not None:
+        if member not in quarantined and ratio is not None:
             attempts[member][seq][item] = ratio, when
             if _out_of_range(ratio):
                 exclusions["EX-INVALID-RANGE"] += 1
@@ -174,28 +200,42 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
         exclusions["EX-NO-TARGET"] += 1
 
     member_scores = {}
-    for member in members if approved is not None else ():
-        member_scores[member] = _insufficient()
-        if target is None:
-            continue
-        if applicability.get(member, universal_applicability) is not True:
+    for member in members:
+        # One reason per member who cannot enter V (BR-025).
+        posted = any(not _out_of_range(ratio)
+                     for items in attempts.get(member, {}).values()
+                     for ratio, _ in items.values())
+        reason, coverage = "NO_VALID_ITEM", None
+        if member in quarantined:
+            exclusions["EX-CONFLICT-QUARANTINE"] += 1
+        elif not posted:
+            coverage = Fraction(0)
+            exclusions["EX-MISSING-POST"] += 1
+        elif target is None:
+            reason = "NO_APPROVED_TARGET"
+        elif applicability.get(member, universal_applicability) is not True:
+            reason = None
             exclusions["EX-APPLICABILITY-INVALID" if member in applicability
                        else "EX-APPLICABILITY-MISSING"] += 1
-            continue
-        selected = _select(attempts.get(member, {}), approved[0], policy_effective, exclusions)
-        if selected is None:
-            continue
-        ratios = {item: ratio for item, (ratio, _) in selected.items()}
-        member_scores[member] = _score(ratios, *approved, target)
-        if member_scores[member]["status"] != "OK":
-            exclusions["EX-SKILL-COVERAGE"] += 1
+        elif approved is not None:
+            reason = "ATTEMPT_POLICY_UNRESOLVED"
+            selected = _select(attempts[member], approved[0], policy_effective, exclusions)
+            if selected is not None:
+                entry = _score({item: ratio for item, (ratio, _) in selected.items()},
+                               *approved, target)
+                member_scores[member] = entry
+                if entry["status"] != "OK":
+                    exclusions["EX-SKILL-COVERAGE"] += 1
+                continue
+        if approved is not None:
+            member_scores[member] = _insufficient(reason, coverage)
 
     scored = [entry for entry in member_scores.values() if entry["status"] == "OK"]
     E, V, A = len(members), len(scored), sum(entry["attained"] for entry in scored)
     sum_post = sum((entry["score"] for entry in scored), Fraction(0))
     sum_gap = sum((entry["gap_pp"] for entry in scored), Fraction(0))
     return {
-        # No compatibility signature: combining weighted results is not defined.
+        # No compatibility signature: aggregating weighted results is not delivered.
         "status": status, "members": members, "compatibility": None, "target": target,
         "bounds": None, "raw_unit": None,
         "E": E, "K": None, "V": V, "A": A,

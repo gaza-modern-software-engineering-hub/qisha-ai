@@ -62,14 +62,15 @@ class WeightedSkillTests(unittest.TestCase):
         member = run(eligible=["p1"], observations=cohort()[:2])["member_scores"]["p1"]
         self.assertEqual(member, {"status": "OK", "coverage_pct": Fraction(100),
                                   "score": Fraction(200, 3), "gap_pp": Fraction(40, 3),
-                                  "attained": False})
+                                  "attained": False, "reason_code": None})
 
     def test_tc_m_006_missing_item_stays_in_the_coverage_denominator(self):
         for observations in ([row("p1", A, HALF), row("p1", B, None)], [row("p1", A, HALF)]):
             result = run(eligible=["p1"], observations=observations)
             self.assertEqual(result["member_scores"]["p1"], {
                 "status": "INSUFFICIENT_EVIDENCE", "coverage_pct": Fraction(200, 3),
-                "score": None, "gap_pp": None, "attained": None})
+                "score": None, "gap_pp": None, "attained": None,
+                "reason_code": "INSUFFICIENT_COVERAGE"})
             self.assertEqual((result["E"], result["V"], result["A"]), (1, 0, 0))
             self.assertIsNone(result["mean_gap_pp"])
             self.assertEqual(result["exclusions"], {"EX-SKILL-COVERAGE": 1})
@@ -85,7 +86,7 @@ class WeightedSkillTests(unittest.TestCase):
         self.assertEqual(result["mean_gap_pp"], Fraction(20, 3))
         self.assertEqual(result["exclusions"], {"EX-SKILL-COVERAGE": 1})
 
-    def test_paired_change_is_not_defined_and_stays_unavailable(self):
+    def test_paired_change_is_not_delivered_and_stays_unavailable(self):
         observations = cohort() + [row("p1", A, 0, occasion="pre"), row("p1", B, 0, occasion="pre")]
         result = run(observations=observations)
         for key in ("K", "sum_delta", "improvement_pp", "improvement_raw", "pair_coverage_pct"):
@@ -105,7 +106,8 @@ class WeightedSkillTests(unittest.TestCase):
         content = skill_map(threshold=0)
         result = run(content=content, eligible=["p1"], observations=[])
         self.assertIsNone(result["member_scores"]["p1"]["score"])
-        self.assertEqual(result["exclusions"], {"EX-SKILL-COVERAGE": 1})
+        self.assertEqual(result["member_scores"]["p1"]["reason_code"], "NO_VALID_ITEM")
+        self.assertEqual(result["exclusions"], {"EX-MISSING-POST": 1})
         partial = run(content=content, eligible=["p1"], observations=[row("p1", B, 1)])
         self.assertEqual(partial["member_scores"]["p1"]["score"], 100)
         self.assertEqual(partial["member_scores"]["p1"]["coverage_pct"], Fraction(100, 3))
@@ -168,11 +170,17 @@ class WeightedSkillTests(unittest.TestCase):
         self.assertEqual((result["E"], result["V"], result["missing_or_insufficient"]), (0, 0, 0))
         self.assertIsNone(result["evidence_coverage_pct"])
 
-    def test_invalid_fraction_makes_the_member_insufficient(self):
+    def test_an_out_of_range_item_is_excluded_alone(self):
+        content = skill_map(threshold=60)
         for ratio in (Fraction(3, 2), -1):
-            result = run(eligible=["p1"], observations=[row("p1", A, 1), row("p1", B, ratio)])
-            self.assertEqual(result["V"], 0)
-            self.assertIsNone(result["member_scores"]["p1"]["score"])
+            result = run(content=content, eligible=["p1"],
+                         observations=[row("p1", A, HALF), row("p1", B, ratio)])
+            self.assertEqual(result["member_scores"]["p1"]["score"], 50)
+            self.assertEqual(result["member_scores"]["p1"]["coverage_pct"], Fraction(200, 3))
+            self.assertEqual(result["exclusions"], {"EX-INVALID-RANGE": 1})
+        nothing = run(eligible=["p1"], observations=[row("p1", A, 2), row("p1", B, -1)])
+        self.assertEqual(nothing["member_scores"]["p1"]["reason_code"], "NO_VALID_ITEM")
+        self.assertEqual(nothing["exclusions"], {"EX-INVALID-RANGE": 2, "EX-MISSING-POST": 1})
 
     def test_inexact_or_unauthorized_rows_are_refused(self):
         cases = (
@@ -188,12 +196,18 @@ class WeightedSkillTests(unittest.TestCase):
             with self.subTest(observation=observation), self.assertRaisesRegex(error, message):
                 run(observations=[observation])
 
-    def test_identical_duplicates_collapse_and_conflicts_are_refused(self):
-        duplicated = run(observations=cohort() + cohort())
-        self.assertEqual(duplicated, run())
+    def test_identical_duplicates_collapse(self):
+        self.assertEqual(run(observations=cohort() + cohort()), run())
+
+    def test_a_conflicting_key_quarantines_only_that_members_post_occasion(self):
         for conflict in (row("p1", A, 1), row("p1", A, HALF, assessed_at=AT + timedelta(1))):
-            with self.assertRaisesRegex(ValueError, "conflicting_item_evidence"):
-                run(observations=cohort() + [conflict])
+            for extra in ([], [retake("p1", A, 1), retake("p1", B, 1)]):
+                result = run(observations=cohort() + [conflict] + extra,
+                             policy_approved_at=BEFORE)
+                self.assertEqual(result["exclusions"],
+                                 {"EX-CONFLICT-QUARANTINE": 1, "EX-SKILL-COVERAGE": 1})
+                self.assertEqual((result["E"], result["V"], result["A"]), (3, 1, 1))
+                self.assertIsNone(result["member_scores"]["p1"]["score"])
 
     def test_multiple_attempts_without_an_effective_policy_stay_closed(self):
         observations = cohort() + [retake("p1", A, 1), retake("p1", B, 1)]
@@ -202,6 +216,8 @@ class WeightedSkillTests(unittest.TestCase):
             self.assertEqual(result["exclusions"],
                              {"EX-NO-POLICY-MULTI-ATTEMPT": 1, "EX-SKILL-COVERAGE": 1})
             self.assertEqual((result["V"], result["A"]), (1, 1))
+            self.assertEqual(result["member_scores"]["p1"]["reason_code"],
+                             "ATTEMPT_POLICY_UNRESOLVED")
 
     def test_first_valid_selects_the_complete_earliest_attempt(self):
         for later in ([retake("p1", A, 1), retake("p1", B, 1)], [retake("p1", A, 1)]):
@@ -217,31 +233,58 @@ class WeightedSkillTests(unittest.TestCase):
         result = run(eligible=["p1"], observations=observations, policy_approved_at=BEFORE)
         self.assertEqual(result["member_scores"]["p1"]["score"], 0)
 
-    def test_an_out_of_range_attempt_is_skipped_and_recorded(self):
-        observations = [row("p1", A, 2), row("p1", B, 1),
+    def test_an_attempt_without_a_valid_item_is_skipped_and_recorded(self):
+        observations = [row("p1", A, 2), row("p1", B, -1),
                         retake("p1", A, 1), retake("p1", B, 1)]
         for approved in (None, BEFORE):
             result = run(eligible=["p1"], observations=observations, policy_approved_at=approved)
             self.assertEqual(result["member_scores"]["p1"]["score"], 100)
-            self.assertEqual(result["exclusions"], {"EX-INVALID-RANGE": 1})
+            self.assertEqual(result["exclusions"], {"EX-INVALID-RANGE": 2})
 
     def test_an_ambiguous_attempt_closes_only_that_member(self):
         partial = [row("p1", A, 1), retake("p1", A, 1), retake("p1", B, 1)]
+        partly_invalid = [row("p1", A, 2), row("p1", B, 1),
+                          retake("p1", A, 1), retake("p1", B, 1)]
         overlapping = [row("p1", A, 1), row("p1", B, 1, assessed_at=AT + timedelta(2)),
                        retake("p1", A, 0), retake("p1", B, 0)]
-        for attempts, code in ((partial, "EX-NO-POLICY-MULTI-ATTEMPT"),
-                               (overlapping, "EX-ATTEMPT-TIE-SUSPENDED")):
-            with self.subTest(code=code):
+        tied = [row("p1", A, 1), row("p1", B, 1),
+                row("p1", A, 0, attempt_seq=2), row("p1", B, 0, attempt_seq=2)]
+        for attempts, code, extra in (
+                (partial, "EX-NO-POLICY-MULTI-ATTEMPT", {}),
+                (partly_invalid, "EX-NO-POLICY-MULTI-ATTEMPT", {"EX-INVALID-RANGE": 1}),
+                (overlapping, "EX-ATTEMPT-TIE-SUSPENDED", {}),
+                (tied, "EX-ATTEMPT-TIE-SUSPENDED", {})):
+            with self.subTest(code=code, attempts=attempts):
                 result = run(observations=cohort()[2:] + attempts, policy_approved_at=BEFORE)
                 self.assertIsNone(result["member_scores"]["p1"]["score"])
                 self.assertEqual(result["member_scores"]["p2"]["score"], 100)
-                self.assertEqual(result["exclusions"], {code: 1, "EX-SKILL-COVERAGE": 1})
+                self.assertEqual(result["exclusions"],
+                                 {code: 1, "EX-SKILL-COVERAGE": 1, **extra})
+
+    def test_equal_timestamps_with_equal_scores_are_not_a_tie(self):
+        same = [row("p1", A, 1), row("p1", B, 1),
+                row("p1", A, 1, attempt_seq=2), row("p1", B, 1, attempt_seq=2)]
+        result = run(eligible=["p1"], observations=same, policy_approved_at=BEFORE)
+        self.assertEqual(result["member_scores"]["p1"]["score"], 100)
+
+    def test_a_member_without_post_evidence_is_missing_post(self):
+        observations = cohort()[:2] + [row("p2", A, None), row("p2", B, None),
+                                       row("p3", A, 1, occasion="pre")]
+        for changes, expected in (
+                ({}, {"EX-MISSING-POST": 2}),
+                ({"universal_applicability": False},
+                 {"EX-APPLICABILITY-MISSING": 1, "EX-MISSING-POST": 2}),
+                ({"target": None}, {"EX-NO-TARGET": 1, "EX-MISSING-POST": 2})):
+            with self.subTest(changes=changes):
+                result = run(observations=observations, **changes)
+                self.assertEqual(result["exclusions"], expected)
 
     def test_score_equal_to_target_is_attained(self):
         result = run(content=skill_map((("1", A),)), eligible=["p1"],
                      observations=[row("p1", A, Fraction(4, 5))])
         self.assertEqual(result["member_scores"]["p1"], {
-            "status": "OK", "coverage_pct": 100, "score": 80, "gap_pp": 0, "attained": True})
+            "status": "OK", "coverage_pct": 100, "score": 80, "gap_pp": 0, "attained": True,
+            "reason_code": None})
         self.assertEqual((result["A"], result["attainment_pct"]), (1, 100))
 
     def test_pre_rows_never_abort_or_change_the_post_result(self):
