@@ -26,6 +26,7 @@ class ServicePlatform(pl.Platform):
         self.refs = q21_refs.load(os.environ.get("ML_LEARNER_REF_KEY_FILE"))  # PROPOSAL: unset means disabled
         self.ledger = svc_ledger.Ledger.from_env()  # unset means disabled
         self._exempt = 0
+        self._batch = False
 
     # -- restore gate and deletion ledger -----------------------------------------------------------------------------------------------------------------------------
     @contextlib.contextmanager
@@ -147,6 +148,28 @@ class ServicePlatform(pl.Platform):
         self.canon._seq.clear()
         self.canon.quarantine.clear()
         self._vc.clear()
+
+    def _within_quota(self, t):
+        """Checked inside the ingestion transaction, after writing: going over rolls the whole request back."""
+        limit = self.settings.max_records
+        if limit and self.conn.execute("SELECT (SELECT count(*) FROM qisha_ml.canonical_records WHERE tenant_id = %s) + (SELECT count(*) FROM qisha_ml.quarantine WHERE tenant_id = %s)",
+                                       (t, t)).fetchone()[0] > limit:
+            raise bs.Refused("tenant_storage_quota")
+
+    def ingest(self, ctx, entity, record, tenant_id=None):
+        out = super().ingest(ctx, entity, record, tenant_id)
+        if not self._batch:
+            self._within_quota(ctx.tenant)
+        return out
+
+    def ingest_many(self, ctx, items, tenant_id=None):
+        self._batch = True  # one count for the whole batch, not one per row
+        try:
+            out = super().ingest_many(ctx, items, tenant_id)
+        finally:
+            self._batch = False
+        self._within_quota(ctx.tenant)
+        return out
 
     def _view(self, t):
         if self.canon.sync(t):  # another unit or process may have ingested, or deleted learner data, since this unit last looked

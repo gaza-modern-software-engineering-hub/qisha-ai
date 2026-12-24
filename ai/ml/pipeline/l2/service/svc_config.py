@@ -41,6 +41,7 @@ class Settings:
     rate_limit_per_minute: int = 0  # requests of one tenant per process and minute; 0 = off
     ready_cache_seconds: int = 0  # how long one readiness answer is reused; 0 = always measured
     max_queued_jobs: int = 20  # unfinished training and evaluation jobs of one tenant
+    max_records: int = 5_000_000  # stored plus quarantined records of one tenant; 0 = unlimited
 
 
 def load(env=None):
@@ -85,6 +86,8 @@ def load(env=None):
     else:
         raise ConfigError("ML_POLICY_FILE is required in production (the built-in policy values are synthetic)")
     strict = mode_env == "production"
+    if e.get("ML_DB_REQUIRE_TLS") == "1" and "sslmode=verify-" not in e["ML_DATABASE_URL"]:
+        raise ConfigError("ML_DB_REQUIRE_TLS=1 needs sslmode=verify-full (or verify-ca) in ML_DATABASE_URL")
 
     def number(name, default):
         return int(e.get(name) or default)
@@ -95,4 +98,4 @@ def load(env=None):
                     metrics_token=e.get("ML_METRICS_TOKEN", ""), jwks_min_refresh_seconds=int(e.get("ML_AUTH_JWKS_MIN_REFRESH_SECONDS", "30")),
                     max_token_seconds=number("ML_AUTH_MAX_TOKEN_SECONDS", 3600 if strict else 86400),
                     rate_limit_per_minute=number("ML_RATE_LIMIT_PER_MINUTE", 600 if strict else 0), ready_cache_seconds=number("ML_READY_CACHE_SECONDS", 5 if strict else 0),
-                    max_queued_jobs=number("ML_MAX_QUEUED_JOBS_PER_TENANT", 20), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))
+                    max_queued_jobs=number("ML_MAX_QUEUED_JOBS_PER_TENANT", 20), max_records=number("ML_MAX_RECORDS_PER_TENANT", 5_000_000), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))
