@@ -2,12 +2,14 @@ import { useTranslation } from 'react-i18next';
 import { Logo, LOGO_SIZES } from '../components/brand/Logo';
 import { Page, Stack } from '../components/layout/Page';
 import { Button, Card } from '../components/ui';
+import { useDocumentTitle } from '../i18n/useDocumentTitle';
 import { useLocale } from '../i18n/useLocale';
 
 // Placeholder shell only. Product screens (Login, Dashboard, ...) await the Figma designs.
 export default function FoundationPage() {
   const { t } = useTranslation();
   const { locale, setLocale } = useLocale();
+  useDocumentTitle(t('app.title'));
   return (
     <Page>
       <Card>

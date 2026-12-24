@@ -1,14 +1,22 @@
-import { Outlet, type RouteObject } from 'react-router';
+import { useState } from 'react';
+import { Outlet, useLocation, type RouteObject } from 'react-router';
 import LoginRoute from '../features/login/LoginRoute';
 import FoundationPage from '../pages/FoundationPage';
 import HomePage from '../pages/HomePage';
 import NotFoundPage from '../pages/NotFoundPage';
 import { useDocumentLocale } from '../i18n/useLocale';
 import RequireSession from './RequireSession';
+import { FirstLocationKey } from './transitionFocus';
 
 function Root() {
   useDocumentLocale();
-  return <Outlet />;
+  const { key } = useLocation();
+  const [firstKey] = useState(key);
+  return (
+    <FirstLocationKey value={firstKey}>
+      <Outlet />
+    </FirstLocationKey>
+  );
 }
 
 // Development-only previews (simulated states); removed from production builds.
