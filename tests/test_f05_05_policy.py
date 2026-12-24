@@ -977,6 +977,57 @@ class PolicyTests(unittest.TestCase):
             grant=replace(grant, approved_by=ADMIN_ID),
             actor=principal(Role.EXPERT_APPROVER, ADMIN_ID)).decision, Decision.DENY)
 
+    def retention_proposal(self, **changes):
+        target = changes.pop("resource", Resource(
+            TENANT, "R01", None, None, None, None, "proposed", "L2"))
+        return self.decide(**{
+            "resource": target, "principal": principal(Role.ORG_ADMIN),
+            "action": "U", "purpose": "retention_propose",
+            "assignment_duty": None, "fresh_step_up": True, **changes})
+
+    def test_20_retention_proposal_is_the_only_open_r01_update(self):
+        # W04-04 section 4.1: retention_propose is R01 U:I for OrgAdmin, with SU-02.
+        allowed = self.retention_proposal()
+        self.assertEqual(allowed.decision, Decision.PERMIT)
+        self.assertEqual(allowed.obligations.scope_predicate.kind.value, "tenant")
+        for value in (False, None):
+            stale = self.retention_proposal(fresh_step_up=value)
+            self.assertEqual((stale.decision, stale.reason_code),
+                             (Decision.REAUTH_REQUIRED, ReasonCode.STEP_UP_REQUIRED))
+        for role in set(Role) - {Role.ORG_ADMIN}:
+            with self.subTest(role=role):
+                self.assertEqual(
+                    self.retention_proposal(principal=principal(role)).reason_code,
+                    ReasonCode.NO_RULE)
+        for action in set(Action) - {Action.READ, Action.UPDATE}:
+            with self.subTest(action=action):
+                self.assertNotEqual(self.retention_proposal(action=action).decision,
+                                    Decision.PERMIT)
+        proposal = Resource(TENANT, "R01", None, None, None, None, "proposed", "L2")
+        self.assertEqual(self.retention_proposal(
+            resource=replace(proposal, tenant_id=OTHER)).decision, Decision.NOT_FOUND)
+
+    def test_21_every_other_r01_update_stays_blocked_by_od05(self):
+        proposal = Resource(TENANT, "R01", None, None, None, None, "proposed", "L2")
+        blocked = [{"purpose": purpose} for purpose in (
+            None, "", "governance", "API-G-05", "threshold", "RETENTION_PROPOSE",
+            "retention_propose ", "retention_approve", "retention_activate",
+            "import_discard", "P-11", "attempt-policies")]
+        blocked += [{"resource": replace(proposal, **change)} for change in (
+            {"resource_id": "synthetic-config"}, {"program_id": PROGRAM},
+            {"cohort_id": COHORT}, {"group_id": GROUP}, {"state": "draft"},
+            {"state": "ready"}, {"state": "approved"}, {"state": "active"})]
+        blocked.append({"resource": resource("R01"), "purpose": "governance"})
+        for change in blocked:
+            for step_up in (True, False):
+                with self.subTest(change=change, step_up=step_up):
+                    result = self.retention_proposal(fresh_step_up=step_up, **change)
+                    self.assertEqual((result.decision, result.reason_code),
+                                     (Decision.DENY, ReasonCode.OD05_BLOCKED))
+        self.assertEqual(self.config().reason_code, ReasonCode.OD05_BLOCKED)
+        self.assertTrue(policy.CANONICAL_BUNDLE.cell(
+            Role.ORG_ADMIN, "R01", Action.UPDATE).sensitive_config)
+
 
 if __name__ == "__main__":
     unittest.main()

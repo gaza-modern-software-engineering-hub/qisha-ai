@@ -215,7 +215,10 @@ try {
     }
     if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql', '-f', 'infra/local/016_s1_bl_027_provenance.sql',
         '-f', 'infra/local/030_m06_canonical_aggregate_read.sql', '-f', 'infra/local/045_m06_aggregate_read_stale_recheck.sql',
-        '-f', 'infra/local/042_m11_result_release_ledger.sql', '-f', 'infra/local/046_m11_report_snapshot.sql') }
+        '-f', 'infra/local/042_m11_result_release_ledger.sql',
+        '-f', 'infra/local/046_m11_report_snapshot.sql',
+        '-f', 'infra/local/047_m15_user_preference.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',
@@ -319,6 +322,8 @@ try {
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
+            if ($Imports) { $expectedCounts['test_s2_bl_016_preferences_postgres'] = 12 }
+            if ($Imports) { $expectedCounts['test_s2_complete_bl_028_retention_postgres'] = 12 }
             if ($Recommendations) {
                 $expectedCounts['test_s2_complete_bl_003_postgres'] = 5
                 $expectedCounts['test_s2_bl_008_postgres'] = 5
