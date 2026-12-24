@@ -112,7 +112,7 @@ class RetainedEngineTests(unittest.TestCase):
         self.assertEqual(provenance._ENGINE_VERSION, "S1-BL-026/3")
         self.assertIs(provenance._ENGINE_HANDLERS["S1-BL-026/3"], engine.compute)
         self.assertEqual(set(provenance._ENGINE_HANDLERS),
-                         {"S1-BL-026/1", "S1-BL-026/2", "S1-BL-026/3"})
+                         {"S1-BL-026/1", "S1-BL-026/2", "S1-BL-026/3", "S1-BL-026/4"})
 
     def test_retained_handler_sources_are_frozen(self):
         for name, expected in RETAINED.items():
