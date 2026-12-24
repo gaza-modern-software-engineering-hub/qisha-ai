@@ -1,4 +1,5 @@
 """The v1.21 platform on PostgreSQL. Domain rules are inherited; this class only adds: the persistent seams, the real-serving guard, deferred denial audit and job hooks."""
+import time
 import contextlib
 import json
 import os
@@ -14,6 +15,9 @@ from svc_artifacts import LocalArtifactStore
 from svc_store import DbCanonicalStore, DbLocks, DbStore
 
 SYNTHETIC_BLOCK = "synthetic_evidence_model_not_servable_in_real_mode"
+
+QUOTA_RECOUNT = 60.0
+_QUOTA = {}  # (database, tenant) -> (upper estimate of stored rows, when they were last counted); shared by the pool of one process
 
 
 class ServicePlatform(pl.Platform):
@@ -149,17 +153,30 @@ class ServicePlatform(pl.Platform):
         self.canon.quarantine.clear()
         self._vc.clear()
 
-    def _within_quota(self, t):
-        """Checked inside the ingestion transaction, after writing: going over rolls the whole request back."""
+    def _count_records(self, t):
+        return self.conn.execute("SELECT (SELECT count(*) FROM qisha_ml.canonical_records WHERE tenant_id = %s) + (SELECT count(*) FROM qisha_ml.quarantine WHERE tenant_id = %s)",
+                                 (t, t)).fetchone()[0]
+
+    def _within_quota(self, t, written):
+        """Checked inside the ingestion transaction, after writing: going over rolls the whole request back.
+        Counting a large tenant is slow, so an upper estimate is kept and the rows are counted only when it passes the limit or is older than QUOTA_RECOUNT seconds.
+        With several processes a tenant can pass the limit by what the others wrote within that time."""
         limit = self.settings.max_records
-        if limit and self.conn.execute("SELECT (SELECT count(*) FROM qisha_ml.canonical_records WHERE tenant_id = %s) + (SELECT count(*) FROM qisha_ml.quarantine WHERE tenant_id = %s)",
-                                       (t, t)).fetchone()[0] > limit:
+        if not limit:
+            return
+        key = (self.conn.info.host, self.conn.info.port, self.conn.info.dbname, t)
+        estimate, counted_at = _QUOTA.get(key, (limit, 0.0))
+        estimate += written
+        if estimate > limit or time.monotonic() - counted_at > QUOTA_RECOUNT:
+            estimate, counted_at = self._count_records(t), time.monotonic()
+        _QUOTA[key] = (estimate, counted_at)
+        if estimate > limit:
             raise bs.Refused("tenant_storage_quota")
 
     def ingest(self, ctx, entity, record, tenant_id=None):
         out = super().ingest(ctx, entity, record, tenant_id)
         if not self._batch:
-            self._within_quota(ctx.tenant)
+            self._within_quota(ctx.tenant, 1)
         return out
 
     def ingest_many(self, ctx, items, tenant_id=None):
@@ -168,7 +185,7 @@ class ServicePlatform(pl.Platform):
             out = super().ingest_many(ctx, items, tenant_id)
         finally:
             self._batch = False
-        self._within_quota(ctx.tenant)
+        self._within_quota(ctx.tenant, sum(out.values()))
         return out
 
     def _view(self, t):
