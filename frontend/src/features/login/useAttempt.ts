@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SessionTransportError } from './sessionTransport';
 import type { OpenedSession } from './types';
 
@@ -23,7 +23,9 @@ export function useAttempt(onUnconfirmed: () => void) {
   // Time before which the server asked not to be called again; null when there is no such limit.
   const [retryAt, setRetryAt] = useState<number | null>(null);
 
-  useEffect(() => {
+  // A layout effect, so this changes in the same step that removes the form. A passive effect runs
+  // later, and a reply arriving in between would be taken as success on the page the visitor left.
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
