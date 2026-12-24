@@ -7,6 +7,7 @@ It returns typed outcomes so a future API layer can map them without coupling
 the domain contract to an HTTP framework.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -15,7 +16,8 @@ from secrets import compare_digest, token_urlsafe
 from threading import RLock
 from urllib.parse import urlsplit
 
-from qisha.modules.m01.contracts import Role, SENSITIVE_ROLES
+from qisha.modules.m01.contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck, TenantLabel
+from qisha.modules.m01.recovery_proof import LocalRecoveryProofs
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
 
@@ -39,13 +41,6 @@ class SessionStatus(str, Enum):
     MFA_PENDING = "mfa_pending"
     CSRF_REJECTED = "csrf_rejected"
     REAUTH_REQUIRED = "reauth_required"
-
-
-class SessionCheck(str, Enum):
-    ALLOWED = "allowed"
-    UNAUTHENTICATED = "unauthenticated"
-    MFA_PENDING = "mfa_pending"
-    CSRF_REJECTED = "csrf_rejected"
 
 
 class AuthReasonCode(str, Enum):
@@ -196,14 +191,6 @@ class Identity:
 
 
 @dataclass(frozen=True)
-class RequestProof:
-    token: str | None = field(repr=False)
-    origin: str | None
-    referer: str | None = field(repr=False)
-    fetch_site: str | None
-
-
-@dataclass(frozen=True)
 class CookiePolicy:
     name: str
     path: str
@@ -252,6 +239,16 @@ class SessionResolution:
 
 
 @dataclass(frozen=True)
+class SessionDescription:
+    """The public projection of one currently active session."""
+
+    identity: Identity
+    available_roles: tuple[Role, ...]
+    tenant_label: TenantLabel
+    csrf_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
 class _Session:
     csrf_digest: bytes = field(repr=False)
     issued_at: datetime
@@ -260,16 +257,29 @@ class _Session:
     mfa_pending: bool
     reauthenticated_at: datetime | None
     flow_reference: str | None = None
+    step_up_factor_verified: bool = False
+    role_evidence: frozenset | None = None
 
 
 def _digest(value):
     return sha256(value.encode("utf-8")).digest()
 
 
+def _valid_scope(scope):
+    return (isinstance(scope, tuple) and len(scope) == 3
+            and _identified(scope[0])
+            and (scope[1] is None or _identified(scope[1]))
+            and (scope[2] is None or (_identified(scope[2]) and scope[1] is not None)))
+
+
 class SessionService:
     """Authenticate and revalidate using injected, current identity facts.
 
-    The identity lookup returns None for an inactive account, tenant or role.
+    The identity lookup returns None for an inactive account or tenant.
+    With a scope reader, the caller supplies current evidence IDs and their
+    program/cohort/group scopes for the requested identity and role. A None
+    scope identifies a tenant-wide role. Scope-aware consumers explicitly opt
+    in to scoped sessions and check the role scope before accessing resources.
     This store is process-local. Its lock serializes token consumption and
     rotation within one instance, without providing a database transaction.
     Audit events are sanitized contracts; durable audit storage is not here.
@@ -277,11 +287,13 @@ class SessionService:
 
     def __init__(self, *, policy, clock, current_identity, authenticate,
                  reauthenticate_identity, verify_factor, record_event,
-                 assigned_roles=None):
+                 assigned_roles=None, assigned_role_scopes=None, tenant_label=None):
         if not isinstance(policy, SessionPolicy):
             raise ValueError("A complete session policy is required")
         if not callable(record_event):
             raise ValueError("An audit event recorder is required")
+        if assigned_role_scopes is not None and not callable(assigned_role_scopes):
+            raise ValueError("A role scope reader must be callable")
         self._policy = policy
         self._clock = clock
         self._current_identity = current_identity
@@ -290,17 +302,28 @@ class SessionService:
         self._verify_factor = verify_factor
         self._record_event = record_event
         self._assigned_roles = assigned_roles
+        self._assigned_role_scopes = assigned_role_scopes
+        self._tenant_label = tenant_label
         self._pre_sessions = {}
         self._sessions = {}
         self._lock = RLock()
 
+    @property
+    def policy(self):
+        return self._policy
+
+    @property
+    def scoped_roles_enabled(self):
+        """Whether the service can enforce live scoped role evidence."""
+        return self._assigned_role_scopes is not None
+
     def _issue(self, store, now, *, identity, mfa_pending, issued_at, reauthenticated_at,
-               flow_reference=None):
+               flow_reference=None, step_up_factor_verified=False, role_evidence=None):
         identifier = token_urlsafe(32)
         csrf_token = token_urlsafe(32)
         store[_digest(identifier)] = _Session(
             _digest(csrf_token), issued_at, now, identity, mfa_pending,
-            reauthenticated_at, flow_reference,
+            reauthenticated_at, flow_reference, step_up_factor_verified, role_evidence,
         )
         prefix = "__Host-qisha_pre_session" if identity is None else "__Host-qisha_session"
         same_site = self._policy.same_site
@@ -337,8 +360,7 @@ class SessionService:
 
     def _emit(self, event):
         try:
-            self._record_event(event)
-            return True
+            return self._record_event(event) is not False
         except Exception:
             return False
 
@@ -374,7 +396,66 @@ class SessionService:
                 and _identified(proof.token)
                 and compare_digest(record.csrf_digest, _digest(proof.token)))
 
-    def _inspect_locked(self, identifier, now):
+    def current_account(self, tenant_id, user_id):
+        """Read the active tenant account without selecting a session role."""
+        if not (_identified(tenant_id) and _identified(user_id)):
+            return None
+        with self._lock:
+            try:
+                current = self._current_identity(tenant_id, user_id)
+                if isinstance(current, Identity) and (current.tenant_id, current.user_id) == (
+                    tenant_id, user_id
+                ):
+                    return current
+            except Exception:
+                pass
+            return None
+
+    def _account(self, identity):
+        current = self.current_account(identity.tenant_id, identity.user_id)
+        return current if current is not None and current.auth_epoch == identity.auth_epoch else None
+
+    def _roles(self, identity):
+        try:
+            roles = self._assigned_roles(identity)
+            if isinstance(roles, (frozenset, set, tuple, list)) and all(
+                isinstance(role, Role) for role in roles
+            ):
+                return frozenset(roles)
+        except Exception:
+            pass
+        return frozenset()
+
+    def _role_evidence(self, identity):
+        try:
+            scopes = self._assigned_role_scopes(identity)
+            if type(scopes) is dict and all(
+                _identified(reference) and (scope is None or _valid_scope(scope))
+                for reference, scope in scopes.items()
+            ):
+                return frozenset(scopes.items())
+        except Exception:
+            pass
+        return frozenset()
+
+    def _legacy_role_current(self, identity, current):
+        return (current.role is identity.role
+                and (self._assigned_roles is None or identity.role in self._roles(identity)))
+
+    def _expire_if_due(self, key, record, identifier, now):
+        expired = (now >= record.issued_at + self._policy.absolute_lifetime
+                   or now >= record.seen_at + self._policy.idle_lifetime)
+        if expired:
+            self._sessions.pop(key, None)
+            self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.FAILED,
+                action="session_check", identity=record.identity,
+                reason_code=AuthReasonCode.SESSION_EXPIRED,
+                session_reference=self._reference(identifier),
+            ))
+        return expired
+
+    def _inspect_locked(self, identifier, now, *, allow_scoped=False):
         if not _identified(identifier):
             return None, None, SessionStatus.UNAUTHENTICATED
         key = _digest(identifier)
@@ -382,27 +463,11 @@ class SessionService:
         if record is None:
             return key, None, SessionStatus.UNAUTHENTICATED
         identity = record.identity
-        if (now >= record.issued_at + self._policy.absolute_lifetime
-                or now >= record.seen_at + self._policy.idle_lifetime):
-            del self._sessions[key]
-            self._emit(self._event(
-                now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.FAILED,
-                action="session_check", identity=identity,
-                reason_code=AuthReasonCode.SESSION_EXPIRED,
-                session_reference=self._reference(identifier),
-            ))
+        if self._expire_if_due(key, record, identifier, now):
             return key, None, SessionStatus.UNAUTHENTICATED
-        try:
-            current = self._current_identity(identity.tenant_id, identity.user_id)
-        except Exception:
-            current = None
-        account_current = (
-            isinstance(current, Identity)
-            and (current.tenant_id, current.user_id, current.auth_epoch)
-            == (identity.tenant_id, identity.user_id, identity.auth_epoch)
-        )
-        if not account_current:
-            del self._sessions[key]
+        current = self._account(identity)
+        if current is None:
+            self._sessions.pop(key, None)
             self._emit(self._event(
                 now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.FAILED,
                 action="session_check", identity=identity,
@@ -410,15 +475,14 @@ class SessionService:
                 session_reference=self._reference(identifier),
             ))
             return key, None, SessionStatus.UNAUTHENTICATED
-        role_current = current.role == identity.role
-        if callable(self._assigned_roles):
-            try:
-                roles = self._assigned_roles(identity)
-                role_current = (role_current
-                                and isinstance(roles, (frozenset, set, tuple, list))
-                                and identity.role in roles)
-            except Exception:
-                role_current = False
+        if record.role_evidence is None:
+            role_current = self._legacy_role_current(identity, current)
+        else:
+            scopes = self._role_evidence(identity)
+            role_current = bool(scopes) and record.role_evidence <= scopes and self._account(identity) is not None
+        now = self._clock()
+        if self._sessions.get(key) is not record or self._expire_if_due(key, record, identifier, now):
+            return key, None, SessionStatus.UNAUTHENTICATED
         if not role_current:
             del self._sessions[key]
             self._emit(self._event(
@@ -427,6 +491,10 @@ class SessionService:
                 reason_code=AuthReasonCode.ROLE_INVALID,
                 session_reference=self._reference(identifier),
             ))
+            return key, None, SessionStatus.UNAUTHENTICATED
+        if record.role_evidence is not None and not allow_scoped and not any(
+            scope is None for _, scope in record.role_evidence
+        ):
             return key, None, SessionStatus.UNAUTHENTICATED
         if record.mfa_pending:
             return key, record, SessionStatus.MFA_PENDING
@@ -465,8 +533,11 @@ class SessionService:
                 identity = self._authenticate(handle, password)
             except Exception:
                 identity = None
-            if (not isinstance(identity, Identity)
-                    or self._current_identity(identity.tenant_id, identity.user_id) != identity):
+            role_evidence = None
+            if isinstance(identity, Identity) and self._assigned_role_scopes is not None:
+                role_evidence = self._role_evidence(identity)
+            if (not isinstance(identity, Identity) or self._account(identity) != identity
+                    or role_evidence == frozenset()):
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.SIGN_IN, outcome=AuditOutcome.FAILED,
                     action="sign_in", reason_code=AuthReasonCode.INVALID_CREDENTIALS,
@@ -483,7 +554,7 @@ class SessionService:
                                             AuthReasonCode.MFA_POLICY_DENIED)
             pending = identity.role in SENSITIVE_ROLES
             issued = self._issue(self._sessions, now, identity=identity, mfa_pending=pending,
-                                 issued_at=now, reauthenticated_at=None)
+                                 issued_at=now, reauthenticated_at=None, role_evidence=role_evidence)
             event = self._event(
                 now=now, event_type=AuthEventType.SIGN_IN, outcome=AuditOutcome.SUCCEEDED,
                 action="sign_in", identity=identity,
@@ -498,23 +569,109 @@ class SessionService:
                 session=issued, identity=identity,
             )
 
-    def resolve(self, identifier):
+    def resolve(self, identifier, *, allow_scoped=False):
         with self._lock:
             now = self._clock()
-            key, record, status = self._inspect_locked(identifier, now)
+            key, record, status = self._inspect_locked(identifier, now, allow_scoped=allow_scoped)
             if status is not SessionStatus.ACTIVE:
                 return SessionResolution(status)
-            self._sessions[key] = replace(record, seen_at=now)
+            self._sessions[key] = replace(record, seen_at=self._clock())
             return SessionResolution(SessionStatus.ACTIVE, record.identity)
 
-    def current(self, identifier):
+    def current(self, identifier, *, allow_scoped=False):
         """Convenience accessor; resolve() is the typed contract."""
-        return self.resolve(identifier).identity
+        return self.resolve(identifier, allow_scoped=allow_scoped).identity
 
-    def check_unsafe(self, identifier, proof):
+    def describe(self, identifier, csrf_token):
+        """Project current authority and recover only a matching synchronizer token."""
+        with self._lock:
+            key, record, status = self._inspect_locked(identifier, self._clock(), allow_scoped=True)
+            if status is not SessionStatus.ACTIVE:
+                return None
+            identity = record.identity
+            roles = self._roles(identity) if self._assigned_roles is not None else {identity.role}
+            if self.scoped_roles_enabled:
+                roles = {
+                    role for role in roles if self._role_evidence(replace(identity, role=role))
+                }
+            label = self._tenant_label(identity.tenant_id) if self._tenant_label is not None else None
+            if not isinstance(label, TenantLabel):
+                raise OSError("Tenant privacy classification unavailable")
+            _, current, status = self._inspect_locked(identifier, self._clock(), allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or current is not record or identity.role not in roles:
+                return None
+            self._sessions[key] = replace(record, seen_at=self._clock())
+            recovered = (csrf_token if isinstance(csrf_token, str) and 0 < len(csrf_token) <= 256
+                         and compare_digest(record.csrf_digest, _digest(csrf_token)) else None)
+            return SessionDescription(identity, tuple(sorted(roles, key=lambda role: role.value)), label, recovered)
+
+    def recovery_proof_store(self, records):
+        """Bind server-owned L2 proof contexts to the protected M01 adapter."""
+        return LocalRecoveryProofs(records, self._policy.allowed_origins)
+
+    @contextmanager
+    def credential_change(self):
+        """Fence local sign-in and session checks across an account credential update."""
+        with self._lock:
+            yield
+
+    def has_current_identity(self, tenant_id, user_id, role, auth_epoch, *, allow_scoped=False):
+        """Revalidate a previously bound actor without requiring their session."""
+        with self._lock:
+            try:
+                identity = Identity(tenant_id, user_id, role, auth_epoch)
+                current = self._account(identity)
+                if current is None:
+                    return False
+                if self._assigned_role_scopes is None:
+                    return self._legacy_role_current(identity, current)
+                scopes = self._role_evidence(identity)
+                covered = bool(scopes) if allow_scoped else any(scope is None for _, scope in scopes)
+                return covered and self._account(identity) is not None
+            except Exception:
+                return False
+
+    def role_covers(self, subject, scope=None):
+        """Check the current role against a concrete resource or tenant operation."""
+        if scope is not None and not _valid_scope(scope):
+            return False
+        with self._lock:
+            try:
+                if isinstance(subject, Identity):
+                    identity = subject
+                    sid = None
+                else:
+                    identity = Identity(subject.tenant_id, subject.user_id,
+                                        subject.active_role, subject.auth_epoch)
+                    sid = subject.session_id
+                    if not _identified(sid):
+                        return False
+            except (AttributeError, ValueError):
+                return False
+            current = self._account(identity)
+            if current is None:
+                return False
+            if sid is not None:
+                _, record, status = self._inspect_locked(sid, self._clock(), allow_scoped=True)
+                if status is not SessionStatus.ACTIVE or record.identity != identity:
+                    return False
+                if record.role_evidence is None:
+                    return True
+                evidence = record.role_evidence
+            else:
+                if self._assigned_role_scopes is None:
+                    return self._legacy_role_current(identity, current)
+                evidence = self._role_evidence(identity)
+            return self._account(identity) is not None and any(
+                assigned is None or (scope is not None and all(
+                    part is None or part == actual for part, actual in zip(assigned, scope)
+                )) for _, assigned in evidence
+            )
+
+    def check_unsafe(self, identifier, proof, *, allow_scoped=False):
         with self._lock:
             now = self._clock()
-            key, record, status = self._inspect_locked(identifier, now)
+            key, record, status = self._inspect_locked(identifier, now, allow_scoped=allow_scoped)
             if status is not SessionStatus.ACTIVE:
                 return (SessionCheck.MFA_PENDING if status is SessionStatus.MFA_PENDING
                         else SessionCheck.UNAUTHENTICATED)
@@ -526,13 +683,13 @@ class SessionService:
                     session_reference=self._reference(identifier),
                 ))
                 return SessionCheck.CSRF_REJECTED
-            self._sessions[key] = replace(record, seen_at=now)
+            self._sessions[key] = replace(record, seen_at=self._clock())
             return SessionCheck.ALLOWED
 
     def complete_mfa(self, identifier, factor_proof, proof):
         with self._lock:
             now = self._clock()
-            key, record, status = self._inspect_locked(identifier, now)
+            key, record, status = self._inspect_locked(identifier, now, allow_scoped=True)
             if status is not SessionStatus.MFA_PENDING or record is None:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.MFA_REJECTED)
@@ -546,9 +703,14 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.CSRF_REJECTED,
                                             AuthReasonCode.CSRF_REJECTED)
             try:
-                verified = self._verify_factor(record.identity, self._policy.mfa_option, factor_proof)
+                verified = self._verify_factor(record.identity, self._policy.mfa_option,
+                                               factor_proof) is True
             except Exception:
                 verified = False
+            if verified:
+                now = self._clock()
+                _, latest, status = self._inspect_locked(identifier, now, allow_scoped=True)
+                verified = status is SessionStatus.MFA_PENDING and latest is record
             if not verified:
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.MFA, outcome=AuditOutcome.FAILED,
@@ -559,7 +721,8 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.MFA_REJECTED)
             issued = self._issue(self._sessions, now, identity=record.identity, mfa_pending=False,
-                                 issued_at=record.issued_at, reauthenticated_at=None)
+                                 issued_at=record.issued_at, reauthenticated_at=None,
+                                 role_evidence=record.role_evidence)
             event = self._event(
                 now=now, event_type=AuthEventType.MFA, outcome=AuditOutcome.SUCCEEDED,
                 action="complete_mfa", identity=record.identity,
@@ -577,7 +740,7 @@ class SessionService:
         """Rotate after a verifier confirms the same identity and configured factor."""
         with self._lock:
             now = self._clock()
-            key, record, status = self._inspect_locked(identifier, now)
+            key, record, status = self._inspect_locked(identifier, now, allow_scoped=True)
             if status is not SessionStatus.ACTIVE or record is None:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.REAUTH_REJECTED)
@@ -591,13 +754,22 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.CSRF_REJECTED,
                                             AuthReasonCode.CSRF_REJECTED)
             identity = record.identity
+            factor_verified = False
             try:
-                verified = self._reauthenticate_identity(identity, password)
-                if (verified and identity.role in SENSITIVE_ROLES
-                        and self._policy.mfa_option is not MfaOption.DISABLED):
-                    verified = self._verify_factor(identity, self._policy.mfa_option, factor_proof)
+                account = self._account(identity)
+                verified = account is not None and self._reauthenticate_identity(account, password) is True
+                if (verified and self._policy.mfa_option is not MfaOption.DISABLED
+                        and (identity.role in SENSITIVE_ROLES or factor_proof is not None)):
+                    factor_verified = self._verify_factor(
+                        identity, self._policy.mfa_option, factor_proof
+                    ) is True
+                    verified = factor_verified
             except Exception:
                 verified = False
+            if verified:
+                now = self._clock()
+                _, latest, status = self._inspect_locked(identifier, now, allow_scoped=True)
+                verified = status is SessionStatus.ACTIVE and latest is record
             if not verified:
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.REAUTH, outcome=AuditOutcome.FAILED,
@@ -608,7 +780,9 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.REAUTH_REJECTED)
             issued = self._issue(self._sessions, now, identity=identity, mfa_pending=False,
-                                 issued_at=record.issued_at, reauthenticated_at=now)
+                                 issued_at=record.issued_at, reauthenticated_at=now,
+                                 step_up_factor_verified=factor_verified,
+                                 role_evidence=record.role_evidence)
             event = self._event(
                 now=now, event_type=AuthEventType.REAUTH, outcome=AuditOutcome.SUCCEEDED,
                 action="reauthenticate", identity=identity,
@@ -621,19 +795,22 @@ class SessionService:
             del self._sessions[key]
             return AuthenticationResult(SessionStatus.ACTIVE, session=issued, identity=identity)
 
+    def _fresh_step_up(self, record, now):
+        return (record.reauthenticated_at is not None
+                and now < record.reauthenticated_at + self._policy.reauthentication_window)
+
     def switch_role(self, identifier, target_role, proof, *, factor_proof=None):
         """Explicit role switch: validate current assignment, rotate and audit.
 
         SoD is evaluated on the person elsewhere; this method never changes the
         user identifier or authentication epoch. A sensitive target requires a
-        fresh step-up and the configured factor proof, so a session that was
-        reauthenticated while holding a non-sensitive role cannot switch into a
-        sensitive role without proving the factor. The caller supplies current
-        role assignments, re-read from authoritative state for every switch.
+        fresh step-up with the configured factor verified during reauthentication
+        or during this request. The new session binds the target role's current
+        assignment evidence.
         """
         with self._lock:
             now = self._clock()
-            key, record, status = self._inspect_locked(identifier, now)
+            key, record, status = self._inspect_locked(identifier, now, allow_scoped=True)
             if status is not SessionStatus.ACTIVE or record is None:
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.ROLE_INVALID)
@@ -647,12 +824,7 @@ class SessionService:
                 return AuthenticationResult(SessionStatus.CSRF_REJECTED,
                                             AuthReasonCode.CSRF_REJECTED)
             target = target_role if isinstance(target_role, Role) else None
-            try:
-                roles = self._assigned_roles(record.identity) if callable(self._assigned_roles) else None
-                roles = frozenset(roles) if roles is not None else frozenset()
-            except Exception:
-                roles = frozenset()
-            if target is None or target not in roles:
+            if target is None or target not in self._roles(record.identity):
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.ROLE_SWITCHED, outcome=AuditOutcome.FAILED,
                     action="role_switch", identity=record.identity,
@@ -670,9 +842,7 @@ class SessionService:
                 ))
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.MFA_POLICY_DENIED)
-            fresh = (record.reauthenticated_at is not None
-                     and now < record.reauthenticated_at + self._policy.reauthentication_window)
-            if target in SENSITIVE_ROLES and not fresh:
+            if target in SENSITIVE_ROLES and not self._fresh_step_up(record, now):
                 self._emit(self._event(
                     now=now, event_type=AuthEventType.ROLE_SWITCHED, outcome=AuditOutcome.FAILED,
                     action="role_switch", identity=record.identity,
@@ -681,12 +851,15 @@ class SessionService:
                 ))
                 return AuthenticationResult(SessionStatus.REAUTH_REQUIRED,
                                             AuthReasonCode.REAUTH_REJECTED)
+            factor_verified = record.step_up_factor_verified
             if target in SENSITIVE_ROLES:
-                try:
-                    factor_verified = self._verify_factor(
-                        record.identity, self._policy.mfa_option, factor_proof)
-                except Exception:
-                    factor_verified = False
+                if factor_proof is not None:
+                    try:
+                        factor_verified = self._verify_factor(
+                            record.identity, self._policy.mfa_option, factor_proof
+                        ) is True
+                    except Exception:
+                        factor_verified = False
                 if not factor_verified:
                     self._emit(self._event(
                         now=now, event_type=AuthEventType.ROLE_SWITCHED,
@@ -698,12 +871,36 @@ class SessionService:
                     return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                                 AuthReasonCode.MFA_REJECTED)
             switched = replace(record.identity, role=target)
+            now = self._clock()
+            role_evidence = (self._role_evidence(switched)
+                             if self._assigned_role_scopes is not None else None)
+            _, latest, status = self._inspect_locked(identifier, now, allow_scoped=True)
+            if (status is not SessionStatus.ACTIVE or latest is not record
+                    or role_evidence == frozenset()
+                    or target not in self._roles(record.identity)):
+                self._emit(self._event(
+                    now=now, event_type=AuthEventType.ROLE_SWITCHED, outcome=AuditOutcome.FAILED,
+                    action="role_switch", identity=record.identity,
+                    reason_code=AuthReasonCode.ROLE_INVALID,
+                    session_reference=self._reference(identifier),
+                ))
+                return AuthenticationResult(SessionStatus.UNAUTHENTICATED, AuthReasonCode.ROLE_INVALID)
+            if target in SENSITIVE_ROLES and not self._fresh_step_up(record, self._clock()):
+                self._emit(self._event(
+                    now=now, event_type=AuthEventType.ROLE_SWITCHED, outcome=AuditOutcome.FAILED,
+                    action="role_switch", identity=record.identity,
+                    reason_code=AuthReasonCode.REAUTH_REJECTED,
+                    session_reference=self._reference(identifier),
+                ))
+                return AuthenticationResult(SessionStatus.REAUTH_REQUIRED, AuthReasonCode.REAUTH_REJECTED)
             issued = self._issue(self._sessions, now, identity=switched, mfa_pending=False,
                                  issued_at=record.issued_at,
-                                 reauthenticated_at=record.reauthenticated_at)
+                                 reauthenticated_at=record.reauthenticated_at,
+                                 step_up_factor_verified=factor_verified,
+                                 role_evidence=role_evidence)
             event = self._event(
                 now=now, event_type=AuthEventType.ROLE_SWITCHED, outcome=AuditOutcome.SUCCEEDED,
-                action="role_switch", identity=switched,
+                action="role_switch", identity=record.identity,
                 session_reference=self._reference(issued.identifier),
                 before_reference=f"role:{record.identity.role.value}",
                 after_reference=f"role:{target.value}",
@@ -712,16 +909,57 @@ class SessionService:
                 del self._sessions[_digest(issued.identifier)]
                 return AuthenticationResult(SessionStatus.UNAUTHENTICATED,
                                             AuthReasonCode.AUDIT_UNAVAILABLE)
+            if role_evidence is not None:
+                # Audit and the identity reader are external ports. Recheck
+                # both bindings before handing the new identifier to a caller.
+                _, latest, source_status = self._inspect_locked(identifier, self._clock(), allow_scoped=True)
+                _, _, status = self._inspect_locked(issued.identifier, self._clock(), allow_scoped=True)
+                if (source_status is not SessionStatus.ACTIVE or latest is not record
+                        or status is not SessionStatus.ACTIVE
+                        or (target in SENSITIVE_ROLES and not self._fresh_step_up(record, self._clock()))):
+                    # The rotation was audited. Consume its source identifier
+                    # and record why the replacement could not be published.
+                    self._sessions.pop(key, None)
+                    self._sessions.pop(_digest(issued.identifier), None)
+                    recorded = self._emit(self._event(
+                        now=self._clock(), event_type=AuthEventType.SESSION, outcome=AuditOutcome.DENIED,
+                        action="role_switch_publish", identity=switched,
+                        reason_code=AuthReasonCode.ROLE_INVALID,
+                        session_reference=self._reference(issued.identifier),
+                    ))
+                    return AuthenticationResult(
+                        SessionStatus.UNAUTHENTICATED,
+                        AuthReasonCode.ROLE_INVALID if recorded else AuthReasonCode.AUDIT_UNAVAILABLE,
+                    )
             del self._sessions[key]
             return AuthenticationResult(SessionStatus.ACTIVE, session=issued, identity=switched)
 
     def has_fresh_step_up(self, identifier):
         with self._lock:
             now = self._clock()
-            _, record, status = self._inspect_locked(identifier, now)
+            _, record, status = self._inspect_locked(identifier, now, allow_scoped=True)
             return bool(status is SessionStatus.ACTIVE and record is not None
-                        and record.reauthenticated_at is not None
-                        and now < record.reauthenticated_at + self._policy.reauthentication_window)
+                        and self._fresh_step_up(record, self._clock()))
+
+    def logout(self, identifier, proof):
+        """Validate and revoke the current browser session under one lock."""
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return "unauthenticated"
+            if not self._valid_proof(record, proof):
+                return "csrf_rejected"
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED, action="auth.logout",
+                identity=record.identity, reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                raise OSError("Logout audit unavailable")
+            del self._sessions[key]
+            return "revoked"
 
     def revoke_session(self, identifier, *, actor=None):
         if actor is not None and not isinstance(actor, Identity):
@@ -745,7 +983,51 @@ class SessionService:
             ))
             return True
 
+    def revoke_others(self, identifier, proof=None):
+        """S-08: revoke all other sessions of the caller, keep current.
+
+        Requires an active session, valid CSRF proof and fresh step-up.
+        Returns the number revoked, or None when those checks fail.
+        Idempotent: a repeat call revokes zero and still succeeds.
+        """
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return None
+            if not self._valid_proof(record, proof) or not self._fresh_step_up(record, now):
+                return None
+            identity = record.identity
+            others = [k for k, r in self._sessions.items()
+                      if k != key and r.identity is not None
+                      and (r.identity.tenant_id, r.identity.user_id)
+                      == (identity.tenant_id, identity.user_id)]
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED,
+                action="auth.sessions_revoked", identity=identity,
+                reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                raise OSError("Revocation audit unavailable")
+            for other in others:
+                self._sessions.pop(other, None)
+            return len(others)
+
     def revoke_account(self, tenant_id, user_id, *, actor=None):
+        return self._revoke_identity_sessions(tenant_id, user_id, actor, "revoke_account")
+
+    def revoke_role(self, tenant_id, user_id, role, *, actor=None, assignment_id=None):
+        """Remove sessions bound to the revoked assignment or active role."""
+        if not isinstance(role, Role) or (assignment_id is not None and not _identified(assignment_id)):
+            raise ValueError("A role revocation requires a known role and valid assignment reference")
+        return self._revoke_identity_sessions(
+            tenant_id, user_id, actor, "revoke_role", role=role, assignment_id=assignment_id
+        )
+
+    def _revoke_identity_sessions(self, tenant_id, user_id, actor, action, *,
+                                  role=None, assignment_id=None):
         if actor is not None and not isinstance(actor, Identity):
             raise ValueError("A revocation actor must be a current identity")
         if actor is not None and actor.tenant_id != tenant_id:
@@ -754,15 +1036,22 @@ class SessionService:
             now = self._clock()
             keys = [key for key, record in self._sessions.items()
                     if record.identity is not None
-                    and (record.identity.tenant_id, record.identity.user_id) == (tenant_id, user_id)]
+                    and (record.identity.tenant_id, record.identity.user_id) == (tenant_id, user_id)
+                    and (role is None or record.identity.role is role)
+                    and (assignment_id is None or record.role_evidence is None
+                         or any(reference == assignment_id for reference, _ in record.role_evidence))]
+            audit_recorded = True
             for key in keys:
-                self._sessions.pop(key)
-                self._emit(self._event(
+                self._sessions.pop(key, None)
+                if not self._emit(self._event(
                     now=now, event_type=AuthEventType.SESSION, outcome=AuditOutcome.SUCCEEDED,
-                    action="revoke_account", identity=actor,
+                    action=action, identity=actor,
                     reason_code=AuthReasonCode.SESSION_REVOKED,
                     session_reference=key.hex()[:16],
-                ))
+                )):
+                    audit_recorded = False
+            if role is not None and not audit_recorded:
+                raise OSError("Role session invalidation audit unavailable")
             return len(keys)
 
     def revoke_tenant(self, tenant_id, *, actor=None):

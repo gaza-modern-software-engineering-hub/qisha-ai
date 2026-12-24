@@ -122,8 +122,9 @@ def run_audited(
     The success port must append or raise. The denial port must durably append
     or raise. If the gap reporter fails, the caller still receives the
     sanitized audit_gap result but no durable gap record is guaranteed.
-    Cancellation and process-control exceptions propagate after rollback.
-    Interruption before a sink commits can leave the attempt unrecorded.
+    Cancellation and process-control exceptions propagate after cleanup.
+    An interruption may leave an unrecorded attempt or an already committed
+    effect that the caller can reconcile by its scoped logical key.
     """
     event = {
         "tenant_id": tenant_id,
@@ -149,6 +150,7 @@ def run_audited(
 
     reason = "operation_unavailable"
     interruption = None
+    commit_started = False
     try:
         connection.execute("BEGIN IMMEDIATE")
         with _guard_transactions(connection), _AttemptSQL(connection) as sql:
@@ -163,6 +165,7 @@ def run_audited(
                 success = {**event, "outcome": AuditOutcome.SUCCEEDED.value}
                 append_success(sql, success.copy())
         if permitted:
+            commit_started = True
             connection.execute("COMMIT")
             return success
         reason = "authorization_denied"
@@ -171,19 +174,26 @@ def run_audited(
             interruption = error
 
     try:
-        if connection.in_transaction:
+        transaction_active = connection.in_transaction
+        if transaction_active:
             connection.execute("ROLLBACK")
-    except Exception:
+    except Exception as cleanup_error:
         # Release an unusable connection before calling any independent port.
         try:
             connection.close()
         except Exception:
             pass
         if interruption is None:
+            if isinstance(cleanup_error, CancelledError):
+                raise
             return gap()
 
     if interruption is not None:
         raise interruption
+    if commit_started and not transaction_active:
+        # A completed COMMIT may have lost its acknowledgment. Report the
+        # gap outside rollback handling so reporter cancellation propagates.
+        return gap()
 
     denial = {**event, "outcome": AuditOutcome.DENIED.value, "reason_code": reason}
     try:

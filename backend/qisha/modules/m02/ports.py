@@ -11,6 +11,18 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class ImportRequestRejected(PermissionError):
+    """M01 rejected authentication or verification of an unsafe import request."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class RosterAuthorityUnavailable(Exception):
+    """Roster preflight could not verify current authority."""
+
+
 @dataclass(frozen=True)
 class StaffAssignmentView:
     """Minimum tenant-scoped assignment facts used by the policy layer.
@@ -43,3 +55,109 @@ class StaffAssignmentReader(Protocol):
         against current authority before reaching a decision.
         """
         ...
+
+
+def create_skill_definition_access(*, sessions, assignments, record_event):
+    """Construct the M01/M02 R07 policy adapter for M04 skill definitions."""
+    from .skill_definition_access import SkillDefinitionAccess
+
+    return SkillDefinitionAccess(
+        sessions=sessions, assignments=assignments, record_event=record_event,
+    )
+
+
+def create_canonical_skill_definition_access(**bindings):
+    from .skill_definition_access import CanonicalSkillDefinitionAccess
+
+    return CanonicalSkillDefinitionAccess(**bindings)
+
+
+def postgres_current_session(sql, proof):
+    """Resolve the actor for an existing PostgreSQL transaction."""
+    from .postgres_authority import current_session
+
+    return current_session(sql, proof)
+
+
+def postgres_request_context(headers, session_policy):
+    """Build the request context required by the PostgreSQL policy binding."""
+    from .postgres_authority import request_context
+
+    return request_context(headers, session_policy)
+
+
+def create_postgres_governance_handler(**bindings):
+    """Compose durable role assignment and grant operations."""
+    from .governance_postgres import PostgresGovernanceHandler
+
+    return PostgresGovernanceHandler(**bindings)
+
+
+def create_postgres_account_state_handler(**bindings):
+    """Compose durable account state requests and decisions."""
+    from .governance_postgres import PostgresAccountStateHandler
+
+    return PostgresAccountStateHandler(**bindings)
+
+
+def create_postgres_teach_results_handler(**bindings):
+    """Compose the TEACH result policy with a bound PostgreSQL authority read."""
+    from .governance_postgres import PostgresTeachResultsHandler
+
+    return PostgresTeachResultsHandler(**bindings)
+
+
+def bind_postgres_import_request(db, env, session_policy):
+    from .import_access import bind_postgres_import_request as bind
+
+    return bind(db, env, session_policy)
+
+
+def import_access(headers, sessions, assignments, clock, record_event,
+                  resolve_principal, resolve_review):
+    """Construct the M01/M02 R10 policy adapter for S1-BL-025 imports."""
+    from .import_access import import_access as _import_access
+
+    return _import_access(headers, sessions, assignments, clock, record_event,
+                          resolve_principal, resolve_review)
+
+
+def create_canonical_roster_access(**bindings):
+    from .roster_canonical_adapter import CanonicalRosterAccess
+
+    return CanonicalRosterAccess(**bindings)
+
+
+def create_postgres_feedback_authority(**bindings):
+    from .recommendation_access import create_postgres_feedback_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_coordination_authority(**bindings):
+    from .recommendation_access import create_postgres_coordination_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_audit_authority(*, staff_reader, record_event):
+    """Compose R24 audit authorization with current M03 facts and durable audit."""
+    from .audit_access import PostgresAuditAuthority
+
+    return PostgresAuditAuthority(staff_reader, record_event)
+
+
+def read_postgres_aggregate_inputs(sql, session_proof, requests):
+    """Read only canonically authorized R13 input evidence."""
+    from .aggregation_access import read_aggregate_inputs
+    return read_aggregate_inputs(sql, session_proof, requests)
+
+
+def resolve_postgres_aggregate_sources(sql, proof, csrf, components):
+    from .aggregation_access import resolve_aggregate_sources
+    return resolve_aggregate_sources(sql, proof, csrf, components)
+
+
+def commit_postgres_aggregate(sql, proof, csrf, key, request, requests):
+    from .aggregation_access import commit_aggregate
+    return commit_aggregate(sql, proof, csrf, key, request, requests)
