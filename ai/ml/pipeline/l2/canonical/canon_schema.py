@@ -34,7 +34,7 @@ ENTITIES = {
     "enrollment": {"learner_id": "id", "course_id": "id", "cohort_id?": "id", "enrolled_at": "time", "engagement_coverage": ("enum", ENGAGEMENT_COVERAGE), "event_time": "time", "availability_time": "time"},
     "training_session": {"session_id": "id", "course_id": "id", "modality": ("enum", MODALITY), "scheduled_at": "time", "event_time": "time", "availability_time": "time"},
     "attendance_event": {"learner_id": "id", "session_id": "id", "status": ("enum", ATTENDANCE), "event_time": "time", "availability_time": "time"},
-    "engagement_event": {"learner_id": "id", "course_id": "id", "kind": ("enum", ENGAGEMENT_KIND), "count": "nonneg", "event_time": "time", "availability_time": "time"},
+    "engagement_event": {"learner_id": "id", "course_id": "id", "kind": ("enum", ENGAGEMENT_KIND), "count": "count", "event_time": "time", "availability_time": "time"},
     "assessment": {"assessment_id": "id", "course_id": "id", "kind": ("enum", ASSESSMENT_KIND), "delivery": ("enum", DELIVERY), "due_at": "time", "max_score?": "pos",
                    "event_time": "time", "availability_time": "time"},
     "assessment_submission": {"learner_id": "id", "assessment_id": "id", "submitted_at": "time", "score?": "num", "passed?": "bool", "event_time": "time", "availability_time": "time"},
@@ -59,6 +59,9 @@ class SchemaError(ValueError):
         self.entity, self.errors = entity, errors
 
 
+MAX_EVENT_COUNT = 100_000  # activity of ONE event record; unbounded values let a single row decide a sum feature (audit of 2026-12-24)
+
+
 def _is_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
@@ -78,6 +81,8 @@ def _check(kind, v):
         return _is_num(v)
     if kind == "nonneg":
         return _is_num(v) and v >= 0
+    if kind == "count":
+        return _is_num(v) and 0 <= v <= MAX_EVENT_COUNT
     if kind == "pos":
         return _is_num(v) and v > 0
     if kind == "posint":
@@ -160,6 +165,8 @@ def _kind_schema(kind):
         return {"type": "boolean"}
     if kind in ("time", "nonneg"):
         return {"type": "number", "minimum": 0}
+    if kind == "count":
+        return {"type": "number", "minimum": 0, "maximum": MAX_EVENT_COUNT}
     if kind == "pos":
         return {"type": "number", "exclusiveMinimum": 0}
     if kind == "posint":
