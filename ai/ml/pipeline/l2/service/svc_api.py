@@ -18,7 +18,6 @@ from starlette.exceptions import HTTPException
 
 import svc_paths  # noqa: F401
 import svc_config
-import svc_context
 import svc_db as db
 import svc_jobs as jobs
 from svc_limits import BodyLimitMiddleware, RateLimiter, TooManyRequests
@@ -69,8 +68,6 @@ class Pool:
             if db.schema_version(conn) != db.SCHEMA_HEAD:
                 raise db.Unavailable("schema_not_migrated")
             db.assert_restricted(conn)
-            if svc_context.enabled(conn) and not os.environ.get(svc_context.ENV):
-                raise db.Unavailable("tenant_context_key_required")  # otherwise every query would silently find nothing
             if conn.execute("SELECT 1 FROM qisha_ml.platform_documents WHERE doc_key = 'platform.json'").fetchone() is None:
                 raise db.Unavailable("platform_not_initialised")
             return ServicePlatform(conn, self.settings)

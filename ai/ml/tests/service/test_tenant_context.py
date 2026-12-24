@@ -89,6 +89,8 @@ class SignedContext(kit.Base):
             r = self.env.client().get(self.b.base + "/config", headers=self.b.req)
         self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json()["error"]["code"], "tenant_context_key_required")
+        with mock.patch.dict(os.environ, {"ML_TENANT_CONTEXT_KEY_FILE": ""}), self.assertRaisesRegex(svc_db.Unavailable, "tenant_context_key_required"):
+            self.env.worker()
 
 
 class Rotation(kit.Base):

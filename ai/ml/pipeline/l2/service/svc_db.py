@@ -38,6 +38,8 @@ def assert_restricted(conn):
     row = conn.execute("SELECT rolsuper OR rolbypassrls, pg_has_role(current_user, 'qisha_app', 'member') FROM pg_roles WHERE rolname = current_user").fetchone()
     if row is None or row[0] or not row[1]:
         raise Unavailable("database_login_not_restricted")
+    if svc_context.enabled(conn) and not os.environ.get(svc_context.ENV):
+        raise Unavailable("tenant_context_key_required")  # otherwise every query would silently find nothing
 
 
 def set_tenant(conn, tenant_id):
