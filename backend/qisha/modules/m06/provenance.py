@@ -309,8 +309,10 @@ def reconcile(old_run, new_run, dependents):
                 or old_run.versions["definitions"] != new_run.versions["definitions"]
                 or previous["result"]["target"] != replacement["result"]["target"]):
             raise ValueError("reconcile_successor_lineage_mismatch")
-        differ = any(_payload(previous["result"][key]) != _payload(replacement["result"][key])
-                     for key in _EXACT_METRICS)
+        # member_scores exists only on weighted runs, where equal totals can hide
+        # that attainment moved between individuals.
+        differ = any(_payload(previous["result"].get(key)) != _payload(replacement["result"].get(key))
+                     for key in (*_EXACT_METRICS, "member_scores"))
         successor = (new_run.id, differ)
         for dependent in dependents:
             if dependent.get("run_id") == old_run.id:

@@ -7,12 +7,15 @@ from fractions import Fraction
 from json import dumps
 
 from qisha.modules.m06.engine import aggregate
-from qisha.modules.m06.provenance import CalculationRun, project_current, reproduce
+from qisha.modules.m06.provenance import (
+    CalculationRun, mark_stale, project_current, reconcile, reproduce,
+)
 from test_s1_bl_027_provenance import snapshot
 
 ENGINE = "S1-BL-026/4"
 A, B = "11111111-1111-4111-8111-11111111111a", "11111111-1111-4111-8111-11111111111b"
 AT = datetime(2030, 1, 2, tzinfo=timezone.utc)
+BEFORE = AT - timedelta(1)
 HALF = Fraction(1, 2)
 
 
@@ -25,6 +28,10 @@ def skill_map(weights=(("2", A), ("1", B)), threshold=80):
 def row(member, item, ratio, **changes):
     return {"member": member, "occasion": "post", "item": item, "ratio": ratio,
             "assessed_at": AT, "attempt_seq": 1, "status": "accepted", **changes}
+
+
+def retake(member, item, ratio):
+    return row(member, item, ratio, attempt_seq=2, assessed_at=AT + timedelta(1))
 
 
 def cohort():
@@ -188,14 +195,87 @@ class WeightedSkillTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting_item_evidence"):
                 run(observations=cohort() + [conflict])
 
-    def test_multiple_attempts_never_mix_or_pick_the_best(self):
-        later = row("p1", A, 1, attempt_seq=2, assessed_at=AT + timedelta(1))
-        result = run(observations=cohort() + [later])
-        self.assertEqual(result["exclusions"],
-                         {"EX-NO-POLICY-MULTI-ATTEMPT": 1, "EX-SKILL-COVERAGE": 1})
-        self.assertEqual((result["V"], result["A"]), (1, 1))
-        with self.assertRaisesRegex(ValueError, "item_attempt_selection_undefined"):
-            run(observations=cohort() + [later], policy_approved_at=AT - timedelta(1))
+    def test_multiple_attempts_without_an_effective_policy_stay_closed(self):
+        observations = cohort() + [retake("p1", A, 1), retake("p1", B, 1)]
+        for approved in (None, AT + timedelta(days=30)):
+            result = run(observations=observations, policy_approved_at=approved)
+            self.assertEqual(result["exclusions"],
+                             {"EX-NO-POLICY-MULTI-ATTEMPT": 1, "EX-SKILL-COVERAGE": 1})
+            self.assertEqual((result["V"], result["A"]), (1, 1))
+
+    def test_first_valid_selects_the_complete_earliest_attempt(self):
+        for later in ([retake("p1", A, 1), retake("p1", B, 1)], [retake("p1", A, 1)]):
+            result = run(observations=cohort() + later, policy_approved_at=BEFORE)
+            self.assertEqual(result["member_scores"]["p1"]["score"], Fraction(200, 3))
+            self.assertEqual((result["V"], result["A"]), (2, 1))
+            self.assertEqual(result["exclusions"], {"EX-SKILL-COVERAGE": 1})
+
+    def test_attempt_order_is_timestamp_before_sequence(self):
+        observations = [row("p1", A, 1, attempt_seq=1, assessed_at=AT + timedelta(1)),
+                        row("p1", B, 1, attempt_seq=1, assessed_at=AT + timedelta(1)),
+                        row("p1", A, 0, attempt_seq=2), row("p1", B, 0, attempt_seq=2)]
+        result = run(eligible=["p1"], observations=observations, policy_approved_at=BEFORE)
+        self.assertEqual(result["member_scores"]["p1"]["score"], 0)
+
+    def test_an_out_of_range_attempt_is_skipped_and_recorded(self):
+        observations = [row("p1", A, 2), row("p1", B, 1),
+                        retake("p1", A, 1), retake("p1", B, 1)]
+        for approved in (None, BEFORE):
+            result = run(eligible=["p1"], observations=observations, policy_approved_at=approved)
+            self.assertEqual(result["member_scores"]["p1"]["score"], 100)
+            self.assertEqual(result["exclusions"], {"EX-INVALID-RANGE": 1})
+
+    def test_an_ambiguous_attempt_closes_only_that_member(self):
+        partial = [row("p1", A, 1), retake("p1", A, 1), retake("p1", B, 1)]
+        overlapping = [row("p1", A, 1), row("p1", B, 1, assessed_at=AT + timedelta(2)),
+                       retake("p1", A, 0), retake("p1", B, 0)]
+        for attempts, code in ((partial, "EX-NO-POLICY-MULTI-ATTEMPT"),
+                               (overlapping, "EX-ATTEMPT-TIE-SUSPENDED")):
+            with self.subTest(code=code):
+                result = run(observations=cohort()[2:] + attempts, policy_approved_at=BEFORE)
+                self.assertIsNone(result["member_scores"]["p1"]["score"])
+                self.assertEqual(result["member_scores"]["p2"]["score"], 100)
+                self.assertEqual(result["exclusions"], {code: 1, "EX-SKILL-COVERAGE": 1})
+
+    def test_score_equal_to_target_is_attained(self):
+        result = run(content=skill_map((("1", A),)), eligible=["p1"],
+                     observations=[row("p1", A, Fraction(4, 5))])
+        self.assertEqual(result["member_scores"]["p1"], {
+            "status": "OK", "coverage_pct": 100, "score": 80, "gap_pp": 0, "attained": True})
+        self.assertEqual((result["A"], result["attainment_pct"]), (1, 100))
+
+    def test_pre_rows_never_abort_or_change_the_post_result(self):
+        pre = [row("p1", A, 0, occasion="pre"), row("p1", A, 1, occasion="pre"),
+               row("p2", "unknown", 1, occasion="pre"), row("p2", A, "bad", occasion="pre"),
+               row("p3", A, 1, occasion="pre", attempt_seq=0)]
+        self.assertEqual(run(observations=cohort() + pre), run())
+
+    def test_pre_results_still_date_the_attempt_policy(self):
+        observations = cohort() + [retake("p1", A, 1), retake("p1", B, 1),
+                                   row("p2", A, 1, occasion="pre", assessed_at=BEFORE - timedelta(1))]
+        result = run(observations=observations, policy_approved_at=BEFORE)
+        self.assertEqual(result["exclusions"]["EX-NO-POLICY-MULTI-ATTEMPT"], 1)
+
+    def test_successor_with_swapped_individual_attainment_needs_re_review(self):
+        content = skill_map((("1", A),))
+        first = CalculationRun.create(snapshot=source(
+            content=content, observations=[row("p1", A, 1), row("p2", A, 0)]))
+        second = CalculationRun.create(snapshot=source(
+            content=content, observations=[row("p1", A, 0), row("p2", A, 1)]))
+        dependent = {"run_id": first.id, "state": "approved"}
+        mark_stale([first], [dependent], reason="source_corrected")
+        self.assertTrue(reconcile(first, second, [dependent])["metrics_differ"])
+        self.assertEqual(dependent["state"], "needs_re_review")
+
+    def test_exponent_and_negative_zero_thresholds_are_numbers(self):
+        for threshold in (1e-05, -0.0, 0.0, 1e2):
+            content = skill_map((("1", A),), threshold=threshold)
+            result = run(content=content, eligible=["p1"], observations=[row("p1", A, 1)])
+            self.assertEqual((result["status"], result["V"]), ("OK", 1), content)
+        for content in (skill_map(threshold="80"), skill_map(threshold=float("nan")),
+                        skill_map(threshold=-1e-05),
+                        skill_map(threshold=0).replace(":0,", ":1e-999999999,")):
+            self.assertEqual(run(content=content)["status"], "NO_APPROVED_MAPPING", content)
 
     def test_not_eligible_and_unaccepted_rows_add_no_evidence(self):
         result = run(observations=cohort() + [row("x", A, 1), row("p3", B, 1, status="rejected")])

@@ -22,14 +22,14 @@ def _approved_map(content):
     """Return weights and threshold, or None when the content cannot support a score."""
     if type(content) is not str:
         raise TypeError("canonical_skill_map_required")
-    body = loads(content, parse_float=str)
+    body = loads(content, parse_float=Decimal)
     if type(body) is not dict:
         return None
     items, threshold = body.get("items"), body.get("coverage_threshold")
     if (type(items) is not list or not 1 <= len(items) <= 500
-            or type(threshold) not in (int, str) or len(str(threshold)) > 40
-            or not fullmatch(_DECIMAL, str(threshold))
-            or not 0 <= Decimal(str(threshold)) <= 100):
+            or type(threshold) not in (int, Decimal) or not 0 <= threshold <= 100
+            # Bounds the size of the exact rational; no stored number is this small.
+            or type(threshold) is Decimal and threshold.as_tuple().exponent < -400):
         return None
     weights = {}
     for entry in items:
@@ -41,7 +41,7 @@ def _approved_map(content):
                 or not fullmatch(_DECIMAL, weight) or not 0 < Decimal(weight) <= 10**12):
             return None
         weights[item] = Fraction(weight)
-    return weights, Fraction(str(threshold))
+    return weights, Fraction(threshold)
 
 
 def _ratio(value):
@@ -55,12 +55,41 @@ def _ratio(value):
     return value
 
 
+def _out_of_range(ratio):
+    return ratio is not None and not 0 <= ratio <= 1
+
+
+def _select(attempts, weights, policy_effective, exclusions):
+    """Pick the post attempt to score from {seq: {item: (ratio, assessed_at)}}.
+
+    Returns None and records why when no approved rule identifies one.
+    """
+    # BR-014: an attempt with an out-of-range item is invalid and skipped.
+    valid = {seq: items for seq, items in attempts.items()
+             if not any(_out_of_range(ratio) for ratio, _ in items.values())}
+    if len(valid) <= 1:
+        return next(iter(valid.values()), {})
+    if not policy_effective or any(
+            when is None for items in valid.values() for _, when in items.values()):
+        exclusions["EX-NO-POLICY-MULTI-ATTEMPT"] += 1
+        return None
+    # BR-010 and F4: timestamp, then attempt sequence.
+    order = sorted(valid, key=lambda seq: (min(when for _, when in valid[seq].values()), seq))
+    first = valid[order[0]]
+    last_recorded = max(when for _, when in first.values())
+    if any(when < last_recorded for seq in order[1:] for _, when in valid[seq].values()):
+        exclusions["EX-ATTEMPT-TIE-SUSPENDED"] += 1
+        return None
+    # No source says whether a partly answered attempt is the first valid one.
+    if set(first) != set(weights):
+        exclusions["EX-NO-POLICY-MULTI-ATTEMPT"] += 1
+        return None
+    return first
+
+
 def _score(ratios, weights, threshold, target):
     """Score one attempt. A missing item stays in the coverage denominator."""
     valid = {item: ratio for item, ratio in ratios.items() if ratio is not None}
-    # One out-of-range ratio voids the member's evidence (frozen W03 reference).
-    if any(not 0 <= ratio <= 1 for ratio in valid.values()):
-        valid = {}
     valid_weight = sum((weights[item] for item in valid), Fraction(0))
     coverage = 100 * valid_weight / sum(weights.values())
     if not valid_weight or coverage < threshold:
@@ -99,7 +128,7 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
 
     exclusions = Counter()
     recorded = {}
-    attempts = defaultdict(set)
+    attempts = defaultdict(lambda: defaultdict(dict))
     first_result = None
     for row in observations:
         if set(row) - _ROW_FIELDS:
@@ -110,6 +139,13 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
             continue
         if row.get("status") != "accepted" or occasion not in ("pre", "post"):
             continue
+        if occasion == "pre":
+            # Paired change is not computed; a pre result only dates the policy.
+            when = row.get("assessed_at")
+            if (row.get("ratio") is not None and isinstance(when, datetime)
+                    and when.utcoffset() is not None):
+                first_result = when if first_result is None else min(first_result, when)
+            continue
         item, ratio = row.get("item"), _ratio(row.get("ratio"))
         when, seq = row.get("assessed_at"), row.get("attempt_seq", 1)
         if ((when is not None and (not isinstance(when, datetime) or when.utcoffset() is None))
@@ -119,10 +155,13 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
             raise ValueError("unmapped_item")
         if ratio is not None and when is not None and (first_result is None or when < first_result):
             first_result = when
-        if recorded.setdefault((member, occasion, seq, item), (ratio, when)) != (ratio, when):
+        if recorded.setdefault((member, seq, item), (ratio, when)) != (ratio, when):
             raise ValueError("conflicting_item_evidence")
-        if occasion == "post" and ratio is not None:
-            attempts[member].add(seq)
+    for (member, seq, item), (ratio, when) in recorded.items():
+        if ratio is not None:
+            attempts[member][seq][item] = ratio, when
+            if _out_of_range(ratio):
+                exclusions["EX-INVALID-RANGE"] += 1
 
     policy_effective = (policy_approved_at is not None and first_result is not None
                         and policy_approved_at < first_result)
@@ -143,16 +182,10 @@ def compute(*, eligible, observations, skill_map, target=None, applicability=Non
             exclusions["EX-APPLICABILITY-INVALID" if member in applicability
                        else "EX-APPLICABILITY-MISSING"] += 1
             continue
-        seqs = attempts.get(member, set())
-        if len(seqs) > 1:
-            if policy_effective:
-                # No source says when a partly answered attempt is the first valid one.
-                raise ValueError("item_attempt_selection_undefined")
-            exclusions["EX-NO-POLICY-MULTI-ATTEMPT"] += 1
+        selected = _select(attempts.get(member, {}), approved[0], policy_effective, exclusions)
+        if selected is None:
             continue
-        ratios = {item: recorded[member, "post", seq, item][0]
-                  for seq in seqs for item in approved[0]
-                  if (member, "post", seq, item) in recorded}
+        ratios = {item: ratio for item, (ratio, _) in selected.items()}
         member_scores[member] = _score(ratios, *approved, target)
         if member_scores[member]["status"] != "OK":
             exclusions["EX-SKILL-COVERAGE"] += 1
