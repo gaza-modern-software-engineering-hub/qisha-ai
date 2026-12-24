@@ -52,3 +52,10 @@ class OwnedDataDeletionHook(Protocol):
         mismatched receipt cannot be accepted as completion.
         """
         ...
+
+
+def create_retention_app(**bindings):
+    """API-RT-01/02: list and propose schedules. Proposals never take effect."""
+    from .schedule_http import create_retention_app as create
+
+    return create(**bindings)
