@@ -255,11 +255,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, a
                 return error(503, "unavailable")
             if status == "csrf_rejected":
                 return error(403, "csrf_rejected")
-            if status == "reauth_required":
-                return error(403 if route == "role-switch" else 401, "reauth_required")
             if route == "role-switch":
-                return denied()
-            # Sign-in refusals share one code; the cause is recorded in the audit event only.
+                return error(403, "reauth_required") if status == "reauth_required" else denied()
+            # Refusals share one code per route, so they never confirm a password.
+            # The cause is recorded in the audit event only.
             uniform = route == "login" or reason == "invalid_credentials"
             return error(401, "invalid_credentials" if uniform else "unauthenticated")
 

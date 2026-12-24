@@ -313,7 +313,7 @@ try {
             $expectedCounts['test_s1_bl_002_roster_postgres'] = 26
         }
         if ($AuthorityFoundation -and (-not $Skills -or $Full)) {
-            $expectedCounts['test_qisha_int001_authority'] = 15
+            $expectedCounts['test_qisha_int001_authority'] = 16
         }
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
