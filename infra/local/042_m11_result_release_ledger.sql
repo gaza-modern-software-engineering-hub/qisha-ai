@@ -156,11 +156,12 @@ BEGIN
   -- Attainment is an outcome: a homogeneous or nearly homogeneous split discloses individuals.
   IF name = 'A' THEN ok := ok AND 'V' = ANY(released) AND jsonb_array_length(p_cells->'V') - size >= k; END IF;
   -- Suppression persists for an equivalent identity, under this key or for the same persons.
+  -- A new instrument code gives no independence: no approved lineage record exists.
   ok := ok AND NOT EXISTS (SELECT 1 FROM gov.released_cell_ledger l
     WHERE l.tenant_id = t AND l.cell_key = p_cell_key AND l.cell_name = name AND l.state = 'withheld');
   ok := ok AND NOT EXISTS (
     SELECT 1 FROM gov.released_cell_ledger l JOIN m11_private.release_member m USING (tenant_id,release_id,cell_name)
-     WHERE l.tenant_id = t AND l.state = 'withheld' AND l.cell_name = name AND l.measure_key = p_measure
+     WHERE l.tenant_id = t AND l.state = 'withheld' AND l.cell_name = name
      GROUP BY l.release_id, l.cell_name
     HAVING array_agg(m.member_token ORDER BY m.member_token COLLATE "C")
          = ARRAY(SELECT v FROM jsonb_array_elements_text(p_cells->name) v ORDER BY v COLLATE "C"));
@@ -186,8 +187,7 @@ BEGIN
   ok := ok AND NOT EXISTS (
     SELECT 1 FROM m11_private.release_contribution c
       JOIN jsonb_each_text(p_contributions->name) n ON n.key = c.member_token
-     WHERE c.tenant_id = t AND c.kind = name AND c.contribution_token <> n.value
-       AND c.variable_key = p_variable);
+     WHERE c.tenant_id = t AND c.kind = name AND c.contribution_token <> n.value);
   IF ok THEN stats := stats || name; END IF;
  END LOOP;
 

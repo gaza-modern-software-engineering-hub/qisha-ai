@@ -129,12 +129,24 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
                 self.assertEqual(self.cells(members, A=members[:size], key=key), "EKV")
                 self.assertEqual(self.cells(members, A=members[:5], key=key), "EKV")
 
-    def test_suppression_does_not_cross_measures(self):
+    def test_changed_values_under_a_new_instrument_code_are_withheld(self):
+        # A re-import under a new code must not let an earlier statistic be subtracted.
         self.assertEqual(self.cells(people(1, 15), A=people(1, 10)), "EKV")
         second = self.release(people(1, 15), A=people(1, 5), measure="m2", variable="instrument-2",
                               delta={person: "other" for person in people(1, 5)})
         self.assertEqual(sorted(second["released"]), ["A", "E", "K", "V"])
+        self.assertNotIn("delta", second["statistics"])
+
+    def test_identical_values_under_a_new_instrument_code_are_released(self):
+        self.release(people(1, 15), A=people(1, 5))
+        second = self.release(people(1, 15), A=people(1, 5), measure="m2", variable="instrument-2")
         self.assertIn("delta", second["statistics"])
+
+    def test_a_withheld_member_set_stays_withheld_under_a_new_instrument_code(self):
+        self.assertEqual(self.cells(people(1, 15), A=people(1, 10)), "EKV")
+        later = self.cells(people(1, 30), K=people(1, 5), V=people(1, 20), A=people(1, 10),
+                           key="group-2", measure="m2", variable="instrument-2")
+        self.assertEqual(later, "EKV")
 
     def test_raw_run_does_not_suppress_the_scored_measure(self):
         self.assertEqual(self.cells(people(1, 15), V=[], measure="raw"), "EK")
