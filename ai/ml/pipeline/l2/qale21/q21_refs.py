@@ -7,6 +7,7 @@ This is pseudonymisation, not anonymisation: whoever holds the key can still tes
 import hashlib
 import hmac
 import json
+import os
 
 from q21_base import SAFE, Refused
 
@@ -40,6 +41,8 @@ def load(path):
     if not path:
         return None
     try:
+        if os.name == "posix" and os.stat(path).st_mode & 0o077:
+            raise Refused("learner_ref_key_file_readable_by_others")
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
         keys = {k: bytes.fromhex(v) for k, v in doc["keys"].items()}
@@ -49,3 +52,24 @@ def load(path):
     if active not in keys or not all(SAFE.match(k) and len(v) >= 32 for k, v in keys.items()):
         raise Refused(UNAVAILABLE)
     return KeyRing(active, keys)
+
+
+def provision(path, kid, previous=None):
+    """Explicit operator action, the only place a key is ever generated. Writes a NEW file (the previous keys plus the new one, which becomes active); an existing file or
+    key id is refused, so a key that references depend on cannot be replaced."""
+    if not SAFE.match(kid):
+        raise Refused(UNAVAILABLE)
+    keys = {}
+    if previous:
+        load(previous)  # must be a valid ring
+        with open(previous, encoding="utf-8") as f:
+            keys = json.load(f)["keys"]
+    if kid in keys:
+        raise Refused("learner_ref_key_id_exists")
+    keys[kid] = os.urandom(32).hex()
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise Refused("learner_ref_key_file_exists") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"active": kid, "keys": keys}, f)
