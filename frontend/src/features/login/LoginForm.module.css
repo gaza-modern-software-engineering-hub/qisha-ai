@@ -73,13 +73,19 @@
   block-size: 52px;
   padding-inline-start: 14px;
   background: var(--color-surface);
-  border: 1.5px solid transparent;
+  --boundary: transparent;
+  border: 1.5px solid var(--boundary);
   border-radius: 12px;
   box-shadow: 0 6px 16px -8px rgb(23 33 61 / 50%);
   transition:
     border-color 0.2s,
     box-shadow 0.25s,
     transform 0.2s;
+}
+
+/* The dark field is too close to the panel to be told apart without a border. */
+:global(:root[data-theme='dark']) .control {
+  --boundary: var(--color-frost-1);
 }
 
 .control:hover {
@@ -89,6 +95,7 @@
 .control:focus-within {
   transform: none;
   border-color: var(--color-accent);
+  outline: 3px solid transparent; /* drawn only in forced colours, where the shadow is dropped */
   box-shadow:
     0 0 0 4px rgb(245 195 106 / 30%),
     0 10px 24px -10px rgb(23 33 61 / 60%);
@@ -175,7 +182,7 @@ html[dir='rtl'] .input {
 }
 
 .eye:hover {
-  background: var(--color-frost-2);
+  background: var(--color-support-2);
   color: var(--color-link);
 }
 

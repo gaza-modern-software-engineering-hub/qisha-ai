@@ -28,6 +28,8 @@ export function VerifyForm({ pending, onSuccess, onUnconfirmed, onRestart }: Ver
   const uid = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const [invalid, setInvalid] = useState<false | 'format' | 'refused'>(false);
+  // Attempts refused for format while the field already had focus, which moving focus cannot announce.
+  const [unmoved, setUnmoved] = useState(0);
   const { status, failure, waiting, blocked, run, reset } = useAttempt(onUnconfirmed);
   const busy = status === 'submitting';
 
@@ -41,6 +43,7 @@ export function VerifyForm({ pending, onSuccess, onUnconfirmed, onRestart }: Ver
     setInvalid(bad && 'format');
     if (bad) {
       reset();
+      setUnmoved((n) => (inputRef.current === document.activeElement ? n + 1 : 0));
       inputRef.current?.focus();
       return;
     }
@@ -58,60 +61,69 @@ export function VerifyForm({ pending, onSuccess, onUnconfirmed, onRestart }: Ver
     });
   }
 
+  // The status region stays outside the busy form, so progress is not held back.
   return (
-    <form className={styles.form} noValidate onSubmit={onSubmit} aria-busy={busy}>
-      <div id={`${uid}-help`} className={styles.stepHelp}>
-        <p>{t('login.mfaPending')}</p>
-        <p>{t('login.codeHelp')}</p>
-      </div>
-      {status === 'failed' && (
-        <FailureAlert id={`${uid}-alert`} failure={failure} refusedText={t('login.codeRefused')} />
-      )}
-      {status === 'retry_ready' && <RetryNotice />}
-      <div className={styles.field}>
-        <label htmlFor={`${uid}-code`}>{t('login.codeLabel')}</label>
-        <div className={`${styles.control} ${invalid ? styles.bad : ''}`}>
-          <LockIcon className={styles.icon} />
-          <input
-            ref={inputRef}
-            id={`${uid}-code`}
-            className={styles.input}
-            type="text"
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            required
-            aria-invalid={invalid !== false || undefined}
-            aria-describedby={[
-              invalid === 'format' && `${uid}-error`,
-              invalid === 'refused' && `${uid}-alert`,
-              `${uid}-help`,
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            onInput={() => setInvalid(false)}
-          />
+    <>
+      <form className={styles.form} noValidate onSubmit={onSubmit} aria-busy={busy}>
+        <div id={`${uid}-help`} className={styles.stepHelp}>
+          <p>{t('login.mfaPending')}</p>
+          <p>{t('login.codeHelp')}</p>
         </div>
-        {invalid === 'format' && (
-          <div id={`${uid}-error`} className={styles.message}>
-            <AlertIcon />
-            <span>{t('login.codeRequired')}</span>
-          </div>
+        {status === 'failed' && (
+          <FailureAlert id={`${uid}-alert`} failure={failure} refusedText={t('login.codeRefused')} />
         )}
-      </div>
-      <SubmitButton label={t('login.verify')} busy={busy} waiting={waiting} />
-      <button
-        type="button"
-        className={styles.restart}
-        aria-disabled={busy || waiting || undefined}
-        onClick={() => {
-          if (!blocked()) onRestart();
-        }}
-      >
-        {t('login.restart')}
-      </button>
+        {status === 'retry_ready' && <RetryNotice />}
+        <div className={styles.field}>
+          <label htmlFor={`${uid}-code`}>{t('login.codeLabel')}</label>
+          <div className={`${styles.control} ${invalid ? styles.bad : ''}`}>
+            <LockIcon className={styles.icon} />
+            <input
+              ref={inputRef}
+              id={`${uid}-code`}
+              className={styles.input}
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              required
+              aria-invalid={invalid !== false || undefined}
+              aria-describedby={[
+                invalid === 'format' && `${uid}-error`,
+                invalid === 'refused' && `${uid}-alert`,
+                `${uid}-help`,
+              ]
+                .filter(Boolean)
+                .join(' ')}
+              onInput={() => setInvalid(false)}
+            />
+          </div>
+          {invalid === 'format' && (
+            <div id={`${uid}-error`} className={styles.message}>
+              <AlertIcon />
+              <span>{t('login.codeRequired')}</span>
+            </div>
+          )}
+        </div>
+        <SubmitButton label={t('login.verify')} busy={busy} waiting={waiting} />
+        <button
+          type="button"
+          className={styles.restart}
+          aria-disabled={busy || waiting || undefined}
+          onClick={() => {
+            if (!blocked()) onRestart();
+          }}
+        >
+          {t('login.restart')}
+        </button>
+      </form>
       <span className={styles.srOnly} role="status">
-        {busy ? t('login.verifying') : status === 'retry_ready' ? t('login.retryReady') : ''}
+        {busy
+          ? t('login.verifying')
+          : status === 'retry_ready'
+            ? t('login.retryReady')
+            : invalid === 'format' && unmoved > 0
+              ? t('login.codeRequired') + (unmoved % 2 ? '' : '\u00A0')
+              : ''}
       </span>
-    </form>
+    </>
   );
 }

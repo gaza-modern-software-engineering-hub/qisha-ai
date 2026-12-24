@@ -17,7 +17,11 @@ export default function FoundationPage() {
           <Logo width={LOGO_SIZES.foundation} alt={t('app.name')} />
           <h1>{t('app.title')}</h1>
           <p>{t('app.body')}</p>
-          <Button variant="secondary" onClick={() => setLocale(locale === 'en' ? 'ar' : 'en')}>
+          <Button
+            variant="secondary"
+            lang={locale === 'en' ? 'ar' : 'en'}
+            onClick={() => setLocale(locale === 'en' ? 'ar' : 'en')}
+          >
             {t('app.switchLanguage')}
           </Button>
         </Stack>

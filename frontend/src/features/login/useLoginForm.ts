@@ -19,10 +19,10 @@ export function useLoginForm(
   const { status, failure, waiting, blocked, run, reset } = useAttempt(onUnconfirmed);
   const [mfaPending, setMfaPending] = useState(false);
   const [invalid, setInvalid] = useState<Record<FieldName, boolean>>({ identifier: false, password: false });
-  // Which invalid field (if any) must be announced by the live region. The first invalid field is
-  // announced by focus + aria-describedby, so only the *other* one goes here (no duplicates).
-  const [announce, setAnnounce] = useState<{ field: FieldName | null; attempt: number }>({
-    field: null,
+  // Errors the live region must announce. Moving focus to the first invalid field announces its error
+  // through aria-describedby; the other one, and one on an already focused field, go here.
+  const [announce, setAnnounce] = useState<{ fields: FieldName[]; attempt: number }>({
+    fields: [],
     attempt: 0,
   });
 
@@ -35,15 +35,17 @@ export function useLoginForm(
       const next = { identifier: identifier === '', password: password === '' };
       setMfaPending(false);
       setInvalid(next);
-      setAnnounce((prev) => ({
-        field: next.identifier && next.password ? 'password' : null,
-        attempt: next.identifier || next.password ? prev.attempt + 1 : prev.attempt,
-      }));
       if (next.identifier || next.password) {
+        const first: FieldName = next.identifier ? 'identifier' : 'password';
+        const target = (next.identifier ? identifierRef : passwordRef).current;
+        const fields: FieldName[] = target === document.activeElement ? [first] : [];
+        if (next.identifier && next.password) fields.push('password');
+        setAnnounce((prev) => ({ fields, attempt: prev.attempt + 1 }));
         reset();
-        (next.identifier ? identifierRef : passwordRef).current?.focus();
+        target?.focus();
         return;
       }
+      setAnnounce((prev) => ({ fields: [], attempt: prev.attempt }));
       void run(() => authenticate({ identifier, password }), {
         done: (result) => {
           if (!result || (result !== 'mfa_pending' && 'signOut' in result)) {

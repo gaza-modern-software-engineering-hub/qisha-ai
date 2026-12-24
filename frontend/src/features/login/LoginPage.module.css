@@ -49,7 +49,7 @@
   grid-template-columns: minmax(400px, 452px) minmax(0, 1fr);
   gap: clamp(24px, 4vw, 72px);
   padding: 28px clamp(24px, 4.5vw, 72px);
-  align-items: center;
+  align-items: safe center;
   transition: opacity 0.18s ease;
 }
 

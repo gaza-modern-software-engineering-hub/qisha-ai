@@ -211,6 +211,20 @@ describe('sign-in and sign-out', () => {
   });
 });
 
+it('focuses the only level-one heading of the not-found page after client navigation', async () => {
+  const router = renderAt('/');
+  await router.navigate('/missing');
+  await headingFocused({ level: 1, name: 'Page not found' });
+});
+
+it('marks the language of the language button on the public page', async () => {
+  renderAt('/');
+  const button = await screen.findByRole('button', { name: 'العربية' });
+  expect(button).toHaveAttribute('lang', 'ar');
+  await userEvent.click(button);
+  expect(await screen.findByRole('button', { name: 'English' })).toHaveAttribute('lang', 'en');
+});
+
 it.each([
   ['/', 'QISHA frontend foundation'],
   ['/missing', 'QISHA — Page not found'],
