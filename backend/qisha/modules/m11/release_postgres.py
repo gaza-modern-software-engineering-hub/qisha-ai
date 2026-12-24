@@ -46,6 +46,37 @@ def _context(request, result, row, period):
         "result_status": result["status"]}
 
 
+def release_in_transaction(sql, proof, resolved):
+    """Record or replay the M11 release of one authorized run.
+
+    Returns None when the source is unavailable, otherwise (release id, context,
+    projection); the last two are None when nothing may be shown. The caller
+    owns the transaction and must commit before it responds or denies.
+    """
+    request = resolved["request"]
+    # History is locked before the source so tenant releases are ordered.
+    _call(sql, "SELECT app.m11_lock_release_history(%s)", proof)
+    found = PersistedResultSource.current_in_transaction(sql, proof, request)
+    if found is None:
+        return None
+    result, row = found
+    if not _dated(resolved):
+        return None, None, None
+    try:
+        candidate = member_evidence(request, row)
+    except Exception as error:
+        _log.error("release_evidence_fault type=%s", type(error).__name__)
+        record_refusal(sql, proof)
+        return None, None, None
+    decision = _call(sql, "SELECT app.m11_record_release(%s,%s::jsonb,%s::jsonb)",
+                     proof, json.dumps(request), json.dumps(candidate))
+    release = decision.get("release_id")
+    projection = release_projection(result, decision["released"], decision["statistics"])
+    if projection["state"] != "available":
+        return release, None, None
+    return release, _context(request, result, row, resolved), projection
+
+
 class ResultReleaseService:
     def __init__(self, *, open_application):
         if not callable(open_application):
@@ -140,24 +171,8 @@ class ResultReleaseService:
 
     @staticmethod
     def _release(sql, proof, resolved):
-        request = resolved["request"]
-        # History is locked before the source so tenant releases are ordered.
-        _call(sql, "SELECT app.m11_lock_release_history(%s)", proof)
-        found = PersistedResultSource.current_in_transaction(sql, proof, request)
-        if found is None:
+        outcome = release_in_transaction(sql, proof, resolved)
+        if outcome is None:
             return False, None
-        result, row = found
-        if not _dated(resolved):
-            return True, None
-        try:
-            candidate = member_evidence(request, row)
-        except Exception as error:
-            _log.error("release_evidence_fault type=%s", type(error).__name__)
-            record_refusal(sql, proof)
-            return True, None
-        decision = _call(sql, "SELECT app.m11_record_release(%s,%s::jsonb,%s::jsonb)",
-                         proof, json.dumps(request), json.dumps(candidate))
-        projection = release_projection(result, decision["released"], decision["statistics"])
-        if projection["state"] != "available":
-            return True, None
-        return True, (_context(request, result, row, resolved), projection)
+        _, context, projection = outcome
+        return True, None if projection is None else (context, projection)

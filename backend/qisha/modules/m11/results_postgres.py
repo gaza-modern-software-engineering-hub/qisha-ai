@@ -19,7 +19,7 @@ from qisha.modules.m12.ports import append_postgres_event
 _log = logging.getLogger(__name__)
 
 
-def record_refusal(sql, session_proof):
+def record_refusal(sql, session_proof, *, resource="R13", reason="aggregate_unavailable"):
     """Record the outcome of an authorized read that released nothing."""
     actor = postgres_current_session(sql, session_proof)
     if actor is None:
@@ -30,9 +30,9 @@ def record_refusal(sql, session_proof):
         event_id=str(uuid4()), occurred_at=now,
         event_type="access.decision",
         tenant_id=actor.tenant_id, actor_id=actor.user_id,
-        actor_role=actor.role.value, resource_type="R13", resource_id=None,
+        actor_role=actor.role.value, resource_type=resource, resource_id=None,
         action="R", outcome=AuditOutcome.DENIED,
-        reason_code="aggregate_unavailable", policy_version=None,
+        reason_code=reason, policy_version=None,
         reference=None, before_reference=None, after_reference=None,
         coi_result=None)
     if not append_postgres_event(sql, event):
