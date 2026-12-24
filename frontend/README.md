@@ -1,4 +1,4 @@
-Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearance system (09), and development-only previews of the Dashboard (04), Smart Data Import (05), Training Programs & Participants (06), Assessments (07), Advanced Analytics (08) and AI Insights (09). Login, sign-out and the session guard use the M01 session API; no product area reads server data yet. All previews use synthetic data under `/dev/*` and are absent from production builds.
+Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearance system (09), and development-only previews of the Dashboard (04), Smart Data Import (05), Training Programs & Participants (06), Assessments (07), Advanced Analytics (08), AI Insights (09), Skill Passport (10) and Reports (11). Login, sign-out and the session guard use the M01 session API; no product area reads server data yet. All previews use synthetic data under `/dev/*` and are absent from production builds.
 
 ## Prerequisites
 
@@ -23,8 +23,8 @@ Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearan
 
 - Routes: `/login` (product), `/` (foundation shell), and `/dev/login-preview` (development only, stripped from production builds; simulates loading, failure and success).
 - Code: `src/features/login`. The visual reference is the approved glassmorphism handoff; it is converted to React components, not embedded.
-- **Authentication boundary**: `LoginPage` takes an injectable `authenticate` function. The product route uses the M01 session adapter (see "Canonical M01 adapter candidate"). Credentials are read from uncontrolled inputs at submit time and are never stored, logged or turned into a token or session. `LoginPage` itself never navigates; `LoginRoute` opens the requested protected page, or `/app`, once the server session is active.
-- Remember-me and the help link are shown as in the design but inert (disabled) until requirements are confirmed. Only emptiness is validated; identifier format and password rules are undefined.
+- **Authentication boundary**: `LoginPage` takes an injectable `authenticate` function. The product route uses the M01 session adapter (see "Session, sign-in and route guard"). Credentials are read from uncontrolled inputs at submit time and are never stored or logged. `LoginPage` itself never navigates; `LoginRoute` opens the requested protected page, or `/app`, once the server session is active.
+- Remember-me and the help link are shown as in the design but inert (disabled) until requirements are confirmed. The form checks only that the fields are filled; the server checks the format.
 - Chart text alternatives: bar chart and trend line are `role="img"` with localized descriptions; skill rows carry visually hidden before/after text. All figures are labelled synthetic.
 
 ### Design deviations from the handoff (accessibility-driven)
@@ -33,11 +33,11 @@ Phase 02 foundation, Phase 03 Login, a production Light / Dark / System appearan
 - Error color uses the provisional `--color-danger` (`#A4262C`) instead of `#B3261E`.
 - Glass is slightly darker (panel base 52%, cards 68%), the card sheen and top-left gradient highlights are softer, KPI tiles are darker, and small gold figures sit on a dark local pill. The panel kicker uses the derived gold tint `#FBE3B0` (`--color-accent-tint`). Reason: contrast of small text on composited glass.
 - Compact desktop heights: the cohort card sits lower and the stage minimum height is 600-620px so axis labels are never covered; the page scrolls naturally below that.
-- The handoff's simulated success screen is not built into the product (no dashboard or session yet).
+- The handoff's simulated success screen is not built into the product; a successful sign-in opens `/app`.
 
 ## Dashboard & navigation (Phase 04)
 
-**Route (development only):** `/dev/dashboard-preview`. It is registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`, so it and its synthetic fixture are not in production builds (`dist` was checked for `dashboard-preview`, `DEV PREVIEW` and the fixture). There is **no production Dashboard route**: no authentication contract is approved, so a protected page must not be exposed. Login behavior is unchanged and is not connected to the Dashboard.
+**Route (development only):** `/dev/dashboard-preview`. It is registered inside the `import.meta.env.DEV` guard in `src/app/routes.tsx`, so it and its synthetic fixture are not in production builds (`dist` was checked for `dashboard-preview`, `DEV PREVIEW` and the fixture). There is **no production Dashboard route**: the Dashboard reads no server data, so sign-in does not lead to it.
 
 **Shell (`src/components/shell/`)**: `AppShell`, `Sidebar`, `NavigationGroup`, `NavigationItem`, `MobileDrawer`, `TopBar`, `LanguageToggle`, `PageContent`. The sidebar has expanded/collapsed modes (preference stored under `qisha.sidebar.collapsed`), accessible tooltips in the rail, an independently scrolling `<nav>`, and a modal drawer at ≤900px (focus moves in, Tab is trapped, Escape/scrim/close restore focus to the menu button).
 Navigation is grouped Workspace / Intelligence & Analytics / Administration. Only Overview is current; every other entry is an inert `aria-disabled` button labelled "Soon" (spoken as "not available yet"). No destination screens, routes or permissions are invented.
@@ -117,7 +117,7 @@ Five bilingual (AR/EN, RTL/LTR) views in `src/features/assessments/`, built on t
 - **Root cause of the earlier mobile displacement (Skill Results):** visually-hidden text in empty heatmap cells was `position:absolute` with no positioned ancestor inside the scroll container, so it escaped the clip and widened the page. Fixed with `position: relative` on `.hmw` (no global `overflow-x: hidden`). Pagination, chart labels and the compare difference block were also fixed at 320 px.
 - **Numbers:** 53 records = 39 completed + 11 awaiting post + 3 scheduled; 28 enrolments = 14 complete pairs + 11 awaiting post + 3 without pre. Averages are kept unrounded; one display rule (`fmt`: nearest whole point, halves away from zero) is used everywhere. "Change" is the mean of per-pair differences, so displayed 42 → 61 shows +18 (not 19; unrounded 42.29 → 60.57, +18.29). Missing scores are `null`, shown as "—", never 0. Cells/cohorts with a single pair are marked "n=1"; no production suppression threshold is assumed.
 - **Design deviations / assumptions:** pre/post skill bars are stacked as two rows (same colours) for legibility; Arabic count nouns use proper plural forms; the journey chart keeps time left-to-right in RTL (deliberate, `direction: ltr`); tooltip clamping/touch support was added to the shared Training tooltip.
-- **Known limitations:** per-skill synthetic values differ slightly from Phase 06 skill values (per-skill authoritative source to be confirmed with Amal); the adapter is synchronous and synthetic; heatmap cells and cards remain tab stops (carry tooltip text); no real API, auth or ML.
+- **Known limitations:** per-skill synthetic values differ slightly from Phase 06 skill values (the authoritative per-skill source is not confirmed); the adapter is synchronous and synthetic; heatmap cells and cards remain tab stops (carry tooltip text); no real API, auth or ML.
 
 ## Phase 08 — Advanced Analytics (development preview)
 
@@ -132,14 +132,12 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 - **Number display (hybrid policy):** summary KPI cards, program cards and high-level chart labels show whole numbers (`fmt`, as in Phase 07: nearest whole, halves away from zero). Detailed tables, table alternatives, tooltips and chart accessible names show one decimal (`fmt1`/`signed1` in `metrics.ts`). Every calculation keeps full precision; rounding happens only at display, and differences (for example the cohort "vs program" column) are computed from the unrounded values. Apparent discrepancies are expected and explained: the overall change is +18 in the KPI card and +18.3 in tables; PRG-05 is +21 in a card and +20.5 in a table (20.5 rounds half away from zero); cohort C is +17 vs program +15 in whole-number labels but its "vs program" is +1.2 (16.5 − 15.3), not +2. The `n/a` and sample-size (`n=`) labels are localized.
 - **Skill level** in Skill gaps is the mean of all scored records for the chosen basis (pre or post), as in the package, so pre and post may rest on different n (shown). Phase 07's skill delta uses pairs only; the two screens answer different questions and label their n.
-- **Small samples:** `MIN_PAIRS = 3` and the reference level 70 (slider 60–85) are illustrative design values from the package; they flag, never hide. They need confirmation with the backend/product owner before production.
+- **Small samples:** `MIN_PAIRS = 3` and the reference level 70 (slider 60–85) are illustrative design values from the package; they flag, never hide. They must be confirmed before production.
 - **Trends** count scored records (25 pre + 14 post = 39); three scheduled pre-assessments have no date or score and are not counted.
 - **Export** is shown locked: no export contract exists.
 - **Not tested:** real devices, Safari/WebKit, or a screen reader. Checks were automated tests plus headless-Chrome audits at 320–1440 px in English and Arabic.
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
-
-**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phase 11 (Reports) is described below; Phase 12 (Governance) exists only as a design handoff package.
 
 ### Global appearance (Light / Dark / System) — ships in production
 
@@ -167,11 +165,11 @@ React/CSS-Modules/i18next re-implementation (the ZIP is a design reference only)
 
 ### Verification and limits
 
-See the final report of this phase for test counts, build/isolation results and independent-review findings. Responsive checks were done with Chromium emulation (320–1440 px, AR/EN, Light/Dark, no horizontal overflow); **no real devices, iOS Safari or screen readers were used**. Contrast was computed numerically for key token pairs; full WCAG conformance is not claimed.
+Responsive checks were done with Chromium emulation (320–1440 px, AR/EN, Light/Dark, no horizontal overflow); **no real devices, iOS Safari or screen readers were used**. Contrast was computed numerically for key token pairs; full WCAG conformance is not claimed.
 
-### Phase 09 closure (after `8db4e69`)
+### Phase 09 closure
 
-- **Gold outline:** `--color-pre-outline` is `#946200` in Light (approved by the owner, subject to contrast). Measured: 5.24:1 on the white surface, 3.22:1 on the gold fill, 4.17:1 on the gold tint, 3.52:1 on the support blue, all at least 3:1 for non-text graphics. Dark stays `transparent`. Brand gold `#f5c36a`, the logo and the post navy are unchanged. Pinned by `src/styles/tokens.contrast.test.ts`.
+- **Gold outline:** `--color-pre-outline` is `#946200` in Light. Measured: 5.24:1 on the white surface, 3.22:1 on the gold fill, 4.17:1 on the gold tint, 3.52:1 on the support blue, all at least 3:1 for non-text graphics. Dark stays `transparent`. Brand gold `#f5c36a`, the logo and the post navy are unchanged. Pinned by `src/styles/tokens.contrast.test.ts`.
 - **Shared UI:** the icon set moved to `src/components/icons/TIcon.tsx` and `useLang` to `src/i18n/useLang.ts` (the Training module re-exports both). AI Insights now reaches into other features' UI/CSS only through `src/features/ai-insights/shared.ts`, enforced by a test. Training's `StateBox`, `Skeleton` and `Hero` and the Analytics / Assessments CSS modules are still where they were: a full move to `components/ui` is not done.
 - **Tokens:** `--color-focus` is an alias of `--color-focus-ring`; in Dark, `--color-ok`, `--color-ok-bg`, `--color-er-bg` and `--color-wn-bg` are aliases of the success / danger / warning tokens (identical values). The remaining overlaps (`ok`/`success`, `er`/`danger`, `wn`/`warning` in Light and `er`/`danger` text in Dark) have slightly different values, so merging them would change colours and is left for a design decision.
 - **Tests:** the boot-script test now runs the inline `index.html` script and the module script through 8 stored values x 4 media situations and compares the results (the old whitespace comparison did not detect a changed operator grouping). AI Insights has per-view, per-language state coverage, threshold boundary tests and an import-boundary test.
@@ -182,23 +180,21 @@ See the final report of this phase for test counts, build/isolation results and 
 
 ### Outstanding dependencies (not part of the frontend)
 
-Prediction target, model/NLP specification and validation, explanation method, institution data schema, review/audit persistence contract, governance approval, authentication contract.
+Prediction target, model/NLP specification and validation, explanation method, institution data schema, review/audit persistence contract, governance approval.
 
 ## Phase 10 — Skill Passport (development preview)
 
-**Status: committed and pushed (`cf47bba`, closure corrections `c63c239`, responsive navigation-tab fix `f3d4c66`) on PR #14, which remains a Draft.** The navigation fix lets the section tabs wrap/scroll with edge fades instead of clipping at narrow widths; Reports (Phase 11) reuses the same tab pattern.
+The section tabs wrap or scroll with edge fades instead of clipping at narrow widths; Reports (Phase 11) reuses the same tab pattern.
 
 - Routes (DEV-guarded): `/dev/skill-passport-preview`, `/:participantRef`, `/:participantRef/profile`, `/:participantRef/evidence`, `/:participantRef/preview`. Code: `src/features/skill-passport/`.
 - Views: Overview, Individual Passport, Skill Profile & Progress, Evidence & History, Document Preview. Preview states: ready, loading, empty, error, no results, plus missing-data (P-1022), insufficient-evidence (P-1001) and partial-history (P-1009) participants.
-- Evidence rules (`model.ts`) are **approved for this development preview only, not a production assessment policy**: only recorded assessments (done with a score) fill or compete for a pre/post slot; scheduled, awaiting and unscored records stay in the history without blocking it; several recorded candidates stay unresolved (no latest or highest attempt is picked); a missing score is never zero and a real zero is evidence; pre and post pair only within the same participant, program and cohort; duplicated or unmatched records are reported on screen.
+- Evidence rules (`model.ts`) apply to **this development preview only and are not a production assessment policy**: only recorded assessments (done with a score) fill or compete for a pre/post slot; scheduled, awaiting and unscored records stay in the history without blocking it; several recorded candidates stay unresolved (no latest or highest attempt is picked); a missing score is never zero and a real zero is evidence; pre and post pair only within the same participant, program and cohort; duplicated or unmatched records are reported on screen.
 - Program filters are keyed by program **and** cohort, so two cohorts of one program never merge. Test-only regression data: `fixtures/twoCohorts.ts`.
 - No ranking, levels, readiness, predictions, certificates, verification codes, sharing or export. PDF export is a disabled placeholder.
 - Data is the shared synthetic dataset; `fixtures/expectedMetrics.json` is used by tests only. UI strings of the `skillPassport` namespace are in the shared locale JSON, so strings (not data or routes) ship in the production bundle, like earlier dev-only modules.
 - Verified with automated tests and Chromium emulation. No real devices, Safari or screen readers; no WCAG conformance claim.
 
 ## Phase 11 — Reports (development preview)
-
-**Status: implemented locally, not committed, not pushed. Awaiting approval.**
 
 - Routes (DEV-guarded, absent from production builds): `/dev/reports-preview` (Overview), `/configure`, `/training`, `/skills`, `/institution`, `/document`. Code: `src/features/reports/`. The nav item `reports` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
 - Screens: Overview (summary, seven provisional categories, illustrative sample entries with search/type/status/period filters in the URL, cards or table), Configure (type, program, cohort, period, language, title, participant detail, sections, validation that blocks the preview with a stated reason, coverage and missing-data warnings), Training and assessment, Skills and participants, Institutional (all three render the selected sections), and a paper-style A4 Document preview (Fit Width and manual zoom 30–150%, page navigation, section jump, always-light paper).
@@ -209,15 +205,15 @@ Prediction target, model/NLP specification and validation, explanation method, i
 - Defaults: aggregate reporting; pseudonymous references (`P-####`) only on request; named participants are unavailable. AI Insights Summary stays unavailable until approved ML/NLP contracts exist. Report language is independent of the interface language.
 - Not implemented by design: real PDF export or printing, backend generation, persistence, authorization, sharing, certificates, verification codes, QR. Nothing is generated or downloaded.
 - Data is the shared synthetic dataset; the sample entries in `fixtures/samples.ts` are labelled illustrative. Strings of the `reports` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
-- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend contracts, export requirements, authorization and known limitations are documented in the Phase 11 review package (`PHASE11_*.md`), as `docs/` is local-only by repository policy.
+- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim.
 
+## Session, sign-in and route guard
 
-## Canonical M01 adapter candidate
+Code: `src/features/login` (`sessionTransport.ts`, forms, `LoginRoute.tsx`) and `src/app/RequireSession.tsx`. Tests use stubbed responses; the flow has not been run against a live server.
 
-The isolated login adapter uses the existing same-origin M01 CSRF and cookie-session endpoints. Product sign-in verifies `GET /api/v1/session` is active before invoking success. A server `mfa_pending` response displays a localized pending-verification status, clears the submitted password, and never invokes success. Session tokens, credentials and role authority are not persisted in browser storage. The transport also supports logout with a fresh current-session CSRF token.
-
-MFA completion remains incomplete: the current server response supplies neither an approved factor selection nor a WebAuthn challenge, while its verification endpoint requires a configured `factor_type` and assertion. The frontend does not infer this institutional configuration and tells the user that the step is not supported here. Full sign-in acceptance remains pending; development previews and the contributor draft remain unchanged.
-
-Failures are reported by cause: refused details (400 or 401 on sign-in), rate limit (429), service or network failure (5xx), and any other reply. When the server sends `Retry-After` in seconds, the form shows the delay and blocks sign-in until it has passed.
-
-`RequireSession` guards protected routes. It asks `GET /api/v1/session` on every visit and renders nothing protected until the server reports an active session; without one it opens `/login`, and if the check fails it stays closed and offers a retry. `/app` is the only protected route: a landing page with sign-out, stating that no product areas are connected. `/` and `/login` are public, and the `/dev/*` previews are unguarded because they hold synthetic data and exist only in development builds.
+- **Sign-in** uses the same-origin CSRF and cookie-session endpoints and succeeds only after `GET /api/v1/session` reports `active`. If a session was opened but cannot be confirmed, the page signs it out; if that fails too, or the server never answered, it says that the user may be signed in.
+- **Verification:** when the server answers `mfa_pending`, the page asks for an authenticator-app code and sends it as `factor_type: "totp"`. The pending session's CSRF token is kept in memory only, so a reload means signing in again. Security keys (WebAuthn) are not supported here: the server supplies no challenge. The server does not say which method it expects, so a refused code and an unsupported method look the same.
+- **Failures** are reported by cause: refused details (400 or 401), rate limit (429), service or network failure, unconfirmed sign-in, and any other reply. Each request is limited to 15 seconds. A `Retry-After` in seconds is shown and blocks another attempt until it has passed; the date form is ignored.
+- **Guard:** `RequireSession` asks the server on every visit and shows nothing protected until the session is active. Without a session it opens `/login` and returns to the requested page afterwards, on this origin only. If the check fails it stays closed and offers a retry. Authorization of each request stays on the server.
+- **Routes:** `/app` is the only protected route: a landing page with sign-out that says no product areas are connected. `/` and `/login` are public. The `/dev/*` previews are unguarded because they hold synthetic data and exist only in development builds.
+- Session tokens, credentials and roles are never written to browser storage.
