@@ -442,3 +442,157 @@ class StorageTests(unittest.TestCase):
             "SELECT status FROM measurement.observation"), ["missing_incomplete"])
         self.assertEqual(self.db.rows(pg.ADMIN,
             'SELECT state FROM "import".quarantine_case'), ["open"])
+
+    HEADERS = ("raw_score", "assessment_timestamp", "trainee_pseudo_id", "occasion", "result_status",
+               "instrument_code", "instrument_version", "attempt_seq")
+
+    def score_batch(self, key="scores"):
+        """Stage a mixed T-08 file whose header order differs from the template."""
+        from json import dumps
+        from qisha.modules.m05.import_gate import template_content_sha256
+        types = {"trainee_pseudo_id": "pseudo_id", "raw_score": "decimal", "attempt_seq": "integer",
+                 "assessment_timestamp": "iso8601_datetime"}
+        template = dict(self.template, id=str(uuid4()), max_columns=12, max_bytes=4096, fields={
+            name: {"classification": "required", "type": types.get(name, "code")}
+            for name in sorted(self.HEADERS)} | {
+            "item_code": {"classification": "optional", "type": "code"},
+            "withheld": {"classification": "prohibited"}})
+        self.db.rows(pg.ADMIN, f"""
+            INSERT INTO defs.import_template_version VALUES ('{pg.TENANT_A}', '{template["id"]}',
+                'T-08', '{dumps(template)}', '{template_content_sha256(template)}', 'approved')
+        """)
+        destination = {"scope": self.scope, "target": "t", "validation": {
+            "eligible": {f"SYN-L2-90{n}": f"m{n}" for n in range(5)}, "instrument": ["t", "v1"],
+            "occurrences": {"pre": "o1", "post": "o2"}, "items": [], "assessors": [],
+            "bounds": [0, 10], "separator": "."}}
+        batch = self.store.create(self.scope, template["id"], key, destination=destination)
+        when = "2030-01-01T10:00:00Z"
+        rows = [("7", when, "SYN-L2-900", "post"), ("99", when, "SYN-L2-901", "post"),
+                ("", when, "SYN-L2-902", "post"), ("7", when, "SYN-L2-900", "post"),
+                ("5", when, "SYN-L2-903", "post"), ("6", when, "SYN-L2-903", "post"),
+                ("5", when, "SYN-L2-777", "post"), None, ("5", when[:-1], "SYN-L2-904", "pre")]
+        body = "\n".join([",".join(self.HEADERS)] + [
+            ",".join(row + ("submitted", "t", "v1", "1")) if row else "" for row in rows]) + "\n\n"
+        return batch, self.upload(batch, body.encode())
+
+    def validate_scores(self, job):
+        import psycopg
+        from qisha.modules.m05.composition import make_validate_rows
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+        from qisha.modules.m15.numbers import parse_number
+        proof = str(uuid4())
+        self.db.rows(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                               f"sha256(convert_to('{proof}', 'UTF8')))")
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.WORKER, autocommit=True) as db:
+            return perform(db, proof, job, lambda *args: True, make_validate_rows(parse_number),
+                           ingest_committed, self.audit)
+
+    def test_diagnostics_locate_every_row_and_reconcile(self):
+        batch, response = self.score_batch()
+        self.assertEqual(response["status"], 201)
+        self.assertEqual(self.db.rows(pg.ADMIN,
+            'SELECT array_to_string(header_order, \',\') FROM "import".import_batch'),
+            [",".join(self.HEADERS)])
+        counts = self.validate_scores(self.command(batch, "validate", 2))
+        expected = [
+            (2, 1, "raw_score", "EX-INVALID-RANGE", "rejected"),
+            (3, 1, "raw_score", "EX-MISSING-POST", "missing_incomplete"),
+            (4, None, None, "EX-DUP-IDENTICAL", "duplicate_collapsed"),
+            (5, None, None, "EX-CONFLICT-QUARANTINE", "quarantined_conflict"),
+            (6, None, None, "EX-CONFLICT-QUARANTINE", "quarantined_conflict"),
+            (7, 3, "trainee_pseudo_id", "EX-NOT-ELIGIBLE", "rejected"),
+            (8, None, None, "IMP-ROW-EMPTY", "rejected"),
+            (9, 2, "assessment_timestamp", "IMP-ROW-DATE-AMBIGUOUS", "rejected"),
+        ]
+        fields = ("row_locator", "column_position", "permitted_header", "reason_code", "fate")
+        expected = [dict(zip(fields, row), severity="error") for row in expected]
+        self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), expected)
+        summary = self.store.read(self.scope, batch)
+        self.assertEqual(summary["rows"], {"read": 10, "materialized": 9, "staged": 9})
+        self.assertEqual(sum(summary["fate_counts"].values()), summary["rows"]["staged"])
+        self.assertEqual(len(expected) + counts["accepted"], summary["rows"]["staged"])
+        for fate, count in counts.items():
+            if fate != "accepted":
+                self.assertEqual(sum(row["fate"] == fate for row in expected), count, fate)
+        evidence = "".join(self.db.rows(pg.ADMIN,
+            'SELECT to_jsonb(d) - \'tenant_id\' - \'batch_id\' FROM "import".row_diagnostic d')
+            + self.db.rows(pg.ADMIN, "SELECT to_jsonb(e) FROM audit.audit_event e"))
+        for value in ("SYN-L2", "2030-01-01", '"99"'):
+            self.assertNotIn(value, evidence)
+        self.assertEqual(self.db.rows(pg.APP, "BEGIN;" + self.db.bind(pg.TENANT_B)
+            + 'SELECT count(*) FROM "import".row_diagnostic; COMMIT;'), ["0"])
+
+        self.validate_scores(self.command(batch, "commit", 4, counts, "commit"))
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["committed"])
+        self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), expected)
+
+    def refused(self, user, sql, state):
+        import psycopg
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=user, autocommit=True) as db:
+            with self.assertRaises(psycopg.Error) as error, db.transaction():
+                if user == pg.APP:
+                    self.authority(db, self.scope, "upload")
+                db.execute(sql)
+            self.assertEqual(error.exception.sqlstate, state, sql)
+
+    def test_header_order_is_permitted_and_fixed_at_staging(self):
+        batch = self.create()
+        stage = ('UPDATE "import".import_batch SET state=\'staged\', version=2, rows_read=0, '
+                 "trailing_blanks=0, source_sha256=repeat('a',64), header_order=%s WHERE id='" + batch + "'")
+        for order in ("NULL", "'{}'", "'{pseudo_id,pseudo_id}'", "'{pseudo_id,email}'",
+                      "'{pseudo_id,NULL}'", "'{{pseudo_id}}'"):
+            with self.subTest(order=order):
+                self.refused(pg.APP, stage % order, "23514")
+        self.assertEqual(self.upload(batch, b"pseudo_id\nSYN-L2-913\n")["status"], 201)
+        self.refused(pg.APP, 'UPDATE "import".import_batch SET state=\'discarded\', version=3, '
+                             f"header_order=NULL WHERE id='{batch}'", "42501")
+        scores, _ = self.score_batch()
+        self.assertEqual(self.db.rows(pg.ADMIN, f"""
+            SELECT header_order[3] FROM "import".import_batch WHERE id='{scores}'
+        """), ["trainee_pseudo_id"])
+
+    def test_diagnostic_rows_cannot_misstate_a_column(self):
+        batch, _ = self.score_batch()
+        insert = ('INSERT INTO "import".row_diagnostic (tenant_id,batch_id,row_locator,reason_code,'
+                  f"fate,column_position,permitted_header) VALUES ('{pg.TENANT_A}','{batch}',1,"
+                  "'EX-INVALID-RANGE',%s)")
+        for values in ("'rejected',2,'raw_score'", "'rejected',NULL,'raw_score'",
+                       "'rejected',1,NULL", "'rejected',1,'SYN-L2-900'",
+                       "'rejected',NULL,'item_code'", "'corrected',1,'raw_score'"):
+            with self.subTest(values=values):
+                self.refused(pg.ADMIN, insert % values, "23514")
+        self.refused(pg.ADMIN, insert % "NULL,1,'raw_score'", "23502")
+        self.refused(pg.APP, insert % "'rejected',1,'raw_score'", "42501")
+
+    def test_migration_upgrades_populated_diagnostics(self):
+        import psycopg
+        from pathlib import Path
+        batch, counts = self.validated()
+        migration = Path(__file__).parents[1] / "infra/local/049_m05_import_diagnostics.sql"
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.ADMIN, autocommit=True) as db, db.transaction():
+            db.execute("""
+                DROP TRIGGER batch_header_order ON "import".import_batch;
+                DROP TRIGGER diagnostic_column ON "import".row_diagnostic;
+                DROP FUNCTION "import".guard_header_order(), "import".guard_diagnostic_column();
+                ALTER TABLE "import".import_batch DROP COLUMN header_order;
+                ALTER TABLE "import".row_diagnostic DROP COLUMN fate, DROP COLUMN column_position,
+                    DROP COLUMN permitted_header;
+            """)
+            db.execute(migration.read_text(encoding="utf-8"))
+            self.assertEqual(db.execute("SELECT current_user::text").fetchone()[0], pg.ADMIN)
+        # The order of a file staged before the upgrade is unknown, never guessed.
+        self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), [dict(
+            row_locator=2, column_position=None, permitted_header=None,
+            reason_code="EX-DUP-IDENTICAL", fate="duplicate_collapsed", severity="error")])
+        self.work(self.command(batch, "commit", 4, counts, "commit"))
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["committed"])
+
+    def test_unavailable_diagnostics_are_denied_and_audited(self):
+        with self.assertRaises(PermissionError):
+            self.store.read(self.scope, str(uuid4()), "diagnostics")
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
+                                     "WHERE event_type='import.denied' AND outcome='denied'"), ["1"])

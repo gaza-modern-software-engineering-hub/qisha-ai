@@ -266,8 +266,10 @@ class Store:
                                      for i, row in enumerate(data["rows"], 1)])
                 changed = db.execute("""
                     UPDATE "import".import_batch SET state='staged', version=version+1,
-                    source_sha256=%s, rows_read=%s, trailing_blanks=%s WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
-                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"], tenant, batch))
+                    source_sha256=%s, rows_read=%s, trailing_blanks=%s, header_order=%s
+                    WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
+                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"],
+                      list(data["header_order"]), tenant, batch))
                 if changed.rowcount != 1:
                     raise Conflict
                 return True
@@ -404,7 +406,7 @@ class Store:
                 AND b.creator=%s AND (%s::uuid IS NULL OR b.id=%s) ORDER BY b.id
             """, (tenant, scope["program_id"], scope["cohort_id"], actor, batch, batch)).fetchall()
             if batch and not rows:
-                raise PermissionError
+                raise _Denied((tenant, actor), action)
             data = []
             for uid, state, version, template, code, source, validation, rejection, ref, n, blanks, job in rows:
                 item = dict(id=uid, state=_public_state(state), version=version, template_version_id=template,
@@ -421,22 +423,29 @@ class Store:
                         if validation and state in ("validated", "commit_pending", "committed", "commit_failed"):
                             item["fate_counts"] = dict(validation["result"]["counts"])
                 elif view != "summary":
-                    raise PermissionError
+                    raise _Denied((tenant, actor), action)
                 data.append(item)
             if view != "summary":
                 data = []
                 if state not in ("discarded", "expired", "rejected", "validating", "validation_failed") and validation:
+                    if view == "diagnostics":
+                        data = [dict(row_locator=locator, column_position=position, permitted_header=header,
+                                     reason_code=reason, fate=fate, severity="error")
+                                for locator, position, header, reason, fate in db.execute("""
+                            SELECT row_locator,column_position,permitted_header,reason_code,fate
+                            FROM "import".row_diagnostic
+                            WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
+                        """, (tenant, batch))]
+                        self._check(db, scope, action, (tenant, actor))
+                        return data
                     fates = validation["result"]["fates"]
                     for rid, locator, cells in db.execute("""
                         SELECT id::text,row_locator,cells FROM "import".source_record
                         WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
                     """, (tenant, batch)):
                         fate = fates[locator-1]
-                        if view == "records" and fate != "duplicate_collapsed":
+                        if fate != "duplicate_collapsed":
                             data.append(dict(id=rid, row_locator=locator, permitted_cells=cells, status=fate))
-                        if view == "diagnostics" and fate != "accepted":
-                            reason = validation["reasons"][locator-1]
-                            data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
 
