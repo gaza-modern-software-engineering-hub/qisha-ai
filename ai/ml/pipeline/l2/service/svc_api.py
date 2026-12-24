@@ -182,7 +182,8 @@ def create_app(settings=None, pool_size=8):
                 with unit.session(who.tenant, atomic=atomic):
                     ctx = unit.context(who.tenant, who.subject, who.roles)
                     known = True
-                    unit._auth(ctx, tenant_id)
+                    with unit._ungated() if audit_as in ("deleteLearnerData", "revokeData") else contextlib.nullcontext():  # these bring a restored database up to date
+                        unit._auth(ctx, tenant_id)
                     return fn(unit, ctx)
             except (bs.Refused, bs.Denied) as err:
                 outcome = type(err).__name__ + ":" + str(err)

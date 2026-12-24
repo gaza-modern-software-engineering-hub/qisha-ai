@@ -111,6 +111,25 @@ class Restore(kit.Base):
         self.assertEqual(svc_restore.reconcile(self.env.settings)["applied"]["deletion"], 1)
         self.assertEqual(self.count("canonical_records", "T-A"), 0)
 
+    def test_a_deletion_that_failed_to_commit_can_be_retried_through_the_api(self):
+        original = svc_platform.ServicePlatform._record
+
+        def recorded_then_lost(unit, entry):
+            original(unit, entry)
+            raise RuntimeError("simulated_failure_before_commit")
+
+        with mock.patch.object(svc_platform.ServicePlatform, "_record", recorded_then_lost):
+            try:
+                delete(self.env, self.client, "T-A", "J5")
+            except RuntimeError:
+                pass
+        self.assertGreater(self.count("canonical_records", "T-A"), 0)
+        self.assertEqual(self.datasets(self.a).status_code, 503)  # a deletion was asked for and is not done
+        r = delete(self.env, self.client, "T-A", "J5")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.count("canonical_records", "T-A"), 0)
+        self.assertNotEqual(self.datasets(self.a).status_code, 503)
+
     def test_a_missing_or_altered_ledger_stops_serving(self):
         self.assertEqual(delete(self.env, self.client, "T-A", "J4").status_code, 200)
         with open(self.ledger, encoding="utf-8") as f:
