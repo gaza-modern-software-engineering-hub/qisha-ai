@@ -13,17 +13,22 @@ from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 from .engine import compute
 from .engine_v1 import compute as compute_v1
 from .engine_v2 import compute as compute_v2
+from .engine_weighted import compute as compute_weighted
 from .projection import project_metrics
 
 _INPUTS = {
     "eligible", "observations", "target", "bounds", "applicability",
     "universal_applicability", "policy_approved_at", "compatibility", "raw_unit",
+    "skill_map",
 }
 _BINDINGS = {"source", "scope", "versions"}
 # A semantic engine change requires a new version and a retained handler to replay this one.
 _ENGINE_VERSION = "S1-BL-026/3"
+# Selected explicitly by a snapshot that carries the approved weighted skill map.
+_WEIGHTED_ENGINE_VERSION = "S1-BL-026/4"
 _ENGINE_HANDLERS = {
     "S1-BL-026/1": compute_v1, "S1-BL-026/2": compute_v2, _ENGINE_VERSION: compute,
+    _WEIGHTED_ENGINE_VERSION: compute_weighted,
 }
 # Raw-unit sources started with version two; stored runs keep that version.
 _RAW_SOURCE_ENGINES = {"S1-BL-026/2", _ENGINE_VERSION}
@@ -116,6 +121,10 @@ def _manifest(snapshot):
     if set(versions) != expected_keys:
         raise ValueError("version_set_required")
     definitions = versions["definitions"]
+    weighted = snapshot.get("engine_version") == _WEIGHTED_ENGINE_VERSION
+    if (weighted != ("skill_map" in snapshot)
+            or weighted and set(snapshot) & {"bounds", "raw_unit", "compatibility"}):
+        raise ValueError("invalid_skill_map_contract")
     if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) not in _RAW_SOURCE_ENGINES
             or snapshot.get("bounds") is not None or snapshot.get("target") is not None
             or not _identifier(snapshot.get("raw_unit"))
@@ -132,6 +141,9 @@ def _manifest(snapshot):
             or not _reference(versions["instrument"])
             or definitions.get("instruments") != versions["instrument"]):
         raise ValueError("invalid_version_reference")
+    if weighted and (type(snapshot["skill_map"]) is not str or "skill-maps" not in definitions
+                     or _digest(snapshot["skill_map"]) != definitions["skill-maps"]["sha256"]):
+        raise ValueError("approved_definition_mismatch")
     eligible, observations = snapshot["eligible"], snapshot["observations"]
     if (type(eligible) not in (list, tuple) or any(not _identifier(member) for member in eligible)
             or type(observations) not in (list, tuple)
