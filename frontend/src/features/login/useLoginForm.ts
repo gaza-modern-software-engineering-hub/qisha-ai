@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState, type FormEvent } from 'react';
 import type { Authenticator, PendingVerification } from './types';
-import { useAttempt } from './useAttempt';
+import { signOutQuietly, useAttempt } from './useAttempt';
 
 type FieldName = 'identifier' | 'password';
 
@@ -10,12 +10,13 @@ type FieldName = 'identifier' | 'password';
  */
 export function useLoginForm(
   authenticate: Authenticator,
+  onUnconfirmed: () => void,
   onSuccess?: () => void,
   onPending?: (pending: PendingVerification) => void,
 ) {
   const identifierRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
-  const { status, failure, waiting, blocked, run, reset } = useAttempt();
+  const { status, failure, waiting, blocked, run, reset } = useAttempt(onUnconfirmed);
   const [mfaPending, setMfaPending] = useState(false);
   const [invalid, setInvalid] = useState<Record<FieldName, boolean>>({ identifier: false, password: false });
   // Which invalid field (if any) must be announced by the live region. The first invalid field is
@@ -43,10 +44,9 @@ export function useLoginForm(
         (next.identifier ? identifierRef : passwordRef).current?.focus();
         return;
       }
-      void run(
-        () => authenticate({ identifier, password }),
-        (result) => {
-          if (!result) {
+      void run(() => authenticate({ identifier, password }), {
+        done: (result) => {
+          if (!result || (result !== 'mfa_pending' && 'signOut' in result)) {
             onSuccess?.();
             return;
           }
@@ -54,7 +54,10 @@ export function useLoginForm(
           if (result === 'mfa_pending') setMfaPending(true);
           else onPending?.(result);
         },
-      );
+        late: (result) => {
+          if (result && result !== 'mfa_pending' && 'signOut' in result) signOutQuietly(result);
+        },
+      });
     },
     [authenticate, onSuccess, onPending, blocked, run, reset],
   );

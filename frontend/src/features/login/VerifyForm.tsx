@@ -4,25 +4,31 @@ import { FailureAlert, RetryNotice, SubmitButton } from './FormParts';
 import { AlertIcon, LockIcon } from './icons';
 import styles from './LoginForm.module.css';
 import type { PendingVerification } from './types';
-import { useAttempt } from './useAttempt';
+import { signOutQuietly, useAttempt } from './useAttempt';
 
-/** Removes spaces and converts Arabic-Indic and Persian digits, which some keyboards produce. */
+/**
+ * Removes spaces, hyphens and invisible formatting such as bidirectional marks, which pasted codes
+ * can carry, and converts Arabic-Indic and Persian digits.
+ */
 const normalizeCode = (value: string) =>
-  value.replace(/\s/g, '').replace(/[٠-٩۰-۹]/g, (digit) => String(digit.charCodeAt(0) & 0xf));
+  value
+    .replace(/[\s\p{Pd}\p{Cf}\u2212]/gu, '')
+    .replace(/[٠-٩۰-۹]/g, (digit) => String(digit.charCodeAt(0) & 0xf));
 
 export interface VerifyFormProps {
   pending: PendingVerification;
   onSuccess?: () => void;
+  onUnconfirmed: () => void;
   onRestart: () => void;
 }
 
 /** Second step for a pending sign-in: a code from an authenticator app. */
-export function VerifyForm({ pending, onSuccess, onRestart }: VerifyFormProps) {
+export function VerifyForm({ pending, onSuccess, onUnconfirmed, onRestart }: VerifyFormProps) {
   const { t } = useTranslation();
   const uid = useId();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [invalid, setInvalid] = useState(false);
-  const { status, failure, waiting, blocked, run, reset } = useAttempt();
+  const [invalid, setInvalid] = useState<false | 'format' | 'refused'>(false);
+  const { status, failure, waiting, blocked, run, reset } = useAttempt(onUnconfirmed);
   const busy = status === 'submitting';
 
   useEffect(() => inputRef.current?.focus(), []);
@@ -32,21 +38,24 @@ export function VerifyForm({ pending, onSuccess, onRestart }: VerifyFormProps) {
     if (blocked()) return;
     const code = normalizeCode(inputRef.current?.value ?? '');
     const bad = !/^\d+$/.test(code);
-    setInvalid(bad);
+    setInvalid(bad && 'format');
     if (bad) {
       reset();
       inputRef.current?.focus();
       return;
     }
-    void run(
-      () => pending.verify(code),
-      () => onSuccess?.(),
-      () => {
+    void run(() => pending.verify(code), {
+      done: () => onSuccess?.(),
+      late: (session) => {
+        if (session) signOutQuietly(session);
+      },
+      failed: (reason) => {
+        if (!reason || reason.kind === 'credentials') setInvalid('refused');
         if (!inputRef.current) return;
         inputRef.current.value = '';
         inputRef.current.focus();
       },
-    );
+    });
   }
 
   return (
@@ -55,7 +64,9 @@ export function VerifyForm({ pending, onSuccess, onRestart }: VerifyFormProps) {
         <p>{t('login.mfaPending')}</p>
         <p>{t('login.codeHelp')}</p>
       </div>
-      {status === 'failed' && <FailureAlert failure={failure} refusedText={t('login.codeRefused')} />}
+      {status === 'failed' && (
+        <FailureAlert id={`${uid}-alert`} failure={failure} refusedText={t('login.codeRefused')} />
+      )}
       {status === 'retry_ready' && <RetryNotice />}
       <div className={styles.field}>
         <label htmlFor={`${uid}-code`}>{t('login.codeLabel')}</label>
@@ -69,12 +80,18 @@ export function VerifyForm({ pending, onSuccess, onRestart }: VerifyFormProps) {
             inputMode="numeric"
             autoComplete="one-time-code"
             required
-            aria-invalid={invalid || undefined}
-            aria-describedby={`${invalid ? `${uid}-error ` : ''}${uid}-help`}
+            aria-invalid={invalid !== false || undefined}
+            aria-describedby={[
+              invalid === 'format' && `${uid}-error`,
+              invalid === 'refused' && `${uid}-alert`,
+              `${uid}-help`,
+            ]
+              .filter(Boolean)
+              .join(' ')}
             onInput={() => setInvalid(false)}
           />
         </div>
-        {invalid && (
+        {invalid === 'format' && (
           <div id={`${uid}-error`} className={styles.message}>
             <AlertIcon />
             <span>{t('login.codeRequired')}</span>

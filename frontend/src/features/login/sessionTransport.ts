@@ -32,6 +32,9 @@ function failure(response: Pick<Response, 'status' | 'headers'>): SessionTranspo
 const isUnauthenticated = (error: unknown) =>
   error instanceof SessionTransportError && error.kind === 'unauthenticated';
 
+const isUnconfirmed = (error: unknown) =>
+  error instanceof SessionTransportError && error.kind === 'unconfirmed';
+
 /** The server localizes JSON replies from this header, so it follows the interface, not the browser. */
 const jsonHeaders = () => ({
   Accept: 'application/json',
@@ -108,17 +111,20 @@ export function createSessionTransport(request: typeof fetch = fetch) {
   const revoke = (csrf: string) =>
     send('/api/v1/session/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
 
+  /** Ends the session that `csrf` belongs to. The server refuses the token for any other session. */
+  async function endSession(csrf: string): Promise<void> {
+    const reply = await revoke(csrf);
+    if (reply.status !== 204 && reply.status !== 401) throw failure(reply);
+  }
+
   /** Ends a session this page opened but cannot use; returns the failure to report. */
   async function abandon(csrf: string | undefined, cause: unknown): Promise<unknown> {
     if (isUnauthenticated(cause)) return cause; // the server already reports no session
-    if (csrf !== undefined) {
-      const status = await revoke(csrf).then(
-        (reply) => reply.status,
-        () => undefined,
-      );
-      if (status === 204 || status === 401) return cause;
-    }
-    return new SessionTransportError('unconfirmed');
+    if (csrf === undefined || isUnconfirmed(cause)) return new SessionTransportError('unconfirmed');
+    return endSession(csrf).then(
+      () => cause,
+      () => new SessionTransportError('unconfirmed'),
+    );
   }
 
   /** Submits sign-in details and accepts the resulting session only once the server confirms it. */
@@ -147,13 +153,16 @@ export function createSessionTransport(request: typeof fetch = fetch) {
       locale(body);
       const current = await readSession();
       if (current.state !== 'active') throw new SessionTransportError();
-      return { state: 'active', locale: locale(current), csrf_token: token(current) };
+      // Another session, for example from another tab: not this sign-in, and not ours to end.
+      if (token(current) !== opened) throw new SessionTransportError('unconfirmed');
+      return { state: 'active', locale: locale(current), csrf_token: opened };
     } catch (error) {
       throw await abandon(opened, error);
     }
   }
 
   return {
+    endSession,
     /** False means the server reported no active session. Rejects when that cannot be established. */
     async hasCurrentSession(): Promise<boolean> {
       try {
@@ -180,13 +189,14 @@ export function createSessionTransport(request: typeof fetch = fetch) {
       const csrf = token(parse(await send('/api/v1/session/csrf', { headers: jsonHeaders() })));
       return authenticate('/api/v1/session', csrf, { login_handle: identifier, password });
     },
-    /** Completes a pending sign-in with an authenticator-app code and the pending session's token. */
-    async verifyTotp(code: string, csrf: string): Promise<void> {
-      const { state } = await authenticate('/api/v1/session/mfa', csrf, {
+    /** Completes a pending sign-in with an authenticator-app code; resolves to the new session's token. */
+    async verifyTotp(code: string, csrf: string): Promise<string> {
+      const { state, csrf_token } = await authenticate('/api/v1/session/mfa', csrf, {
         factor_type: 'totp',
         assertion: code,
       });
       if (state !== 'active') throw new SessionTransportError();
+      return csrf_token;
     },
   };
 }

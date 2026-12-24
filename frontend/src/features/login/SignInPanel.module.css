@@ -109,6 +109,13 @@
   animation: rise 0.7s 0.3s both;
 }
 
+/* The page-wide focus colour is navy in Light, which disappears on this dark panel. */
+.title:focus-visible {
+  border-radius: 4px;
+  outline: 3px solid var(--color-accent);
+  outline-offset: 4px;
+}
+
 .subtitle {
   margin: 6px 0 0;
   font-size: 14.5px;

@@ -23,9 +23,11 @@ function formatWait(seconds: number, lang: Lang): string {
 }
 
 export function FailureAlert({
+  id,
   failure,
   refusedText,
 }: {
+  id?: string;
   failure: SessionTransportError | null;
   /** Shown when the submitted details were refused, or the cause is unknown. */
   refusedText: string;
@@ -33,7 +35,7 @@ export function FailureAlert({
   const { t } = useTranslation();
   const lang = useLang();
   return (
-    <div className={styles.alert} role="alert">
+    <div id={id} className={styles.alert} role="alert">
       <AlertIcon />
       <span>
         {failure && failure.kind !== 'credentials' ? t(FAILURE_TEXT[failure.kind]) : refusedText}

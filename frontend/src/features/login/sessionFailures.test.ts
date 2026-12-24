@@ -80,6 +80,13 @@ describe('a session opened but not confirmed', () => {
     },
   );
 
+  it('is unconfirmed when the server reports a different session, which is left alone', async () => {
+    const other = reply({ state: 'active', locale: 'en', csrf_token: 'other' });
+    const request = requestOf(csrf(), opened(), other);
+    await expect(signIn(request)).rejects.toMatchObject({ kind: 'unconfirmed' });
+    expect(request).toHaveBeenCalledTimes(3); // no logout
+  });
+
   it('is reported as possibly open when the reply has no token to sign out with', async () => {
     const request = requestOf(csrf(), reply({ state: 'active', locale: 'en' }));
     await expect(signIn(request)).rejects.toMatchObject({ kind: 'unconfirmed' });

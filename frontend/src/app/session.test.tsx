@@ -23,7 +23,13 @@ function renderAt(path: InitialEntry) {
   return router;
 }
 
+/** Focus moves in an effect, which can run after the heading is already in the document. */
+const headingFocused = (options: { name: string; level?: number }) =>
+  waitFor(() => expect(screen.getByRole('heading', options)).toHaveFocus());
+const titled = (title: string) => waitFor(() => expect(document.title).toBe(title));
+
 beforeEach(() => {
+  document.title = '';
   window.localStorage.clear();
   request.mockReset();
   vi.stubGlobal('fetch', request);
@@ -36,11 +42,11 @@ describe('protected routes', () => {
     request.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     renderAt('/app');
     expect(screen.getByRole('status')).toHaveTextContent('Checking your session…');
-    expect(document.title).toBe('QISHA — Checking your session…');
+    await titled('QISHA — Checking your session…');
     expect(screen.queryByText(HOME)).toBeNull();
     answer(active());
-    expect(await screen.findByRole('heading', { name: HOME })).not.toHaveFocus(); // first load
-    expect(document.title).toBe('QISHA — You are signed in');
+    await titled('QISHA — You are signed in'); // set after the focus effect would have run
+    expect(screen.getByRole('heading', { name: HOME })).not.toHaveFocus(); // first load
   });
 
   it.each([
@@ -51,7 +57,7 @@ describe('protected routes', () => {
     const router = renderAt('/app');
     await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
     expect(screen.queryByText(HOME)).toBeNull();
-    expect(await screen.findByRole('heading', { level: 1, name: 'Welcome back' })).toHaveFocus();
+    await headingFocused({ level: 1, name: 'Welcome back' });
   });
 
   it('stay closed when the session cannot be checked, and can be retried', async () => {
@@ -61,7 +67,7 @@ describe('protected routes', () => {
     expect(router.state.location.pathname).toBe('/app');
     expect(screen.queryByText(HOME)).toBeNull();
     expect(screen.getByRole('heading', { level: 1, name: 'Session check failed' })).toBeInTheDocument();
-    expect(document.title).toBe('QISHA — Session check failed');
+    await titled('QISHA — Session check failed');
 
     const retry = screen.getByRole('button', { name: 'Try again' });
     let answer!: (r: Response) => void;
@@ -72,11 +78,11 @@ describe('protected routes', () => {
     expect(request).toHaveBeenCalledTimes(2);
     answer(reply({ code: 'unavailable' }, 503));
     expect(await screen.findByRole('alert')).toBeInTheDocument();
-    expect(retry).toHaveFocus();
+    await waitFor(() => expect(retry).toHaveFocus());
 
     request.mockResolvedValueOnce(active());
     await userEvent.click(retry);
-    expect(await screen.findByRole('heading', { name: HOME })).toHaveFocus();
+    await headingFocused({ name: HOME });
   });
 
   it('check the session again on every visit', async () => {
@@ -105,7 +111,7 @@ describe('sign-in and sign-out', () => {
     const router = renderAt('/app?view=1#part');
     await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
     await signIn('active');
-    expect(await screen.findByRole('heading', { name: HOME })).toHaveFocus();
+    await headingFocused({ name: HOME });
     expect(router.state.location).toMatchObject({ search: '?view=1', hash: '#part' });
   });
 
@@ -123,16 +129,56 @@ describe('sign-in and sign-out', () => {
     expect(router.state.location).toMatchObject({ pathname: '/app', search: '', hash: '' });
   });
 
+  it('returns to the requested page in browsers without URL.canParse', async () => {
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static override canParse = undefined as never;
+      },
+    );
+    request.mockResolvedValueOnce(absent());
+    const router = renderAt('/app?view=1');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
+    await signIn('active');
+    await headingFocused({ name: HOME });
+    expect(router.state.location.search).toBe('?view=1');
+  });
+
+  it('signs out a session that opens after the visitor has left the page', async () => {
+    const router = renderAt('/login');
+    let answer!: (r: Response) => void;
+    request
+      .mockResolvedValueOnce(reply({ csrf_token: 'pre' }))
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+      .mockResolvedValueOnce(active())
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await userEvent.type(await screen.findByLabelText(/^Institutional identifier/), 'INST-1');
+    await userEvent.type(screen.getByLabelText(/^Password/), 'synthetic');
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    await router.navigate('/');
+    await waitFor(() => expect(screen.queryByLabelText(/^Password/)).toBeNull());
+    answer(active());
+    await waitFor(() =>
+      expect(request).toHaveBeenLastCalledWith(
+        '/api/v1/session/logout',
+        expect.objectContaining({ headers: { 'X-CSRF-Token': 'current' } }),
+      ),
+    );
+    expect(router.state.location.pathname).toBe('/');
+  });
+
   it('does not move focus on the first load of the login page', async () => {
     renderAt('/login');
-    expect(await screen.findByRole('heading', { level: 1 })).not.toHaveFocus();
+    await titled('QISHA — Sign in');
+    expect(screen.getByRole('heading', { level: 1 })).not.toHaveFocus();
   });
 
   it('completes a pending sign-in with an authenticator-app code', async () => {
     const router = renderAt('/login');
     await signIn('mfa_pending');
     await userEvent.type(await screen.findByLabelText('Verification code'), '123456{Enter}');
-    expect(await screen.findByRole('heading', { name: HOME })).toHaveFocus();
+    await headingFocused({ name: HOME });
     expect(router.state.location.pathname).toBe('/app');
     expect(request).toHaveBeenCalledWith(
       '/api/v1/session/mfa',
@@ -161,14 +207,14 @@ describe('sign-in and sign-out', () => {
     await userEvent.click(button);
     await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
     expect(request.mock.lastCall?.[0]).toBe('/api/v1/session/logout');
-    expect(await screen.findByRole('heading', { level: 1, name: 'Welcome back' })).toHaveFocus();
+    await headingFocused({ level: 1, name: 'Welcome back' });
   });
 });
 
 it.each([
   ['/', 'QISHA frontend foundation'],
   ['/missing', 'QISHA — Page not found'],
-])('titles the public page %s', (path, title) => {
+])('titles the public page %s', async (path, title) => {
   renderAt(path);
-  expect(document.title).toBe(title);
+  await titled(title);
 });

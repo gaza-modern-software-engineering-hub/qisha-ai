@@ -8,13 +8,21 @@ import { useLoginForm } from './useLoginForm';
 
 export interface LoginFormProps {
   authenticate: Authenticator;
+  /** A session may have been opened without this page being able to verify it. */
+  onUnconfirmed: () => void;
   onSuccess?: () => void;
   onPending?: (pending: PendingVerification) => void;
   /** Moves focus to the first field, for a return from the verification step. */
   focusOnMount?: boolean;
 }
 
-export function LoginForm({ authenticate, onSuccess, onPending, focusOnMount = false }: LoginFormProps) {
+export function LoginForm({
+  authenticate,
+  onUnconfirmed,
+  onSuccess,
+  onPending,
+  focusOnMount = false,
+}: LoginFormProps) {
   const { t } = useTranslation();
   const uid = useId();
   const ids = {
@@ -34,7 +42,7 @@ export function LoginForm({ authenticate, onSuccess, onPending, focusOnMount = f
     waiting,
     onSubmit,
     clearInvalid,
-  } = useLoginForm(authenticate, onSuccess, onPending);
+  } = useLoginForm(authenticate, onUnconfirmed, onSuccess, onPending);
   useEffect(() => {
     if (focusOnMount) identifierRef.current?.focus();
   }, [focusOnMount, identifierRef]);

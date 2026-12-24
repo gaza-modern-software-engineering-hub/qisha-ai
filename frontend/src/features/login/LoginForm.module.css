@@ -243,6 +243,32 @@ html[dir='rtl'] .input {
   color: var(--color-danger);
 }
 
+.notice {
+  margin-block-start: 16px;
+}
+
+.noticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.noticeActions button {
+  min-block-size: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-link);
+  font: 600 13.5px var(--font-body);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.noticeActions button[aria-disabled] {
+  cursor: default;
+  opacity: 0.7;
+}
+
 .row {
   display: flex;
   align-items: center;

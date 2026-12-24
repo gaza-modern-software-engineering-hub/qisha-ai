@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AppearanceMenu } from '../../appearance/AppearanceMenu';
 import type { Locale } from '../../i18n/i18n';
-import { useDocumentTitle } from '../../i18n/useDocumentTitle';
 import { useLocale } from '../../i18n/useLocale';
 import { AnalyticsDeck } from './AnalyticsDeck';
 import { canonicalAuthenticator } from './authenticator';
@@ -36,8 +35,6 @@ export default function LoginPage({
   const [fading, setFading] = useState(false);
 
   usePointerEffects(rootRef, panelRef, !reducedMotion);
-
-  useDocumentTitle(`${t('app.name')} — ${t('login.submit')}`);
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 

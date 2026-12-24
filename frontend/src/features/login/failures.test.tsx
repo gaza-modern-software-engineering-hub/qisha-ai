@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import { createI18n, type Locale } from '../../i18n/i18n';
 import LoginPage from './LoginPage';
@@ -8,7 +8,7 @@ import type { Authenticator, PendingVerification } from './types';
 const CREDENTIALS_TEXT = /Check your details|تحقّق من بياناتك/;
 
 async function submitWith(authenticate: Authenticator, locale: Locale = 'en', onSuccess?: () => void) {
-  const { container } = render(
+  const { container, unmount } = render(
     <I18nextProvider i18n={createI18n(locale)}>
       <LoginPage authenticate={authenticate} onSuccess={onSuccess} />
     </I18nextProvider>,
@@ -19,7 +19,7 @@ async function submitWith(authenticate: Authenticator, locale: Locale = 'en', on
   const form = container.querySelector('form')!;
   const submit = () => act(async () => void fireEvent.submit(form));
   await submit();
-  return { submit, button: container.querySelector('button[type=submit]')! };
+  return { submit, unmount, button: container.querySelector('button[type=submit]')! };
 }
 const failing = (kind: SessionFailure, seconds?: number) =>
   vi.fn(() => Promise.reject<undefined>(new SessionTransportError(kind, seconds)));
@@ -86,6 +86,141 @@ describe('Retry-After', () => {
   });
 });
 
+describe('After sign-in', () => {
+  it('never blames the credentials when opening the next page fails', async () => {
+    const report = vi.fn();
+    vi.stubGlobal('reportError', report);
+    const broken = new Error('navigation');
+    await submitWith(
+      () => Promise.resolve(),
+      'en',
+      () => {
+        throw broken;
+      },
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('You may be signed in on this device.');
+    expect(screen.queryByText(CREDENTIALS_TEXT)).toBeNull();
+    expect(report).toHaveBeenCalledWith(broken);
+    vi.unstubAllGlobals();
+  });
+
+  it('signs out only a session that opened after the form was removed', async () => {
+    const signOut = vi.fn(async () => {});
+    const onSuccess = vi.fn();
+    await submitWith(async () => ({ signOut }), 'en', onSuccess);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(signOut).not.toHaveBeenCalled();
+
+    let resolve!: (session: { signOut: () => Promise<void> }) => void;
+    const { unmount } = await submitWith(() => new Promise((r) => (resolve = r)), 'en', onSuccess);
+    unmount();
+    await act(async () => resolve({ signOut }));
+    expect(signOut).toHaveBeenCalledTimes(1);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Unconfirmed sign-in', () => {
+  const WARNING = 'Sign-in could not be confirmed. You may be signed in on this device.';
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const active = () => json({ state: 'active', locale: 'en', csrf_token: 'current' });
+  const absent = () => json({ code: 'unauthenticated' }, 401);
+  const server = vi.fn<typeof fetch>();
+  const press = (name: string) => act(async () => void fireEvent.click(screen.getByRole('button', { name })));
+
+  beforeEach(() => {
+    server.mockReset();
+    vi.stubGlobal('fetch', server);
+  });
+  afterEach(() => void vi.unstubAllGlobals());
+
+  it('keeps the warning when a retry is refused', async () => {
+    const authenticate = vi
+      .fn<Authenticator>()
+      .mockRejectedValueOnce(new SessionTransportError('unconfirmed'))
+      .mockRejectedValueOnce(new SessionTransportError('credentials'));
+    const { submit } = await submitWith(authenticate);
+    await submit();
+    expect(screen.getByText(WARNING)).toBeInTheDocument();
+    expect(screen.getByText(CREDENTIALS_TEXT)).toBeInTheDocument();
+  });
+
+  it('is settled when the check finds no session', async () => {
+    await submitWith(failing('unconfirmed'));
+    server.mockResolvedValueOnce(absent());
+    await press('Check my session');
+    const settled = screen.getByText('You are not signed in on this device.');
+    await waitFor(() => expect(settled).toHaveFocus());
+    expect(screen.queryByText(WARNING)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Check my session' })).toBeNull();
+  });
+
+  it('keeps the warning when the check fails', async () => {
+    await submitWith(failing('unconfirmed'));
+    server.mockResolvedValueOnce(json({ code: 'unavailable' }, 503));
+    await press('Check my session');
+    expect(screen.getByText(WARNING)).toBeInTheDocument();
+    expect(screen.getByText('Your session could not be checked.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Check my session' })).toBeInTheDocument();
+  });
+
+  it('can sign out a session it finds, and says so if that fails', async () => {
+    await submitWith(failing('unconfirmed'));
+    server.mockResolvedValueOnce(active());
+    await press('Check my session');
+    expect(screen.getByText('You are signed in on this device.')).toBeInTheDocument();
+
+    server.mockResolvedValueOnce(json({ code: 'unavailable' }, 503));
+    await press('Sign out');
+    expect(screen.getByText(/You may still be signed in\./)).toBeInTheDocument();
+
+    server.mockResolvedValueOnce(active()).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await press('Sign out');
+    expect(server.mock.lastCall?.[0]).toBe('/api/v1/session/logout');
+    expect(screen.getByText('You are not signed in on this device.')).toBeInTheDocument();
+  });
+
+  it('can continue with a session it finds', async () => {
+    const onSuccess = vi.fn();
+    await submitWith(failing('unconfirmed'), 'en', onSuccess);
+    server.mockResolvedValueOnce(active());
+    await press('Check my session');
+    await press('Continue');
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes back to the warning when a later sign-in replaces the session it found', async () => {
+    const authenticate = vi
+      .fn<Authenticator>()
+      .mockRejectedValueOnce(new SessionTransportError('unconfirmed'))
+      .mockResolvedValueOnce({ verify: vi.fn() });
+    const { submit } = await submitWith(authenticate);
+    server.mockResolvedValueOnce(active());
+    await press('Check my session');
+    await submit();
+    expect(screen.getByLabelText('Verification code')).toBeInTheDocument();
+    expect(screen.queryByText('You are signed in on this device.')).toBeNull();
+    expect(screen.getByText(WARNING)).toBeInTheDocument();
+  });
+
+  it('offers the check in Arabic', async () => {
+    await submitWith(failing('unconfirmed'), 'ar');
+    server.mockResolvedValueOnce(active());
+    await press('تحقّق من جلستي');
+    expect(screen.getByText('أنت مسجّل الدخول على هذا الجهاز.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'تسجيل الخروج' })).toBeInTheDocument();
+  });
+
+  it('survives a return from the verification step to the password form', async () => {
+    await submitWith(async () => ({ verify: failing('unconfirmed') }));
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    await press('Verify');
+    await press('Start again');
+    expect(screen.getByText(WARNING)).toBeInTheDocument();
+  });
+});
+
 describe('Verification step', () => {
   const REFUSED = {
     en: /The code was not accepted, or this sign-in has expired\./,
@@ -109,7 +244,19 @@ describe('Verification step', () => {
     expect(code).toHaveAccessibleDescription(/Additional verification is required.*authenticator app/);
     expect(code).toHaveAccessibleDescription(/security key is not supported here/);
     expect(screen.queryByLabelText(/^Password/)).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'Enter your code' })).toBeInTheDocument();
+    expect(document.title).toBe('QISHA — Enter your code');
   });
+
+  it.each(['123-456', '\u2067123\u2011456\u2069', '\u200e123\u2013456\u200f'])(
+    'accepts the pasted code %j',
+    async (value) => {
+      const verify = vi.fn(async () => {});
+      const { send } = await openStep(verify);
+      await send(value);
+      expect(verify).toHaveBeenCalledWith('123456');
+    },
+  );
 
   it('completes sign-in only once the code is verified, accepting Arabic digits and spaces', async () => {
     const verify = vi.fn(async () => {});
@@ -138,6 +285,10 @@ describe('Verification step', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(REFUSED[locale]);
       expect(code).toHaveValue('');
       expect(code).toHaveFocus();
+      expect(code).toHaveAttribute('aria-invalid', 'true');
+      expect(code).toHaveAccessibleDescription(REFUSED[locale]);
+      fireEvent.input(code, { target: { value: '1' } });
+      expect(code).not.toHaveAttribute('aria-invalid');
       expect(onSuccess).not.toHaveBeenCalled();
     },
   );
@@ -158,6 +309,7 @@ describe('Verification step', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start again' }));
     expect(screen.getByLabelText(/^Institutional identifier/)).toHaveFocus();
     expect(screen.getByLabelText(/^Password/)).toHaveValue('');
+    expect(document.title).toBe('QISHA — Sign in');
   });
 });
 
