@@ -87,6 +87,11 @@ class DiagnosticRowTests(unittest.TestCase):
         rows, _ = self.rows([Finding(None, None, "rejected", "EX-INVALID-RANGE", "raw_score")], None)
         self.assertEqual(rows, [(1, None, "raw_score", "EX-INVALID-RANGE", "rejected")])
 
+    def test_header_absent_from_known_order_is_not_named(self):
+        finding = Finding(None, None, "rejected", "EX-INVALID-RANGE", "raw_score")
+        rows, _ = self.rows([finding], ["trainee_pseudo_id"])
+        self.assertEqual(rows, [(1, None, None, "EX-INVALID-RANGE", "rejected")])
+
     def test_page_keeps_fields_and_filters(self):
         data = [dict(row_locator=n, column_position=1, permitted_header="raw_score",
                      reason_code="EX-INVALID-RANGE", fate=fate, severity="error")

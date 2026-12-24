@@ -65,7 +65,8 @@ BEGIN
     SELECT b.header_order INTO uploaded FROM "import".import_batch b
     WHERE (b.tenant_id,b.id)=(NEW.tenant_id,NEW.batch_id);
     IF NEW.column_position IS DISTINCT FROM array_position(uploaded,NEW.permitted_header)
-       OR NOT EXISTS (
+       OR (uploaded IS NOT NULL AND NEW.column_position IS NULL)
+       OR uploaded IS NULL AND NOT EXISTS (
             SELECT FROM "import".source_record r
             WHERE (r.tenant_id,r.batch_id,r.row_locator)=(NEW.tenant_id,NEW.batch_id,NEW.row_locator)
               AND r.cells ? NEW.permitted_header) THEN

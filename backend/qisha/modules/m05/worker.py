@@ -48,8 +48,8 @@ def _matches_destination(destination, digest, tenant, program, cohort):
 def diagnostic_rows(findings, fates, codes, cells, header_order):
     """Value-free (row, column position, permitted header, reason, fate) tuples.
 
-    Only an uploaded header is named. Its position is unknown for a file staged
-    before header order was persisted. Duplicates and conflicts concern the
+    Only an uploaded header is named. For a file staged before header order was
+    persisted, the stored cells prove the header and its position is unknown. Duplicates and conflicts concern the
     whole observation key, so they name no single column.
     """
     rows = []
@@ -57,7 +57,7 @@ def diagnostic_rows(findings, fates, codes, cells, header_order):
         if fate == "accepted":
             continue
         header = finding.column if fate == finding.status and code == finding.reason else None
-        if header not in row:
+        if header not in (row if header_order is None else header_order):
             header = None
         position = header_order.index(header) + 1 if header and header_order else None
         rows.append((locator, position, header, code, fate))
