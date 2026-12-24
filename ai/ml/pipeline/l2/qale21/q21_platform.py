@@ -17,6 +17,7 @@ sys.path.insert(0, _HERE)
 import q21_base as bs  # noqa: E402
 import q21_objectives as ob  # noqa: E402
 import q21_data as dt  # noqa: E402
+import q21_refs  # noqa: E402
 import q21_train as tr  # noqa: E402
 import q21_drift as dr  # noqa: E402
 import canon_features as cf  # noqa: E402
@@ -60,6 +61,7 @@ class Platform:
         self._signer = bs.Signer(os.urandom(32))
         self._locks = locks if locks is not None else bs.Locks()
         self.canon = canon if canon is not None else st.CanonicalStore()
+        self.refs = None  # PROPOSAL: a q21_refs.KeyRing; None keeps the unkeyed references
         self._fault = None
         self._vc = {}
         meta = self.fs.read(("platform.json",))
@@ -257,13 +259,51 @@ class Platform:
     # ================================================================== revocation and rights ===================================================================
     def _revocations(self, t):
         doc = self.fs.read(("tenants", t, "revocations.json"), {"learners": [], "sources": [], "datasets": [], "log": []})
-        return dt.hide_revocations(self._nonce, t, doc)  # also covers a document written before references were introduced
+        doc = dt.hide_revocations(self._nonce, t, doc)  # also covers a document written before references were introduced
+        self._need_keys(doc["learners"])
+        return doc
+
+    def _enrolled(self):
+        return self.fs.read(("public", "learner_ref_keys.json"), {})
+
+    def enrol_learner_ref_keys(self):
+        """Operator action: record a verifier for every configured key. A key id that was enrolled with another key is refused."""
+        cur = self._enrolled()
+        for kid in self.refs.ids():
+            if cur.setdefault(kid, self.refs.verifier(kid)) != self.refs.verifier(kid):
+                raise Refused(q21_refs.UNAVAILABLE)
+        self.fs.write(("public", "learner_ref_keys.json"), cur)
+
+    def _usable(self, kid):
+        return self.refs is not None and kid in self.refs.ids() and self._enrolled().get(kid) == self.refs.verifier(kid)
+
+    def _need_keys(self, stored):
+        """Fails closed: a keyed reference that cannot be recomputed would let a revoked learner or a consumed window pass."""
+        if not all(self._usable(kid) for kid in {r.split(":")[1] for r in stored if r.startswith(q21_refs.MARKS)}):
+            raise Refused(q21_refs.UNAVAILABLE)
+
+    def _written(self, t, unkeyed):
+        if self.refs is None:
+            return unkeyed
+        if not self._usable(self.refs.active):
+            raise Refused(q21_refs.UNAVAILABLE)
+        return self.refs.keyed(self.refs.active, t, unkeyed)
+
+    def _candidates(self, t, unkeyed):
+        """Every form under which a value may be stored: unkeyed (older rows) and one per configured key."""
+        return [unkeyed] + [self.refs.keyed(k, t, unkeyed) for k in (self.refs.ids() if self.refs else ())]
+
+    def _row_candidates(self, t, row):
+        return self._candidates(t, dt.row_ref(self._nonce, t, dt.row_key(row)))
+
+    def _learner_revoked(self, t, learner_id, revoked):
+        return any(c in revoked for c in self._candidates(t, dt.learner_ref(self._nonce, t, learner_id)))
 
     def _learner_ref(self, t, learner_id):
-        return dt.learner_ref(self._nonce, t, learner_id)
+        return self._written(t, dt.learner_ref(self._nonce, t, learner_id))
 
     def _row_ref(self, t, row):
-        return dt.row_ref(self._nonce, t, dt.row_key(row))
+        return self._written(t, dt.row_ref(self._nonce, t, dt.row_key(row)))
 
     def _view(self, t):
         rv = self._revocations(t)
@@ -272,7 +312,7 @@ class Platform:
         c = self._vc.get(t)
         if c and c[0] == key:
             return c[1]
-        v = dt.FilteredView(self.canon.view(t), rv["sources"], rv["learners"], lambda i: self._learner_ref(t, i))
+        v = dt.FilteredView(self.canon.view(t), rv["sources"], rv["learners"], is_revoked=lambda i, held: self._learner_revoked(t, i, held))
         self._vc[t] = (key, v)
         return v
 
@@ -314,7 +354,7 @@ class Platform:
                 return "dataset_missing:" + dsid
             if set(ds["manifest"]["source_ids"]) & set(rv["sources"]):
                 return "dataset_source_revoked:" + dsid
-            if rv["learners"] and {self._learner_ref(t, r["learner_id"]) for r in ds["rows"]} & set(rv["learners"]):
+            if rv["learners"] and any(self._learner_revoked(t, i, set(rv["learners"])) for i in {r["learner_id"] for r in ds["rows"]}):
                 return "dataset_learner_revoked:" + dsid
         return None
 
@@ -611,11 +651,13 @@ class Platform:
         return out
 
     def _window_problem(self, t, part, evl):
-        keys = {self._row_ref(t, r) for r in evl}
+        keys = {c for r in evl for c in self._row_candidates(t, r)}
         for w in self._reservations(t):
             if part["eval_from"] <= w["eval_to"]:
                 return "evaluation_window_not_after_consumed_window"
-            if keys & set(dt.hide_reservation(self._nonce, t, w)["member_keys"]):
+            member = dt.hide_reservation(self._nonce, t, w)["member_keys"]
+            self._need_keys(member)
+            if keys & set(member):
                 return "evaluation_cohort_overlaps_consumed_window"
         return None
 

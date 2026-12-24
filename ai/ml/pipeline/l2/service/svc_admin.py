@@ -59,6 +59,18 @@ def dev_token(settings, tenant, subject, roles, seconds=3600):
                       settings.dev_secret, algorithm="HS256")
 
 
+def enrol_learner_ref_keys(url, settings):
+    """PROPOSAL: record verifiers for the keys in ML_LEARNER_REF_KEY_FILE. Without this the service refuses to write keyed references."""
+    p = platform(url, settings)
+    try:
+        if p.refs is None:
+            raise SystemExit("ML_LEARNER_REF_KEY_FILE is required")
+        p.enrol_learner_ref_keys()
+        return p.refs.ids()
+    finally:
+        p.conn.close()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -66,6 +78,7 @@ def main(argv=None):
     sub.add_parser("downgrade")
     sub.add_parser("init")
     sub.add_parser("create-logins")
+    sub.add_parser("enrol-learner-ref-keys")
     r = sub.add_parser("register-tenant")
     r.add_argument("tenant")
     r.add_argument("--rights", default=None)
@@ -88,7 +101,9 @@ def main(argv=None):
     url = os.environ.get("ML_ADMIN_DATABASE_URL")
     if not url:
         raise SystemExit("ML_ADMIN_DATABASE_URL is required")
-    if a.cmd == "migrate":
+    if a.cmd == "enrol-learner-ref-keys":
+        print(json.dumps(enrol_learner_ref_keys(url, svc_config.load())))
+    elif a.cmd == "migrate":
         db.migrate(url)
     elif a.cmd == "downgrade":
         db.rollback(url)

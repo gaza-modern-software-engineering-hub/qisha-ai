@@ -1,11 +1,13 @@
 """The v1.21 platform on PostgreSQL. Domain rules are inherited; this class only adds: the persistent seams, the real-serving guard, deferred denial audit and job hooks."""
 import contextlib
 import json
+import os
 
 import svc_db as db
 import svc_obs as obs
 import svc_paths  # noqa: F401
 import q21_base as bs
+import q21_refs
 import q21_platform as pl
 from svc_artifacts import LocalArtifactStore
 from svc_store import DbCanonicalStore, DbLocks, DbStore
@@ -20,6 +22,7 @@ class ServicePlatform(pl.Platform):
         self.on_event = None
         store = self.db_store = DbStore(conn, LocalArtifactStore(settings.artifact_root))
         super().__init__(None, settings.policy, store=store, canon=DbCanonicalStore(conn), locks=DbLocks(conn))
+        self.refs = q21_refs.load(os.environ.get("ML_LEARNER_REF_KEY_FILE"))  # PROPOSAL: unset means disabled
 
     # -- serving guard ----------------------------------------------------------------------------------------------------------------------------------------------
     def _gates(self, t, rec, activation=False):

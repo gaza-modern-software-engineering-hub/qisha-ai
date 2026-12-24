@@ -25,11 +25,11 @@ LEARNER_REF, ROW_REF = "lr:", "rr:"  # ':' is not allowed in an identifier, so a
 def learner_ref(nonce, tenant, learner_id):
     """What is kept in place of a learner identifier in documents that outlive governed deletion. Pseudonymisation, NOT anonymisation: whoever holds the platform nonce can
     test a guessed identifier against it."""
-    return learner_id if learner_id.startswith(LEARNER_REF) else LEARNER_REF + sha(["learner", nonce, tenant, learner_id])
+    return learner_id if learner_id.startswith((LEARNER_REF, "lr1:")) else LEARNER_REF + sha(["learner", nonce, tenant, learner_id])
 
 
 def row_ref(nonce, tenant, key):
-    return key if key.startswith(ROW_REF) else ROW_REF + sha(["row", nonce, tenant, key])
+    return key if key.startswith((ROW_REF, "rr1:")) else ROW_REF + sha(["row", nonce, tenant, key])
 
 
 def hide_revocations(nonce, tenant, doc):
@@ -47,10 +47,10 @@ class FilteredView:
     """A tenant view without revoked sources and revoked learners (rights withdrawal / consent withdrawal / data-quality recall). Records are indexed by learner and by course on
     first use, so a snapshot costs time proportional to ONE learner's records. The index is a snapshot of the store: build a new view after ingesting more records."""
 
-    def __init__(self, view, revoked_sources=(), revoked_learners=(), ref=None):
-        """ref: maps a raw learner id to the form in which revoked_learners holds it (default: the raw id itself)."""
+    def __init__(self, view, revoked_sources=(), revoked_learners=(), is_revoked=None):
+        """is_revoked(raw_id, held): whether the raw id is among the held references (default: plain membership)."""
         self._v, self._rs, self._rl = view, set(revoked_sources), set(revoked_learners)
-        self._ref, self._refs = ref, {}
+        self._is_revoked, self._seen = is_revoked, {}
         self.tenant_id = view.tenant_id
         self._idx = {}
         self._vis = None
@@ -58,11 +58,11 @@ class FilteredView:
     def _revoked(self, learner_id):
         if not self._rl or learner_id is None:
             return False
-        if self._ref is None:
+        if self._is_revoked is None:
             return learner_id in self._rl
-        if learner_id not in self._refs:
-            self._refs[learner_id] = self._ref(learner_id)
-        return self._refs[learner_id] in self._rl
+        if learner_id not in self._seen:
+            self._seen[learner_id] = self._is_revoked(learner_id, self._rl)
+        return self._seen[learner_id]
 
     def _index(self, entity):
         if entity not in self._idx:
