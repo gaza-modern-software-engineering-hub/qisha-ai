@@ -18,7 +18,7 @@ class AggregateCommandPostgresTests(unittest.TestCase):
     def test_raw_two_group_producer_reproduce_receipt_replay_and_revocation(self):
         self._exercise_two_group_source(raw_only=True)
 
-    def _exercise_two_group_source(self, *, raw_only):
+    def _exercise_two_group_source(self, *, raw_only, after_sources=None, evidence=None):
         import psycopg
         from psycopg.types.json import Jsonb
         import test_s1_bl_004_snapshot as definitions
@@ -122,7 +122,11 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                     make_validate_rows(parse_number),ingest_committed,append_import_event)
         group_scores=((str(client.fixture.group),2,"13" if raw_only else "90"),
                       (str(client.fixture.other_group),6,"11" if raw_only else "60"))
-        for group,count,score in group_scores:
+        # evidence maps a group position to one (pre, post) pair per member; None is a missing result.
+        for position,(group,count,score) in enumerate(group_scores):
+            results=(evidence or {}).get(position,[("10" if raw_only else "70",score)]*count)
+            count=len(results)
+            rows=sum(value is not None for pair in results for value in pair)
             scope=dict(tenant_id=tenant,program_id=program,cohort_id=cohort,group_id=group,roster_version_id=str(uuid4()))
             destination_scope=(tenant,program,cohort,group)
             bundle=handler.import_snapshot(headers,target,policy,date.today(),destination=destination_scope,definition_bundle=True,
@@ -150,10 +154,12 @@ class AggregateCommandPostgresTests(unittest.TestCase):
                 db.execute("UPDATE core.roster_version SET version=2,frozen_at=clock_timestamp(),frozen_by=%s WHERE tenant_id=%s AND id=%s",(client.identities["me"].user_id,tenant,scope["roster_version_id"]))
                 db.execute("""INSERT INTO "import".import_batch(tenant_id,id,program_id,cohort_id,template_id,template_digest,creator,replay_key,request_digest,state,version,rows_read,trailing_blanks,destination,destination_digest)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'synthetic-source','staged',2,%s,0,%s,%s)""",
-                    (tenant,batch,program,cohort,template,template_digest,client.identities["me"].user_id,str(uuid4()),count*2,Jsonb(destination),receipt))
+                    (tenant,batch,program,cohort,template,template_digest,client.identities["me"].user_id,str(uuid4()),rows,Jsonb(destination),receipt))
                 locator=0
-                for pseudo in members:
-                    for occasion,value in (("pre","10" if raw_only else "70"),("post",score)):
+                for pseudo,pair in zip(members,results):
+                    for occasion,value in zip(("pre","post"),pair):
+                        if value is None:
+                            continue
                         locator+=1
                         cells=dict(trainee_pseudo_id=pseudo,occasion=occasion,raw_score=value,attempt_seq="1",instrument_code=bundle["instrument"][0],instrument_version=bundle["instrument"][1],result_status="submitted",assessment_timestamp=observed)
                         db.execute('INSERT INTO "import".source_record(tenant_id,batch_id,row_locator,cells) VALUES(%s,%s,%s,%s)',(tenant,batch,locator,Jsonb(cells)))
@@ -180,6 +186,8 @@ class AggregateCommandPostgresTests(unittest.TestCase):
             with client.fixture.connect("qisha_app") as db,db.transaction():
                 client.fixture.bind(db)
                 yield db
+        if after_sources:
+            return after_sources(client,me,application,requests)
         with application(me.identifier) as db:
             rows=read_postgres_aggregate_inputs(db,me.identifier,requests)
             exact=_verified_evidence(requests,rows).result
