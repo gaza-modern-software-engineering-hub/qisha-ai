@@ -106,7 +106,7 @@ function Invoke-CheckedNative {
 
 $pgVariables = @(Get-ChildItem Env: | Where-Object Name -Like 'PG*' | Select-Object -ExpandProperty Name)
 $envNames = $pgVariables + @('PGPASSFILE', 'PGCONNECT_TIMEOUT', 'LC_ALL', 'PYTHONPATH', 'PYTHONIOENCODING',
-    'QISHA_BL006_PG', 'QISHA_BL006_PG_PORT', 'QISHA_BL015_PG', 'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
+    'QISHA_BL003C_PG', 'QISHA_BL008_PG', 'QISHA_BL009_PG', 'QISHA_BL010_PG', 'QISHA_BL006_PG', 'QISHA_BL006_PG_PORT', 'QISHA_BL015_PG', 'QISHA_BL025_POSTGRES', 'QISHA_BL004_POSTGRES', 'QISHA_BL001_POSTGRES', 'QISHA_BL001_LINK_READS', 'QISHA_F05_03_PSQL', 'QISHA_F05_03_PORT',
     'QISHA_F05_03_SYSTEM_ID', 'QISHA_F05_03_TEST', 'QISHA_F05_03_PROFILE', 'QISHA_BL024_POSTGRES',
     'QISHA_INT001_POSTGRES', 'QISHA_BATCH3_POSTGRES', 'QISHA_BL002_POSTGRES', 'PSYCOPG_IMPL', 'PATH')
 $previous = @{}
@@ -213,10 +213,14 @@ try {
         $schema += @('-f', 'infra/local/013_m12_audit_event.sql',
                      '-f', 'infra/local/007_s1_bl_004_skill_definitions.sql')
     }
-    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql', '-f', 'infra/local/016_s1_bl_027_provenance.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/008_s1_bl_025_import.sql', '-f', 'infra/local/009_s1_bl_003_quarantine.sql', '-f', 'infra/local/016_s1_bl_027_provenance.sql',
+        '-f', 'infra/local/030_m06_canonical_aggregate_read.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
-                                             '-f', 'infra/local/019_s2_bl_007_abstention.sql') }
+                                             '-f', 'infra/local/019_s2_bl_007_abstention.sql',
+        '-f', 'infra/local/020_s2_bl_008_review.sql', '-f', 'infra/local/021_s2_bl_008_coordination.sql',
+        '-f', 'infra/local/022_s2_complete_bl_003_quarantine.sql', '-f', 'infra/local/023_s2_bl_009_actions.sql',
+        '-f', 'infra/local/024_s2_bl_010_followup.sql', '-f', 'infra/local/028_s2_complete_bl_029_audit_read.sql') }
     "Migration arguments: $($schema -join ' ')" | Tee-Object -FilePath $log -Append
     Invoke-CheckedNative $psql ($connection + $schema) | Out-Null
     # Send the synthetic password through stdin, outside process arguments and the run log.
@@ -256,6 +260,9 @@ try {
                elseif ($IsolationProfile -ne 'off') { 'test_f05_03_postgres.py' }
                else { 'test_s1_bl_001_program_create*.py' }
 
+    foreach ($name in @('QISHA_BL003C_PG', 'QISHA_BL008_PG', 'QISHA_BL009_PG', 'QISHA_BL010_PG')) {
+        [Environment]::SetEnvironmentVariable($name, $(if ($Recommendations) { '1' } else { '0' }), 'Process')
+    }
     $env:QISHA_BL006_PG = if ($Recommendations) { '1' } else { '0' }
     $env:QISHA_BL006_PG_PORT = if ($Recommendations) { "$port" } else { $null }
     $env:QISHA_BL015_PG = if ($Triage) { '1' } else { '0' }
@@ -287,6 +294,7 @@ try {
             $expectedCounts['test_s1_bl_003_statuses'] = 5
             $expectedCounts['test_s1_bl_025_postgres'] = 19
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
+            $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
         }
         if ($Skills -and ($Full -or -not $Imports)) {
             $expectedCounts['test_s1_bl_004_skill_definitions'] = 9
@@ -307,6 +315,14 @@ try {
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
+            if ($Recommendations) {
+                $expectedCounts['test_s2_complete_bl_003_postgres'] = 5
+                $expectedCounts['test_s2_bl_008_postgres'] = 5
+                $expectedCounts['test_s2_bl_008_coordination_postgres'] = 5
+                $expectedCounts['test_s2_bl_009_postgres'] = 3
+                $expectedCounts['test_s2_bl_010_postgres'] = 3
+                $expectedCounts['test_s2_complete_bl_029_postgres'] = 7
+            }
         }
         foreach ($module in $expectedCounts.Keys) {
             $pattern = '^test_\w+ \(' + [regex]::Escape($module) + '\.[\w.]+\) \.\.\. '
