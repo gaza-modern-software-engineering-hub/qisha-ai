@@ -139,6 +139,8 @@ Read-only analytics over the same synthetic dataset as Phases 06 and 07 (`src/fe
 
 ## Phase 09 — AI Insights & Global Appearance (development preview + production appearance)
 
+**Status: committed and pushed in `8db4e69` (PR #14). Closure corrections are described under "Phase 09 closure" below.** Phase 10 (Skill Passport) is described below; Phase 11 (Reports) is described below; Phase 12 (Governance) is described below.
+
 ### Global appearance (Light / Dark / System) — ships in production
 
 - `src/appearance/`: `appearance.ts` (store, persistence, `bootScript`), `useAppearance.ts`, `AppearanceMenu.tsx` (+ CSS). The control sits in the top bar and on the Login screen (`variant="onDark"`).
@@ -196,6 +198,8 @@ The section tabs wrap or scroll with edge fades instead of clipping at narrow wi
 
 ## Phase 11 — Reports (development preview)
 
+**Status: committed and pushed in `5bba06f` (PR #14, Draft).**
+
 - Routes (DEV-guarded, absent from production builds): `/dev/reports-preview` (Overview), `/configure`, `/training`, `/skills`, `/institution`, `/document`. Code: `src/features/reports/`. The nav item `reports` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
 - Screens: Overview (summary, seven provisional categories, illustrative sample entries with search/type/status/period filters in the URL, cards or table), Configure (type, program, cohort, period, language, title, participant detail, sections, validation that blocks the preview with a stated reason, coverage and missing-data warnings), Training and assessment, Skills and participants, Institutional (all three render the selected sections), and a paper-style A4 Document preview (Fit Width and manual zoom 30–150%, page navigation, section jump, always-light paper).
 - States: ready, loading, empty, error, no results, insufficient evidence, partial data, restricted (illustrative) and an invalid report reference.
@@ -205,11 +209,25 @@ The section tabs wrap or scroll with edge fades instead of clipping at narrow wi
 - Defaults: aggregate reporting; pseudonymous references (`P-####`) only on request; named participants are unavailable. AI Insights Summary stays unavailable until approved ML/NLP contracts exist. Report language is independent of the interface language.
 - Not implemented by design: real PDF export or printing, backend generation, persistence, authorization, sharing, certificates, verification codes, QR. Nothing is generated or downloaded.
 - Data is the shared synthetic dataset; the sample entries in `fixtures/samples.ts` are labelled illustrative. Strings of the `reports` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
-- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim.
+- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend contracts, export requirements, authorization and known limitations are documented in the Phase 11 review package (`PHASE11_*.md`), as `docs/` is local-only by repository policy.
+
+## Phase 12 — Governance (development preview)
+
+**Status: committed and pushed in `a1f7451` (PR #14, Draft). Development preview only.**
+
+- Routes (DEV-guarded, absent from production builds): `/dev/governance-preview` (Overview), `/data`, `/privacy`, `/access`, `/model` (AI and models), `/audit`, `/policy`. Code: `src/features/governance/`. The nav item `governance` is enabled only by `devNavigation.ts`; in the production sidebar it stays "Soon".
+- Everything is a **design proposal on synthetic data**: nothing is certified, enforced, approved or compliant, and there is no compliance score. "Reviewed" is not "Approved". Permissions are labelled "Proposed", not a security boundary; pseudonymous is not anonymous; no model accuracy, version, date, fairness or readiness is shown; every audit record is labelled synthetic.
+- States: ready, loading, empty, error, no results, insufficient, partial, restricted, unavailable, pending. Restricted hides everything derived from the restricted dataset (counts, completeness, sort keys, actors, permission levels). Missing is never shown as zero.
+- Simulated approve / defer / reject are local, reversible and in memory only; they never change a real status and are lost on reload.
+- Logic is pure and typed in `model.ts` (reconciliation with the dataset, filter and URL sanitising, duplicate-id handling, invalid-reference recovery); presentation lives in `views/`, `ui.tsx`, `drawers.tsx` and `overlays.tsx` (modal layers with focus trap, Escape layering and focus return). The only cross-feature seam is `shared.ts`.
+- Owner decisions OD-01..OD-08 remain **unresolved** and are listed, not decided. Backend dependencies BD-01..BD-08 are shown as unavailable.
+- Not implemented by design: authentication, RBAC, audit logging, retention or deletion, model training or inference, export, backend requests, persistence.
+- Strings of the `governance` namespace live in the shared locale JSON (strings, not data or routes, ship in the production bundle).
+- Verified with automated tests and Chromium emulation only. No real devices, Safari or screen readers; no WCAG conformance claim. Backend integration requirements and known limitations are in the Phase 12 review package (`PHASE12_*.md`), as `docs/` is local-only by repository rule.
 
 ## Session, sign-in and route guard
 
-Code: `src/features/login` (`sessionTransport.ts`, forms, `LoginRoute.tsx`) and `src/app/RequireSession.tsx`. Tests use stubbed responses. The flow has not been run against a live server.
+Code: `src/features/login` (`sessionTransport.ts`, forms, `LoginRoute.tsx`) and `src/app/RequireSession.tsx`. Automated tests use stubbed responses. The session adapter has also been run by hand against a local synthetic backend over HTTPS; the pages have not been run in a browser against a server.
 
 - **Sign-in** uses the same-origin CSRF and cookie-session endpoints and succeeds only after `GET /api/v1/session` reports `active`. If a session was opened but cannot be confirmed, the page signs it out; if that fails too, or the server never answered, it warns that the user may be signed in. The warning stays until a check of the current session settles it, and that check can lead to sign-out. A confirming reply that belongs to another session is also unconfirmed, and that session is left alone. A sign-in that succeeds after the visitor has left the page is signed out.
 - **Verification:** when the server answers `mfa_pending`, the page asks for an authenticator-app code and sends it as `factor_type: "totp"`. The pending session's CSRF token is kept in memory only, so a reload means signing in again. Security keys (WebAuthn) are not supported here: the server supplies no challenge. The server does not say which method it expects, so a refused code and an unsupported method look the same.
