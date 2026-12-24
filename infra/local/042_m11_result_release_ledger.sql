@@ -111,8 +111,9 @@ REVOKE ALL ON FUNCTION m11_private.open_history() FROM PUBLIC;
 -- contributions maps delta/post/gap to {member token: contribution token}.
 -- Rule: across every released population, each set of persons that can be told
 -- apart has at least k members. An empty complement is a cell of zero persons,
--- so it is below k too. Withheld cells persist within one measure. Earlier values
--- are compared for one variable (the instrument), whatever target or map was used.
+-- so it is below k too. Withheld member sets persist, and earlier values are
+-- compared, across every measure and instrument code of the tenant: nothing
+-- approved establishes that two codes are independent.
 CREATE FUNCTION m11_private.apply_release(t uuid, p_cell_key text, p_measure text, p_variable text, p_cells jsonb,
   p_contributions jsonb, p_basis text, p_manifest text, p_run uuid)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
@@ -165,6 +166,20 @@ BEGIN
      GROUP BY l.release_id, l.cell_name
     HAVING array_agg(m.member_token ORDER BY m.member_token COLLATE "C")
          = ARRAY(SELECT v FROM jsonb_array_elements_text(p_cells->name) v ORDER BY v COLLATE "C"));
+  -- Attainment once withheld for these scored persons stays withheld under any code,
+  -- whatever the new attainment set is, including when the withheld set was empty.
+  IF name = 'A' AND ok THEN
+   ok := NOT EXISTS (
+    SELECT 1 FROM gov.released_cell_ledger a
+      JOIN gov.released_cell_ledger v ON v.tenant_id = a.tenant_id AND v.release_id = a.release_id
+       AND v.cell_name = 'V' AND v.state = 'released'
+      JOIN m11_private.release_member m ON m.tenant_id = v.tenant_id AND m.release_id = v.release_id
+       AND m.cell_name = v.cell_name
+     WHERE a.tenant_id = t AND a.cell_name = 'A' AND a.state = 'withheld'
+     GROUP BY a.release_id
+    HAVING array_agg(m.member_token ORDER BY m.member_token COLLATE "C")
+         = ARRAY(SELECT v2 FROM jsonb_array_elements_text(p_cells->'V') v2 ORDER BY v2 COLLATE "C"));
+  END IF;
   IF ok THEN
    ok := NOT EXISTS (
     SELECT 1 FROM (

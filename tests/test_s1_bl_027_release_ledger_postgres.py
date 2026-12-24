@@ -36,15 +36,15 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         self.tenant = self.fixture.tenant
 
     def release(self, E, K=None, V=None, A=None, *, key="group-1", delta=None, measure="m1",
-                variable="instrument-1"):
+                variable="instrument-1", post=None, gap=None):
         # By default a third is paired, a third has only a post result and a third has none.
         K = E[:len(E) // 3] if K is None else K
         V = E[:2 * len(E) // 3] if V is None else V
         A = [] if A is None else A
         cells = {name: sorted(value) for name, value in zip("EKVA", (E, K, V, A))}
         contributions = {"delta": delta or {person: "d" for person in K},
-                         "post": {person: "p" for person in V},
-                         "gap": {person: "g" for person in V}}
+                         "post": post or {person: "p" for person in V},
+                         "gap": gap or {person: "g" for person in V}}
         with self.fixture.connect() as db:
             return db.execute(
                 "SELECT m11_private.apply_release(%s,%s,%s,%s,%s::jsonb,%s::jsonb,'basis','manifest',%s)",
@@ -134,8 +134,15 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         self.assertEqual(self.cells(people(1, 15), A=people(1, 10)), "EKV")
         second = self.release(people(1, 15), A=people(1, 5), measure="m2", variable="instrument-2",
                               delta={person: "other" for person in people(1, 5)})
-        self.assertEqual(sorted(second["released"]), ["A", "E", "K", "V"])
+        self.assertEqual(sorted(second["released"]), ["E", "K", "V"])
         self.assertNotIn("delta", second["statistics"])
+
+    def test_changed_post_and_gap_under_a_new_instrument_code_are_withheld(self):
+        self.release(people(1, 15), A=people(1, 5))
+        changed = {person: "other" for person in people(1, 10)}
+        second = self.release(people(1, 15), A=people(1, 5), measure="m2", variable="instrument-2",
+                              post=changed, gap=changed)
+        self.assertEqual(second["statistics"], ["delta"])
 
     def test_identical_values_under_a_new_instrument_code_are_released(self):
         self.release(people(1, 15), A=people(1, 5))
@@ -147,6 +154,14 @@ class ReleaseDecisionPostgresTests(unittest.TestCase):
         later = self.cells(people(1, 30), K=people(1, 5), V=people(1, 20), A=people(1, 10),
                            key="group-2", measure="m2", variable="instrument-2")
         self.assertEqual(later, "EKV")
+
+    def test_withheld_attainment_carries_to_a_new_instrument_code(self):
+        for size, first in ((0, 1), (4, 21), (10, 41)):
+            with self.subTest(attained=size):
+                members, key = people(first, first + 14), "group-%d" % first
+                self.assertEqual(self.cells(members, A=members[:size], key=key), "EKV")
+                self.assertEqual(self.cells(members, A=members[:5], key=key, measure="m2",
+                                            variable="instrument-2"), "EKV")
 
     def test_raw_run_does_not_suppress_the_scored_measure(self):
         self.assertEqual(self.cells(people(1, 15), V=[], measure="raw"), "EK")
