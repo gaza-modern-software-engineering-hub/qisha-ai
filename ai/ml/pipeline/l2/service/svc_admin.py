@@ -38,6 +38,14 @@ def create_logins(url, passwords):
                 conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(r), sql.Identifier(name)))
 
 
+def bootstrap_roles(url):
+    """Administrator only: applies bootstrap_roles.sql (owner, monitor and backup roles)."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bootstrap_roles.sql"), encoding="utf-8") as f:
+        script = f.read()
+    with db.connect(url) as conn:
+        conn.execute(script)
+
+
 def register_tenant(url, settings, tenant, rights=None, expires_at=None):
     p = platform(url, settings)
     with p.session(tenant):
@@ -91,6 +99,7 @@ def main(argv=None):
     sub.add_parser("learner-ref-status")
     sub.add_parser("upgrade-learner-refs")
     sub.add_parser("init-ledger")
+    sub.add_parser("bootstrap-roles")
     pl_ = sub.add_parser("prune-ledger")
     pl_.add_argument("keep_seconds", type=int)
     sub.add_parser("reconcile-restore")
@@ -132,7 +141,9 @@ def main(argv=None):
     url = os.environ.get("ML_ADMIN_DATABASE_URL")
     if not url:
         raise SystemExit("ML_ADMIN_DATABASE_URL is required")
-    if a.cmd == "learner-ref-status":
+    if a.cmd == "bootstrap-roles":
+        bootstrap_roles(url)
+    elif a.cmd == "learner-ref-status":
         print(json.dumps(svc_keys.status(url, svc_config.load())))
     elif a.cmd == "upgrade-learner-refs":
         print(json.dumps(svc_keys.upgrade_refs(url, svc_config.load())))
