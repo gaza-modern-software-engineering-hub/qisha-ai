@@ -297,6 +297,7 @@ try {
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
+            $expectedCounts['test_s1_bl_027_report_snapshot_postgres'] = 22
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
         }
         if ($Skills -and ($Full -or -not $Imports)) {
@@ -318,7 +319,6 @@ try {
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
-            if ($Imports) { $expectedCounts['test_s2_bl_011_report_postgres'] = 16 }
             if ($Recommendations) {
                 $expectedCounts['test_s2_complete_bl_003_postgres'] = 5
                 $expectedCounts['test_s2_bl_008_postgres'] = 5

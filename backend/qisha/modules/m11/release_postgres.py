@@ -46,12 +46,16 @@ def _context(request, result, row, period):
         "result_status": result["status"]}
 
 
-def release_in_transaction(sql, proof, resolved):
+def release_in_transaction(sql, proof, resolved, *, expected=None):
     """Record or replay the M11 release of one authorized run.
 
     Returns None when the source is unavailable, otherwise (release id, context,
     projection); the last two are None when nothing may be shown. The caller
     owns the transaction and must commit before it responds or denies.
+
+    With an expected release this is a replay: any other decision is undone,
+    because nothing is shown. Only the ledger write is undone, so the audit of
+    the source read and of its refusals persists.
     """
     request = resolved["request"]
     # History is locked before the source so tenant releases are ordered.
@@ -68,9 +72,14 @@ def release_in_transaction(sql, proof, resolved):
         _log.error("release_evidence_fault type=%s", type(error).__name__)
         record_refusal(sql, proof)
         return None, None, None
+    if expected is not None:
+        sql.execute("SAVEPOINT release_replay")
     decision = _call(sql, "SELECT app.m11_record_release(%s,%s::jsonb,%s::jsonb)",
                      proof, json.dumps(request), json.dumps(candidate))
     release = decision.get("release_id")
+    if expected is not None and release != expected:
+        sql.execute("ROLLBACK TO SAVEPOINT release_replay")
+        return None, None, None
     projection = release_projection(result, decision["released"], decision["statistics"])
     if projection["state"] != "available":
         return release, None, None

@@ -197,8 +197,11 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, r
         if method == "OPTIONS":
             if origin not in allowed_origins:
                 return error(403, "csrf_rejected")
+            allowed = "Content-Type, X-CSRF-Token"
+            if path == "/api/v1/reports":
+                allowed += ", Idempotency-Key"
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
-                                       ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")])
+                                       ("Access-Control-Allow-Headers", allowed)])
         if route is None:
             for prefix, m11_app in (("/api/v1/calculation-runs", results_app),
                                     ("/api/v1/reports", reports_app)):
@@ -208,6 +211,8 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, r
                 if origin in allowed_origins:
                     extra += [("Access-Control-Allow-Origin", origin),
                               ("Access-Control-Allow-Credentials", "true")]
+                    if prefix == "/api/v1/reports":
+                        extra.append(("Access-Control-Expose-Headers", "Idempotent-Replayed"))
                 return m11_app(
                     env, lambda status, headers: start_response(status, [*headers, *extra]))
             if audit_app is not None and (

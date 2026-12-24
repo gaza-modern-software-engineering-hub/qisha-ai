@@ -6,6 +6,7 @@ source, so a stored report can never show more than the ledger allows today.
 """
 import hashlib
 import json
+import random
 from typing import NamedTuple
 from uuid import UUID
 
@@ -13,6 +14,9 @@ from .release_postgres import _call, release_in_transaction
 from .results_postgres import record_refusal
 
 _WITHHELD = {"state": "withheld"}
+# Replays per list request: each one locks the tenant history. This is the
+# contract's default page size; a longer page continues from its cursor.
+_MAX_EXAMINED = 50
 
 
 class ReportOutcome(NamedTuple):
@@ -62,24 +66,19 @@ def generate_in_transaction(sql, proof, csrf, key, request):
         record, request["report_type"], run["request"], context, projection))
 
 
-def read_in_transaction(sql, proof, report_id):
+def read_in_transaction(sql, proof, report_id, *, listed=False):
     stored = _call(sql, "SELECT app.m11_resolve_report(%s,%s)", proof, report_id)
     if stored is None:
         return ReportOutcome("not_found")
     if stored.get("session") is False:
         return ReportOutcome("unauthenticated")
-    # Kept outside the savepoint, so that undoing a new decision keeps the lock.
-    _call(sql, "SELECT app.m11_lock_release_history(%s)", proof)
-    sql.execute("SAVEPOINT report_replay")
-    release, context, projection = (
-        release_in_transaction(sql, proof, stored) or (None, None, None))
-    if (projection is not None and release == stored["release_id"]
-            and context == stored["context"] and _digest(projection) == stored["digest"]):
+    _, context, projection = release_in_transaction(
+        sql, proof, stored, expected=stored["release_id"]) or (None, None, None)
+    if (projection is not None and context == stored["context"] and _digest(projection) == stored["digest"]):
         return ReportOutcome(payload=_report(
             stored, stored["report_type"], stored["request"], context, projection))
-    # Nothing is shown, so a decision that differs from the stored one is not a release.
-    sql.execute("ROLLBACK TO SAVEPOINT report_replay")
-    record_refusal(sql, proof, resource="R22", reason="report_withheld")
+    if not listed:
+        record_refusal(sql, proof, resource="R22", reason="report_withheld")
     return ReportOutcome(payload=dict(_WITHHELD))
 
 
@@ -93,35 +92,48 @@ class ReportService:
         with self._open(proof) as sql:
             return generate_in_transaction(sql, proof, csrf, key, request)
 
-    def read(self, proof, report_id):
+    def authorize(self, proof, csrf, scope=None):
+        """Audited refusal of an unsafe or unprivileged command, or None."""
+        with self._open(proof) as sql:
+            return _call(sql, "SELECT app.m11_authorize_report(%s,%s,%s::jsonb)",
+                         proof, csrf, None if scope is None else json.dumps(scope))
+
+    def read(self, proof, report_id, *, listed=False):
         try:
             report_id = str(UUID(report_id))
         except ValueError:
             # Still resolved, so that the refusal is audited like any other.
             report_id = str(UUID(int=0))
         with self._open(proof) as sql:
-            return read_in_transaction(sql, proof, report_id)
+            return read_in_transaction(sql, proof, report_id, listed=listed)
 
     def list(self, proof, *, limit, after=None):
-        """Only reports that would be shown in full; nothing hints at the others."""
-        data, exhausted = [], False
-        while len(data) <= limit and not exhausted:
-            with self._open(proof) as sql:
-                candidates = _call(sql, "SELECT app.m11_list_reports(%s,%s,%s)",
-                                   proof, after, limit + 1)
-            if candidates is None:
-                return ReportOutcome("unauthenticated")
-            exhausted = len(candidates) <= limit
-            for identifier in candidates:
-                after = identifier
-                outcome = self.read(proof, str(identifier))
-                if outcome.refusal == "unauthenticated":
-                    return outcome
-                if outcome.refusal is None and outcome.payload["state"] == "available":
-                    data.append(outcome.payload)
-                if len(data) > limit:
-                    break
-        more = len(data) > limit
-        data = data[:limit]
+        """Only reports that would be shown in full; nothing hints at the others.
+
+        The query already leaves out what the ledger withholds. A row that still
+        fails its replay is omitted without a denial: the caller asked for the
+        permitted reports, not for that one, and got them. The audit of the
+        evidence read itself is kept.
+        """
+        examined = min(limit, _MAX_EXAMINED)
+        with self._open(proof) as sql:
+            candidates = _call(sql, "SELECT app.m11_list_reports(%s,%s,%s)",
+                               proof, after, examined + 1)
+        if candidates is None:
+            return ReportOutcome("unauthenticated")
+        data = []
+        for identifier in candidates[:examined]:
+            outcome = self.read(proof, str(identifier), listed=True)
+            if outcome.refusal == "unauthenticated":
+                return outcome
+            if outcome.refusal is None and outcome.payload["state"] == "available":
+                data.append(outcome.payload)
+        cursor = None
+        if len(candidates) > examined:
+            last, following = candidates[examined - 1:]
+            cursor = str(last)
+            if not data or data[-1]["id"] != cursor:
+                # A position between the two rows, so the cursor never names an omitted one.
+                cursor = str(UUID(int=random.randrange(last.int + 1, following.int)))
         return ReportOutcome(payload={"data": data, "page": {
-            "has_more": more, "next_cursor": data[-1]["id"] if more else None}})
+            "has_more": cursor is not None, "next_cursor": cursor}})

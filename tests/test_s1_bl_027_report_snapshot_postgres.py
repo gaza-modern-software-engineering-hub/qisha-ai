@@ -1,7 +1,8 @@
-"""API-RP-01/02/03 on the M11 release ledger, as mounted by create_app (migration 046)."""
+"""S2-BL-011: API-RP-01/02/03 on the M11 release ledger, as mounted by create_app (migration 046)."""
 import io
 import json
 import os
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -23,11 +24,12 @@ class ReportPostgresTests(unittest.TestCase):
             bindings = dict(open_application=application, session_policy=client.session_policy)
             app = create_app(sessions=SimpleNamespace(policy=client.session_policy),
                              results_app=create_postgres_results_app(**bindings),
-                             reports_app=create_postgres_reports_app(**bindings))
+                             reports_app=create_postgres_reports_app(**bindings),
+                             allowed_origins=client.session_policy.allowed_origins)
             origin = next(iter(client.session_policy.allowed_origins))
 
-            def call(method, path, body=None, *, key=None, session=me, csrf=True, query="", **extra):
-                data = b"" if body is None else json.dumps(body).encode()
+            def call(method, path, body=None, *, key=None, session=me, csrf=True, query="", raw=None, **extra):
+                data = raw if raw is not None else b"" if body is None else json.dumps(body).encode()
                 environ = {"REQUEST_METHOD": method, "PATH_INFO": "/api/v1" + path,
                            "QUERY_STRING": query, "HTTP_ORIGIN": origin,
                            "HTTP_SEC_FETCH_SITE": "same-origin",
@@ -39,9 +41,9 @@ class ReportPostgresTests(unittest.TestCase):
                     if csrf:
                         environ["HTTP_X_CSRF_TOKEN"] = session.csrf_token
                 captured = {}
-                raw = b"".join(app(environ, lambda status, headers: captured.update(
+                answer = b"".join(app(environ, lambda status, headers: captured.update(
                     status=int(status[:3]), headers={k.lower(): v for k, v in headers})))
-                return captured["status"], captured["headers"], json.loads(raw)
+                return captured["status"], captured["headers"], json.loads(answer or b"null")
 
             self.client, self.application, self.proof = client, application, me
             check(call, requests)
@@ -67,6 +69,11 @@ class ReportPostgresTests(unittest.TestCase):
     def _denied(self, reason):
         return self._count("audit.audit_event", "outcome='denied' AND resource_type='R22' "
                            "AND reason_code='%s'" % reason)
+
+    def _source_events(self):
+        """Audit of the evidence read itself, which a withheld answer must keep."""
+        return (self._count("audit.audit_event", "event_type='measurement.aggregate_access'"),
+                self._count("audit.audit_event", "outcome='denied' AND resource_type='R13'"))
 
     @staticmethod
     def body(request, **changes):
@@ -165,6 +172,8 @@ class ReportPostgresTests(unittest.TestCase):
                     "release of another run": (small["run_id"], release, other, self.body(small)),
                     "run of another scope": (large["run_id"], release, context, self.body(small)),
                     "numbers in the context": (large["run_id"], release, {**context, "n": 15}, self.body(large)),
+                    "a nested number": (large["run_id"], release, {**context, "period": {
+                        **context["period"], "n": 15}}, self.body(large)),
                     "another source": (large["run_id"], release, {**context, "source_refs": [
                         {"kind": "approved_import_batch", "ref": str(uuid4())}]}, self.body(large))}.items():
                 with self.subTest(name), self.assertRaises(denied):
@@ -178,21 +187,26 @@ class ReportPostgresTests(unittest.TestCase):
 
         self._with_app(check)
 
-    def _withheld_after(self, change, evidence=None):
+    def _withheld_after(self, change, evidence=None, refused_source=False):
         def check(call, requests):
             _, report = self._create(call, requests[1])
             change(requests[1]["run_id"])
             before, denied = self._state(), self._denied("report_withheld")
+            accesses, refusals = self._source_events()
             self.assertEqual(call("GET", "/reports/" + report["id"])[::2], (200, WITHHELD))
             self.assertEqual(self._denied("report_withheld"), denied + 1)
+            self.assertEqual(self._source_events(), (accesses + 1, refusals + refused_source))
+            events = self._count("audit.audit_event")
             self.assertEqual(call("GET", "/reports")[2], EMPTY)
+            # Known to be withheld, so it is neither replayed nor audited as a denial.
+            self.assertEqual(self._count("audit.audit_event"), events)
             # A refused replay records no new release.
             self.assertEqual(self._state()[:2], before[:2])
 
         self._with_app(check, evidence=evidence)
 
     def test_stale_run_withholds_a_stored_report(self):
-        self._withheld_after(self._stale)
+        self._withheld_after(self._stale, refused_source=True)
 
     def test_incomplete_history_withholds_a_stored_report(self):
         self._withheld_after(lambda run: self._admin(
@@ -371,3 +385,114 @@ class ReportPostgresTests(unittest.TestCase):
             self.assertEqual(call("GET", "/reports", query="limit=1")[2], {**EMPTY, "data": reports[:1]})
 
         self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_evidence_fault_keeps_its_refusal_and_lists_nothing(self):
+        def check(call, requests):
+            reports = sorted((self._create(call, request)[1] for request in requests),
+                             key=lambda report: report["id"])
+            broken = reports[0]["context"]["run_ref"]
+            from qisha.modules.m11 import release_postgres
+            real = release_postgres.member_evidence
+
+            def evidence(request, row):
+                if request["run_id"] == broken:
+                    raise ValueError("release_evidence_mismatch")
+                return real(request, row)
+
+            with mock.patch.object(release_postgres, "member_evidence", side_effect=evidence):
+                accesses, refusals = self._source_events()
+                self.assertEqual(call("GET", "/reports/" + reports[0]["id"])[::2], (200, WITHHELD))
+                self.assertEqual(self._source_events(), (accesses + 1, refusals + 1))
+                denied = self._denied("report_withheld")
+                self.assertEqual(call("GET", "/reports")[2], {**EMPTY, "data": reports[1:]})
+                first = call("GET", "/reports", query="limit=1")[2]
+                self.assertEqual((first["data"], first["page"]["has_more"]), ([], True))
+                cursor = first["page"]["next_cursor"]
+                self.assertNotIn(cursor, [report["id"] for report in reports])
+                self.assertEqual(call("GET", "/reports", query="limit=1&cursor=" + cursor)[2],
+                                 {**EMPTY, "data": reports[1:]})
+                # Leaving a row out of a permitted list is not a refused access.
+                self.assertEqual(self._denied("report_withheld"), denied)
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_list_examines_a_bounded_number_of_reports(self):
+        def check(call, requests):
+            reports = sorted((self._create(call, request)[1] for request in requests),
+                             key=lambda report: report["id"])
+            accesses = self._source_events()[0]
+            with mock.patch("qisha.modules.m11.report_postgres._MAX_EXAMINED", 1):
+                page = call("GET", "/reports", query="limit=200")[2]
+            self.assertEqual(page, {"data": reports[:1], "page": {
+                "has_more": True, "next_cursor": reports[0]["id"]}})
+            self.assertEqual(self._source_events()[0], accesses + 1)
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_identical_report_reuses_its_snapshot(self):
+        def check(call, requests):
+            headers, first = self._create(call, requests[1])
+            headers, second = self._create(call, requests[1])
+            self.assertEqual(second, first)
+            self.assertNotIn("idempotent-replayed", headers)
+            self.assertEqual(self._count("gov.report_snapshot"), 1)
+            self.assertEqual(self._count("m11_private.report_request"), 2)
+            self.assertEqual(self._count("audit.audit_event", "event_type='report.generated'"), 2)
+
+        self._with_app(check)
+
+    def test_concurrent_requests_under_one_key_generate_once(self):
+        def check(call, requests):
+            key, results = str(uuid4()), []
+            threads = [threading.Thread(target=lambda: results.append(
+                call("POST", "/reports", self.body(requests[1]), key=key))) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            self.assertEqual([result[0] for result in results], [201] * 3)
+            self.assertEqual([result[2] for result in results], [results[0][2]] * 3)
+            self.assertEqual(results[0][2]["state"], "available")
+            self.assertEqual(sum("idempotent-replayed" in result[1] for result in results), 2)
+            self.assertEqual(self._count("gov.report_snapshot"), 1)
+            self.assertEqual(self._count("audit.audit_event", "event_type='report.generated'"), 1)
+
+        self._with_app(check)
+
+    def test_authority_is_checked_before_the_body_and_the_key(self):
+        def check(call, requests):
+            reviewer, body = self.client.sign_in("reviewer"), self.body(requests[1])
+            foreign = {**body, "rows": [], "scope": {**body["scope"], "group_id": str(uuid4())}}
+            unsafe = ({"raw": b"{"}, {"body": []}, {"body": body, "key": ""},
+                      {"body": body, "CONTENT_TYPE": "text/plain"})
+            for number, options in enumerate(unsafe, 1):
+                options = {"body": None, **options}
+                sent = options.pop("body")
+                with self.subTest(options):
+                    refusal = call("POST", "/reports", sent, csrf=False, **options)
+                    self.assertEqual((refusal[0], refusal[2]["code"]), (403, "csrf_rejected"))
+                    refusal = call("POST", "/reports", sent, session=reviewer, **options)
+                    self.assertEqual((refusal[0], refusal[2]["code"]), (403, "forbidden"))
+                    self.assertEqual((self._denied("csrf_rejected"), self._denied("forbidden")),
+                                     (number, number))
+            for number, options in enumerate(({}, {"key": ""}), 1):
+                self.assertEqual(call("POST", "/reports", foreign, **options)[0], 404)
+                self.assertEqual(self._denied("not_found"), number)
+            self.assertEqual(call("POST", "/reports", raw=b"{")[0], 400)
+            self.assertEqual(call("POST", "/reports", {**body, "rows": []})[0], 422)
+
+        self._with_app(check)
+
+    def test_a_results_fault_keeps_its_log_event(self):
+        def check(call, requests):
+            for path, event in (("/calculation-runs/%s/metrics" % requests[1]["run_id"], "results_request_failed"),
+                                ("/reports", "reports_request_failed")):
+                with mock.patch("qisha.modules.m11.release_postgres.release_projection",
+                                side_effect=RuntimeError("secret detail")), self.assertLogs(
+                                    "qisha.modules.m11.results_http", "ERROR") as logs:
+                    post = path == "/reports"
+                    self.assertEqual(call("POST" if post else "GET", path,
+                                          self.body(requests[1]) if post else None)[0], 503)
+                self.assertIn(event + " type=RuntimeError", logs.output[0])
+
+        self._with_app(check)

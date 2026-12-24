@@ -49,6 +49,15 @@ def _body(environ):
         raise _Refused(400, "malformed_request") from None
 
 
+def _requested_scope(body):
+    """The exact scope a refused body names, if it names one."""
+    try:
+        scope = body["scope"]
+        return {key: str(UUID(scope[key])) for key in _SCOPE}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def _create_request(body):
     """The caller chooses a report and a scope, never a number, a proof or a run.
 
@@ -79,6 +88,11 @@ def _page(environ):
 def create_reports_app(*, open_application, session_policy):
     service = ReportService(open_application=open_application)
 
+    def authorize(proof, csrf, scope=None):
+        refusal = service.authorize(proof, csrf, scope)
+        if refusal:
+            raise _Refused(_REFUSALS[refusal], refusal)
+
     def dispatch(environ):
         match = _PATH.match(environ.get("PATH_INFO", ""))
         if not match:
@@ -92,8 +106,17 @@ def create_reports_app(*, open_application, session_policy):
         if normalized is None or not proof:
             raise _Refused(401, "unauthenticated")
         if method == "POST":
-            request = _create_request(_body(environ))
-            key = _uuid(normalized.get("idempotency-key"))
+            # Session, CSRF and role come before the body; the scope comes before its schema.
+            authorize(proof, csrf)
+            body = _body(environ)
+            try:
+                request = _create_request(body)
+                key = _uuid(normalized.get("idempotency-key"))
+            except _Refused:
+                scope = _requested_scope(body)
+                if scope is not None:
+                    authorize(proof, csrf, scope)
+                raise
             outcome = service.generate(proof, csrf, key, request)
         elif report_id is None:
             limit, cursor = _page(environ)
@@ -108,4 +131,4 @@ def create_reports_app(*, open_application, session_policy):
         return (201 if method == "POST" else 200, outcome.payload,
                 (("Idempotent-Replayed", "true"),) if outcome.replayed else ())
 
-    return problem_app(dispatch)
+    return problem_app(dispatch, "reports_request_failed")

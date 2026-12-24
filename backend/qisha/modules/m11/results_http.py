@@ -89,10 +89,11 @@ def create_results_app(*, open_application, session_policy):
         read = service.metrics if metrics else service.run
         return read(proof, run_id)
 
-    return problem_app(lambda environ: (200, dispatch(environ), ()))
+    return problem_app(lambda environ: (200, dispatch(environ), ()),
+                       "results_request_failed")
 
 
-def problem_app(dispatch):
+def problem_app(dispatch, fault_event):
     """WSGI shell shared by M11: dispatch returns (status, payload, headers) or refuses."""
     def app(environ, start_response):
         language = _language(environ)
@@ -108,7 +109,7 @@ def problem_app(dispatch):
                             if str(error) == "result_unauthenticated" else (404, "not_found"))
             payload = {"code": code}
         except Exception as error:
-            _log.error("m11_request_failed type=%s", type(error).__name__)
+            _log.error("%s type=%s", fault_event, type(error).__name__)
             status, payload = 503, {"code": "unavailable"}
         if failed:
             payload.update(type="about:blank", status=status, request_id=request_id,
