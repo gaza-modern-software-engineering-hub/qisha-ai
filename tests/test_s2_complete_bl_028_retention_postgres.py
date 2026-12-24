@@ -1,4 +1,6 @@
 """PostgreSQL proof for retention schedule proposals (migration 048)."""
+import io
+import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 ENABLED = os.getenv("QISHA_BL025_POSTGRES") == "1"
+PATH = "/api/v1/retention-schedules"
 PROPOSE = "SELECT app.m14_propose_retention_schedule(%s,%s,%s,%s,%s,%s)"
 LIST = "SELECT app.m14_list_retention_schedules(%s)"
 READERS = ("OrgAdmin", "MEOfficer", "ExpertApprover")
@@ -242,6 +245,38 @@ class RetentionSchedulePostgresTests(unittest.TestCase):
         self.assertEqual(functions, [
             (name, True, ["search_path=pg_catalog"], True, False, "qisha_f05_03_owner")
             for name in ("m14_list_retention_schedules", "m14_propose_retention_schedule")])
+
+    def test_mounted_routes_use_the_current_session(self):
+        from qisha.composition import create_app, create_postgres_retention_app
+        from qisha.modules.m01.session import SessionPolicy
+        from test_f05_04_session import ORIGIN, POLICY
+        policy, actor = SessionPolicy(**POLICY), self.session()
+        manager = self.session("TrainingManager")
+        app = create_app(sessions=SimpleNamespace(policy=policy), retention_app=create_postgres_retention_app(
+            open_application=self.application, session_policy=policy))
+
+        def call(method, who, body=None, path=PATH):
+            captured, raw = {}, json.dumps(body).encode()
+            data = b"".join(app({
+                "REQUEST_METHOD": method, "PATH_INFO": path, "CONTENT_TYPE": "application/json",
+                "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw),
+                "HTTP_COOKIE": "__Host-qisha_session=" + who.proof, "HTTP_X_CSRF_TOKEN": who.csrf,
+                "HTTP_ORIGIN": ORIGIN, "HTTP_SEC_FETCH_SITE": "same-origin",
+                "HTTP_IDEMPOTENCY_KEY": str(uuid4()),
+            }, lambda status, headers: captured.update(status=int(status[:3]))))
+            return captured["status"], json.loads(data)
+
+        body = {"data_category": "sessions", "justification": {"code": "synthetic_reason"}}
+        status, created = call("POST", actor, body)
+        self.assertEqual(status, 201, created)
+        status, listing = call("GET", actor)
+        self.assertEqual((status, listing["data"]), (200, [created]))
+        self.assertEqual(call("POST", actor, {**body, "period": "P1Y"})[0], 422)
+        self.assertEqual([call(method, manager, body)[0] for method in ("GET", "POST")], [403, 403])
+        self.assertEqual(self.denials(manager), ["no_rule", "no_rule"])
+        for path in (PATH + "/" + created["id"] + "/approve", "/api/v1/deletion-jobs"):
+            self.assertEqual(call("POST", actor, {}, path)[0], 404)
+        self.assertEqual(self.rows(), 1)
 
 
 if __name__ == "__main__":

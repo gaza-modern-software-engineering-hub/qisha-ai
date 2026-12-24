@@ -319,7 +319,7 @@ try {
         if ($Full) {
             $expectedCounts['test_s1_bl_001_program_create_postgres'] = 24
             $expectedCounts['test_s1_bl_024_program_read_postgres'] = 22
-            if ($Imports) { $expectedCounts['test_s2_complete_bl_028_retention_postgres'] = 11 }
+            if ($Imports) { $expectedCounts['test_s2_complete_bl_028_retention_postgres'] = 12 }
             if ($Recommendations) {
                 $expectedCounts['test_s2_complete_bl_003_postgres'] = 5
                 $expectedCounts['test_s2_bl_008_postgres'] = 5

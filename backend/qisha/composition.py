@@ -153,8 +153,8 @@ def _valid_factor(data):
             and isinstance(assertion, str) and 1 <= len(assertion) <= 4096)
 
 
-def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, allowed_origins=(),
-               retry_after=None):
+def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, retention_app=None,
+               allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
     A trusted optional limiter returns a positive Retry-After delay or None.
@@ -208,6 +208,8 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, a
                               ("Access-Control-Allow-Credentials", "true")]
                 return results_app(
                     env, lambda status, headers: start_response(status, [*headers, *extra]))
+            if retention_app is not None and path == "/api/v1/retention-schedules":
+                return retention_app(env, start_response)
             if audit_app is not None and (
                     path in ("/api/v1/audit-events", "/api/v1/audit/chain-status")
                     or path.startswith("/api/v1/audit-events/")):
@@ -420,6 +422,12 @@ def create_postgres_results_app(*,open_application,session_policy):
     """Calculation-run reads; disclosure is decided by the M11 release ledger."""
     from qisha.modules.m11.ports import create_results_app
     return create_results_app(open_application=open_application,session_policy=session_policy)
+
+
+def create_postgres_retention_app(*, open_application, session_policy):
+    """Retention schedule list and non-effective proposals; approval stays closed."""
+    from qisha.modules.m14.ports import create_retention_app
+    return create_retention_app(open_application=open_application, session_policy=session_policy)
 
 
 def create_metrics_profile(*,service,resolve_principal,permit,proof_key):
