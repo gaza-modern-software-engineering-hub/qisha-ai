@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pipeline/l2/service/requirements.lock ./requirements.lock
 # colorama/tzdata are Windows-only extras; the lock was produced on Windows
-RUN pip install --no-cache-dir --only-binary=:all: -r requirements.lock
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r requirements.lock
 # source only: no datasets, evidence or restricted folders (see Dockerfile.dockerignore)
 COPY pipeline ./pipeline
 RUN useradd --system --uid 10001 qisha && mkdir -p /var/lib/qisha/artifacts && chown -R qisha /var/lib/qisha

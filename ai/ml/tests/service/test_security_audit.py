@@ -104,6 +104,14 @@ class Configuration(unittest.TestCase):
             self.assertEqual(kit.svc_config.load(env).max_token_seconds, 3600)
             self.assertEqual(kit.svc_config.load(dict(env, ML_AUTH_MAX_TOKEN_SECONDS="7200")).max_token_seconds, 7200)
 
+    def test_the_container_installs_only_packages_whose_hash_is_pinned(self):
+        lock = (ML / "pipeline" / "l2" / "service" / "requirements.lock").read_text(encoding="utf-8").replace("\\\n", " ")
+        lines = [x for x in lock.splitlines() if x.strip() and not x.lstrip().startswith("#")]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, r"==\S+\s+--hash=sha256:[0-9a-f]{64}")
+        self.assertIn("--require-hashes", (ML / "docker" / "Dockerfile").read_text(encoding="utf-8"))
+
     def test_only_the_database_and_setup_containers_see_the_administrator_password(self):
         text = (ML / "docker" / "compose.yaml").read_text(encoding="utf-8")
         blocks = dict(re.findall(r"^  (\w+):[^\n]*\n((?:(?:    .*)?\n)+)", text, re.M))
