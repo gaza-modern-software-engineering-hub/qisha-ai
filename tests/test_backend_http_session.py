@@ -4,6 +4,7 @@ import json
 import threading
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from wsgiref.simple_server import make_server
 
@@ -25,7 +26,7 @@ class HttpSessionTests(unittest.TestCase):
         self.identity = IDENTITY
         self.assigned_roles = {Role.TRAINER, Role.TRAINING_MANAGER}
         self.tenant_label = session.TenantLabel("L2", True, "Synthetic institution")
-        service = session.SessionService(
+        self.service = service = session.SessionService(
             policy=session.SessionPolicy(
                 idle_lifetime=timedelta(minutes=10),
                 absolute_lifetime=timedelta(hours=1),
@@ -191,6 +192,27 @@ class HttpSessionTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"].split(";")[0], "application/problem+json")
         status, _, _ = self.call("GET", "/api/v1/session", cookie=cookie)
         self.assertEqual(status, 200)
+
+    def test_refused_sign_in_does_not_reveal_a_correct_password(self):
+        self.service._policy = replace(self.service.policy, mfa_option=session.MfaOption.DISABLED)
+        sensitive = replace(IDENTITY, role=Role.ORG_ADMIN)
+        self.identity = sensitive
+        self.assigned_roles = {Role.ORG_ADMIN}
+        self.service._authenticate = lambda handle, password: (
+            sensitive if (handle, password) == ("synthetic-user", "synthetic-password") else None)
+        replies = []
+        for password in ("synthetic-password", "synthetic-wrong-password"):
+            _, headers, issued = self.call("GET", "/api/v1/session/csrf")
+            status, headers, payload = self.call(
+                "POST", "/api/v1/session", {"login_handle": "synthetic-user", "password": password},
+                self.cookie_header(headers), issued["csrf_token"])
+            self.assertNotIn("Set-Cookie", headers)
+            payload.pop("request_id")
+            replies.append((status, payload))
+        self.assertEqual(replies[0], replies[1])
+        self.assertEqual((replies[0][0], replies[0][1]["code"]), (401, "invalid_credentials"))
+        self.assertEqual([event.reason_code for event in self.audit if event.reason_code],
+                         ["mfa_policy_denied", "invalid_credentials"])
 
     def test_expired_session_is_rejected(self):
         cookie, _ = self.login()
