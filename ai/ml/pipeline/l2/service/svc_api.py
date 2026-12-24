@@ -3,6 +3,7 @@
 The 22 operations of the v1.21 proposed contract keep their paths and operation ids; additions carry x-added-in."""
 import contextlib
 import hmac
+import os
 import json
 import queue
 import time
@@ -233,10 +234,24 @@ def create_app(settings=None, pool_size=8):
             out["artifacts"] = "not_writable"
         return out
 
+    def restore_state():
+        try:
+            with pool.unit() as unit:
+                for tenant in sorted({e["tenant"] for e in unit._entries()}):
+                    with unit.session(tenant):
+                        if unit.fs.read(("tenants", tenant, "identity.json")) is not None and unit.pending(tenant):
+                            return "pending"
+            return "ok"
+        except (db.Unavailable, bs.Refused, psycopg.Error):
+            return "unavailable"
+
     @app.get("/ready", operation_id="ready", tags=["service"])
     def ready():
         deps = dependencies()
         ok = all(deps[k] == "ok" for k in ("database", "schema", "platform", "artifacts"))
+        if ok and os.environ.get("ML_DELETION_LEDGER_FILE"):
+            deps["restore_reconciliation"] = restore_state()
+            ok = deps["restore_reconciliation"] == "ok"
         return JSONResponse({"ready": ok, "dependencies": deps}, status_code=200 if ok else 503)
 
     @app.get("/metrics", operation_id="metrics", tags=["service"], response_class=PlainTextResponse)

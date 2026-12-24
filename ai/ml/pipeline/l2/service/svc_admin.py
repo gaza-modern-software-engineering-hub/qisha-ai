@@ -12,6 +12,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_paths  # noqa: E402,F401
 import svc_config  # noqa: E402
 import svc_db as db  # noqa: E402
+import svc_keys  # noqa: E402
+import svc_ledger  # noqa: E402
+import svc_restore  # noqa: E402
+import svc_retention  # noqa: E402
+import q21_refs  # noqa: E402
 
 LOGINS = {"qisha_api_login": ("qisha_app",), "qisha_worker_login": ("qisha_app", "qisha_worker")}
 
@@ -79,6 +84,19 @@ def main(argv=None):
     sub.add_parser("init")
     sub.add_parser("create-logins")
     sub.add_parser("enrol-learner-ref-keys")
+    g = sub.add_parser("generate-learner-ref-key", help="writes a NEW key file; never replaces one")
+    g.add_argument("out")
+    g.add_argument("key_id")
+    g.add_argument("--previous", default=None)
+    sub.add_parser("learner-ref-status")
+    sub.add_parser("upgrade-learner-refs")
+    sub.add_parser("init-ledger")
+    pl_ = sub.add_parser("prune-ledger")
+    pl_.add_argument("keep_seconds", type=int)
+    sub.add_parser("reconcile-restore")
+    ra = sub.add_parser("retain-artifacts")
+    ra.add_argument("policy")
+    ra.add_argument("--execute", action="store_true", help="without this flag nothing is changed (dry run)")
     r = sub.add_parser("register-tenant")
     r.add_argument("tenant")
     r.add_argument("--rights", default=None)
@@ -98,10 +116,31 @@ def main(argv=None):
     if a.cmd == "dev-token":
         print(dev_token(svc_config.load(), a.tenant, a.subject, a.roles))
         return 0
+    if a.cmd == "generate-learner-ref-key":
+        q21_refs.provision(a.out, a.key_id, a.previous)
+        print(json.dumps({"written": a.out, "active_key_id": a.key_id}))
+        return 0
+    if a.cmd in ("init-ledger", "prune-ledger"):
+        ledger = svc_ledger.Ledger.from_env()
+        if ledger is None:
+            raise SystemExit("ML_DELETION_LEDGER_FILE is required")
+        print(json.dumps({"initialised": ledger.path} if a.cmd == "init-ledger" and ledger.init() is None else {"pruned": ledger.prune(a.keep_seconds)}))
+        return 0
+    if a.cmd == "reconcile-restore":
+        print(json.dumps(svc_restore.reconcile(svc_config.load())))
+        return 0
     url = os.environ.get("ML_ADMIN_DATABASE_URL")
     if not url:
         raise SystemExit("ML_ADMIN_DATABASE_URL is required")
-    if a.cmd == "enrol-learner-ref-keys":
+    if a.cmd == "learner-ref-status":
+        print(json.dumps(svc_keys.status(url, svc_config.load())))
+    elif a.cmd == "upgrade-learner-refs":
+        print(json.dumps(svc_keys.upgrade_refs(url, svc_config.load())))
+    elif a.cmd == "retain-artifacts":
+        settings = svc_config.load()
+        with db.connect(url) as conn:
+            print(json.dumps(svc_retention.run(conn, settings.artifact_root, svc_retention.load_policy(a.policy, settings.environment), a.execute)))
+    elif a.cmd == "enrol-learner-ref-keys":
         print(json.dumps(enrol_learner_ref_keys(url, svc_config.load())))
     elif a.cmd == "migrate":
         db.migrate(url)

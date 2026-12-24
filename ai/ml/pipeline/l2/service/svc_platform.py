@@ -8,6 +8,7 @@ import svc_obs as obs
 import svc_paths  # noqa: F401
 import q21_base as bs
 import q21_refs
+import svc_ledger
 import q21_platform as pl
 from svc_artifacts import LocalArtifactStore
 from svc_store import DbCanonicalStore, DbLocks, DbStore
@@ -23,6 +24,76 @@ class ServicePlatform(pl.Platform):
         store = self.db_store = DbStore(conn, LocalArtifactStore(settings.artifact_root))
         super().__init__(None, settings.policy, store=store, canon=DbCanonicalStore(conn), locks=DbLocks(conn))
         self.refs = q21_refs.load(os.environ.get("ML_LEARNER_REF_KEY_FILE"))  # PROPOSAL: unset means disabled
+        self.ledger = svc_ledger.Ledger.from_env()  # unset means disabled
+        self._exempt = 0
+
+    # -- restore gate and deletion ledger -----------------------------------------------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _ungated(self):
+        """For the operations that bring a restored database up to date."""
+        self._exempt += 1
+        try:
+            yield
+        finally:
+            self._exempt -= 1
+
+    def _auth(self, ctx, tenant_id=None, roles=None):
+        t = super()._auth(ctx, tenant_id, roles)
+        if self.ledger is not None and not self._exempt and self.pending(t):
+            raise db.Unavailable("restore_reconciliation_required")
+        return t
+
+    def _entries(self, t=None):
+        try:
+            return self.ledger.entries(t)
+        except bs.Refused as err:
+            raise db.Unavailable(str(err)) from None
+
+    def _record(self, entry):
+        """Written before the database commits: a crash leaves at worst an entry to be applied again, never a deletion the ledger does not know."""
+        if self.ledger is None:
+            return
+        with db.advisory_lock(self.conn, "deletion-ledger"):
+            if any(all(e.get(k) == v for k, v in entry.items()) for e in self._entries(entry["tenant"])):
+                return
+            try:
+                self.ledger.append(entry)
+            except (OSError, bs.Refused):
+                raise db.Unavailable(svc_ledger.UNAVAILABLE) from None
+
+    def pending(self, t):
+        """Ledger entries of this tenant that the database does not show."""
+        out, doc = [], None
+        for e in self._entries(t):
+            if e["kind"] == "deletion":
+                done = self.conn.execute("SELECT 1 FROM qisha_ml.deletion_receipts WHERE tenant_id = %s AND category = %s AND job_id = %s AND schedule_version_ref = %s",
+                                         (t, e["category"], e["job_id"], e["schedule_version_ref"])).fetchone() is not None
+            else:
+                doc = self._revocations(t) if doc is None else doc
+                held = set(doc[e["scope"]])
+                done = all(i in held or (e["scope"] == "learners" and not i.startswith(q21_refs.MARKS) and held & set(self._candidates(t, i))) for i in e["ids"])
+            if not done:
+                out.append(e)
+        return out
+
+    def apply(self, t, e):
+        with self._ungated():
+            if e["kind"] == "deletion":
+                self.delete_learner_data(self.context(t, "operator-restore", [pl.PLAT_REV]), e["category"], e["job_id"], e["schedule_version_ref"])
+                return
+            rv = self._revocations(t)
+            rv[e["scope"]] = sorted(set(rv[e["scope"]]) | set(e["ids"]))
+            rv["log"].append({"scope": e["scope"], "ids": sorted(e["ids"]), "reason": "REAPPLIED_AFTER_RESTORE", "tick": self.clock(), "by": "operator-restore"})
+            self.fs.write(("tenants", t, "revocations.json"), rv)
+            self._event(t, "REVOCATION", actor_role="platform_operator", scope=e["scope"], count=len(e["ids"]), reason="REAPPLIED_AFTER_RESTORE")
+            self._propagate_revocation(t)
+
+    def revoke(self, ctx, scope, ids, reason, tenant_id=None):
+        with self._ungated():
+            out = super().revoke(ctx, scope, ids, reason, tenant_id)
+        t = ctx.tenant
+        self._record({"tenant": t, "kind": "revocation", "scope": scope, "ids": sorted(self._learner_ref(t, i) for i in ids) if scope == "learners" else sorted(ids)})
+        return out
 
     # -- serving guard ----------------------------------------------------------------------------------------------------------------------------------------------
     def _gates(self, t, rec, activation=False):
@@ -89,7 +160,8 @@ class ServicePlatform(pl.Platform):
         """Deletes the tenant's learner-level data (canonical records, quarantine, prediction log, dataset snapshots) and returns a verifiable receipt; a replay of the same
         (category, job, schedule) returns the same receipt. Whether the deletion is AUTHORISED (an approved retention schedule, who may ask) is the caller's decision: this
         only verifies the caller's tenant and role. Models trained on the deleted datasets lose their lineage and are revoked."""
-        t = self._auth(ctx, tenant_id, (pl.PLAT_REV,))
+        with self._ungated():
+            t = self._auth(ctx, tenant_id, (pl.PLAT_REV,))
         if category not in self.DELETION_CATEGORIES:
             raise bs.Refused("deletion_category_unsupported")
         bs.safe_id(job_id, "job_id")
@@ -100,6 +172,7 @@ class ServicePlatform(pl.Platform):
                                        (t, category, job_id, schedule_version_ref)).fetchone() is not None
             body = self.conn.execute("SELECT qisha_ml.delete_learner_data(%s, %s, %s)", (t, job_id, schedule_version_ref)).fetchone()[0]
             receipt = json.loads(body)
+            self._record({"tenant": t, "kind": "deletion", "category": category, "job_id": job_id, "schedule_version_ref": schedule_version_ref})
             models = self._propagate_revocation(t)
             if not replay:
                 self._event(t, "LEARNER_DATA_DELETED", job_id=job_id, verification_ref=receipt["verification_ref"], models_revoked=models)
