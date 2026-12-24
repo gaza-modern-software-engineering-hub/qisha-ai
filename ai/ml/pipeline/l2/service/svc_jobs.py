@@ -22,6 +22,7 @@ import svc_config  # noqa: E402
 import svc_db as db  # noqa: E402
 import svc_obs as obs  # noqa: E402
 import q21_base as bs  # noqa: E402
+from svc_limits import TooManyRequests  # noqa: E402
 from svc_platform import ServicePlatform  # noqa: E402
 
 ACTIVE = ("VALIDATING", "RUNNING", "EVALUATING")
@@ -53,10 +54,21 @@ def get(conn, job_id):
     return _job(conn.execute("SELECT " + COLUMNS + " FROM qisha_ml.jobs WHERE job_id = %s", (job_id,)).fetchone())
 
 
-def enqueue(conn, tenant, kind, payload, identity, correlation_id, max_attempts=3):
+def enqueue(conn, tenant, kind, payload, identity, correlation_id, max_attempts=3, max_pending=0):
     """Idempotent: an identical request with a live or completed job returns that job. Returns (job, created)."""
     key = bs.sha({"kind": kind, "payload": payload})
     job_id = "J-" + uuid.uuid4().hex[:20]
+    with conn.transaction():
+        if max_pending:  # one tenant must not fill the shared queue; a repeated request is not a new job
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("queue:" + tenant,))
+            known, pending = conn.execute("SELECT count(*) FILTER (WHERE idempotency_key = %s AND state NOT IN ('FAILED', 'CANCELLED', 'RECOVERY_REQUIRED')), "
+                                          "count(*) FILTER (WHERE state IN ('QUEUED', 'VALIDATING', 'RUNNING', 'EVALUATING')) FROM qisha_ml.jobs WHERE tenant_id = %s", (key, tenant)).fetchone()
+            if not known and pending >= max_pending:
+                raise TooManyRequests("training_queue_full", 60)
+        return _insert(conn, job_id, tenant, kind, key, payload, identity, correlation_id, max_attempts)
+
+
+def _insert(conn, job_id, tenant, kind, key, payload, identity, correlation_id, max_attempts):
     for _ in range(3):
         row = conn.execute("INSERT INTO qisha_ml.jobs (job_id, tenant_id, kind, idempotency_key, payload, principal, roles, correlation_id, state, max_attempts) "
                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'QUEUED', %s) ON CONFLICT (tenant_id, idempotency_key) WHERE state NOT IN ('FAILED', 'CANCELLED', 'RECOVERY_REQUIRED') DO NOTHING RETURNING " + COLUMNS,

@@ -38,6 +38,9 @@ class Settings:
     jwks_min_refresh_seconds: int = 30  # unknown key id -> at most one re-read of the JWKS file per interval
     jwks_max_age_seconds: int = 300  # keys are re-read at least this often while the service is in use, so a removed (revoked) key stops being trusted
     max_token_seconds: int = 86400  # tokens whose exp - iat is longer are refused
+    rate_limit_per_minute: int = 0  # requests of one tenant per process and minute; 0 = off
+    ready_cache_seconds: int = 0  # how long one readiness answer is reused; 0 = always measured
+    max_queued_jobs: int = 20  # unfinished training and evaluation jobs of one tenant
 
 
 def load(env=None):
@@ -81,8 +84,15 @@ def load(env=None):
         policy = dict(sim.POLICY)
     else:
         raise ConfigError("ML_POLICY_FILE is required in production (the built-in policy values are synthetic)")
+    strict = mode_env == "production"
+
+    def number(name, default):
+        return int(e.get(name) or default)
+
     return Settings(environment=mode_env, database_url=e["ML_DATABASE_URL"], artifact_root=e["ML_ARTIFACT_ROOT"], auth_mode=auth, issuer=e["ML_AUTH_ISSUER"], audience=e["ML_AUTH_AUDIENCE"],
                     algorithms=algs, public_key=public_key, jwks_file=jwks, dev_secret=secret, tenant_claim=e.get("ML_AUTH_TENANT_CLAIM", "tenant_id"), roles_claim=e.get("ML_AUTH_ROLES_CLAIM", "roles"),
                     serving_mode=serving, policy=policy, lock_timeout_ms=int(e.get("ML_LOCK_TIMEOUT_MS", "10000")), max_body_bytes=int(e.get("ML_MAX_BODY_BYTES", "2000000")),
                     metrics_token=e.get("ML_METRICS_TOKEN", ""), jwks_min_refresh_seconds=int(e.get("ML_AUTH_JWKS_MIN_REFRESH_SECONDS", "30")),
-                    max_token_seconds=int(e.get("ML_AUTH_MAX_TOKEN_SECONDS", "86400")), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))
+                    max_token_seconds=number("ML_AUTH_MAX_TOKEN_SECONDS", 3600 if strict else 86400),
+                    rate_limit_per_minute=number("ML_RATE_LIMIT_PER_MINUTE", 600 if strict else 0), ready_cache_seconds=number("ML_READY_CACHE_SECONDS", 5 if strict else 0),
+                    max_queued_jobs=number("ML_MAX_QUEUED_JOBS_PER_TENANT", 20), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))

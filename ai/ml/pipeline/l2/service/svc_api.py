@@ -10,7 +10,7 @@ import time
 import uuid
 
 import psycopg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBearer
@@ -20,9 +20,10 @@ import svc_paths  # noqa: F401
 import svc_config
 import svc_db as db
 import svc_jobs as jobs
-from svc_limits import BodyLimitMiddleware
+from svc_limits import BodyLimitMiddleware, RateLimiter, TooManyRequests
 import svc_models as m
 import svc_obs as obs
+import canon_schema as cs
 import q21_base as bs
 import q21_objectives as ob
 import q21_train as tr
@@ -101,8 +102,10 @@ def create_app(settings=None, pool_size=8):
         pool.close()
         obs.event("service_stopped")
 
-    errors = {c: {"model": m.ErrorBody} for c in (401, 403, 404, 409, 422, 503)}
-    app = FastAPI(title="QISHA ML service", version=svc_config.SERVICE_VERSION, lifespan=lifespan,
+    limiter, ready_cache = RateLimiter(settings.rate_limit_per_minute), {}
+    errors = {c: {"model": m.ErrorBody} for c in (401, 403, 404, 409, 422, 429, 503)}
+    hidden = {"docs_url": None, "redoc_url": None, "openapi_url": None} if settings.environment == "production" else {}
+    app = FastAPI(title="QISHA ML service", version=svc_config.SERVICE_VERSION, lifespan=lifespan, **hidden,
                   description="Institutional adaptive learning (QALE) over persisted canonical data. Tenant, principal and roles come only from the bearer token. No cross-tenant learning, "
                               "no automatic activation. With the default serving mode no model built from simulated evidence is ever served.")
     app.state.settings, app.state.pool, app.state.metrics = settings, pool, metrics
@@ -124,6 +127,8 @@ def create_app(settings=None, pool_size=8):
         seconds = time.perf_counter() - started
         metrics.observe_request(route, request.method if request.method in ("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS") else "OTHER", response.status_code, seconds)
         response.headers["X-Correlation-ID"] = request.state.correlation_id
+        response.headers["Cache-Control"] = "no-store"  # answers hold tenant and learner data
+        response.headers["X-Content-Type-Options"] = "nosniff"
         obs.event("request", correlation_id=request.state.correlation_id, operation=route, method=request.method, status=response.status_code, duration_ms=round(seconds * 1000, 1),
                   error_code=getattr(request.state, "error_code", None))
         return response
@@ -146,6 +151,20 @@ def create_app(settings=None, pool_size=8):
     @app.exception_handler(db.Unavailable)
     async def on_unavailable(request, err):
         return _error(request, 503, "unavailable", str(err), "temporarily unavailable; retry", True)
+
+    @app.exception_handler(TooManyRequests)
+    async def on_too_many(request, err):
+        response = _error(request, 429, "rate_limit", str(err), "too many requests; retry later", True)
+        response.headers["Retry-After"] = str(err.retry_after)
+        return response
+
+    @app.exception_handler(psycopg.DataError)
+    async def on_data(request, err):  # for example a NUL character, which the database cannot hold
+        return _error(request, 422, "validation", "invalid_request", "a value cannot be processed")
+
+    @app.exception_handler(cs.SchemaError)
+    async def on_schema(request, err):  # an identifier or value the canonical schema rejects, outside ingestion; submitted values are not echoed
+        return _error(request, 422, "validation", "invalid_request", "a value does not satisfy the canonical schema")
 
     @app.exception_handler(psycopg.OperationalError)
     async def on_database(request, err):
@@ -175,6 +194,7 @@ def create_app(settings=None, pool_size=8):
     def operate(request, tenant_id, fn, atomic=False, audit_as=None):
         """Authenticate, scope the connection to the token's tenant, refuse a different path tenant (audited), run fn(unit, ctx)."""
         who = identity_of(request)
+        limiter.check(who.tenant)
         with pool.unit() as unit:
             outcome = "OK"
             known = False
@@ -248,17 +268,21 @@ def create_app(settings=None, pool_size=8):
 
     @app.get("/ready", operation_id="ready", tags=["service"])
     def ready():
+        cached = ready_cache.get("answer")  # an unauthenticated probe must not cost a database connection every time
+        if cached and time.monotonic() - cached[0] < settings.ready_cache_seconds:
+            return JSONResponse(cached[1], status_code=cached[2])
         deps = dependencies()
         ok = all(deps[k] == "ok" for k in ("database", "schema", "platform", "artifacts"))
         if ok and os.environ.get("ML_DELETION_LEDGER_FILE"):
             deps["restore_reconciliation"] = restore_state()
             ok = deps["restore_reconciliation"] == "ok"
-        return JSONResponse({"ready": ok, "dependencies": deps}, status_code=200 if ok else 503)
+        ready_cache["answer"] = (time.monotonic(), {"ready": ok, "dependencies": deps}, 200 if ok else 503)
+        return JSONResponse(ready_cache["answer"][1], status_code=ready_cache["answer"][2])
 
     @app.get("/metrics", operation_id="metrics", tags=["service"], response_class=PlainTextResponse)
     def read_metrics(request: Request):
         if settings.metrics_token:
-            if not hmac.compare_digest(request.headers.get("authorization", ""), "Bearer " + settings.metrics_token):
+            if not hmac.compare_digest(request.headers.get("authorization", "").encode("utf-8"), ("Bearer " + settings.metrics_token).encode("utf-8")):  # bytes: non-ASCII text raises
                 raise Unauthenticated("metrics_token_required")
         elif settings.environment == "production":
             raise bs.Denied("metrics_disabled_without_ML_METRICS_TOKEN")
@@ -291,7 +315,7 @@ def create_app(settings=None, pool_size=8):
         return operate(request, tenant_id, lambda u, c: u.quarantine_summary(c))
 
     @op("GET", "/feature-compatibility", "getFeatureCompatibility", ANY)
-    def compatibility(tenant_id: str, request: Request, as_of: float | None = None):
+    def compatibility(tenant_id: str, request: Request, as_of: float | None = Query(None, allow_inf_nan=False)):
         return operate(request, tenant_id, lambda u, c: u.feature_compatibility(c, as_of))
 
     @op("GET", "/data-quality", "getDataQuality", ANY, added=True)
@@ -363,7 +387,7 @@ def create_app(settings=None, pool_size=8):
                 raise bs.Refused("strategy_unknown")
             check_datasets(u, c, objective, body.dataset_ids)
             payload = dict(body.model_dump(), objective=objective, partition=_numbers(body.partition))
-            job, created = jobs.enqueue(u.conn, c.tenant, "train", payload, Identity(c.tenant, c.principal, c.roles), request.state.correlation_id)
+            job, created = jobs.enqueue(u.conn, c.tenant, "train", payload, Identity(c.tenant, c.principal, c.roles), request.state.correlation_id, max_pending=settings.max_queued_jobs)
             return dict(jobs.public(job), replayed=not created)
         return operate(request, tenant_id, run, False, "requestTraining")  # one INSERT: it must not wait for a running job's tenant lock
 
@@ -375,7 +399,7 @@ def create_app(settings=None, pool_size=8):
             if rec["state"] != "EVALUATION_REQUIRED":
                 raise bs.Refused("candidate_not_awaiting_evaluation")
             payload = dict(version=version, objective=rec["objective"], dataset_ids=body.dataset_ids, partition=_numbers(body.partition))
-            job, created = jobs.enqueue(u.conn, c.tenant, "evaluate", payload, Identity(c.tenant, c.principal, c.roles), request.state.correlation_id)
+            job, created = jobs.enqueue(u.conn, c.tenant, "evaluate", payload, Identity(c.tenant, c.principal, c.roles), request.state.correlation_id, max_pending=settings.max_queued_jobs)
             return dict(jobs.public(job), replayed=not created)
         return operate(request, tenant_id, run, False, "evaluateCandidate")
 
@@ -453,7 +477,7 @@ def create_app(settings=None, pool_size=8):
         return operate(request, tenant_id, run)
 
     @op("GET", "/objectives/{objective}/monitoring", "getMonitoring", "institution_requester or reviewer")
-    def monitoring(tenant_id: str, objective: str, request: Request, now: float | None = None):
+    def monitoring(tenant_id: str, objective: str, request: Request, now: float | None = Query(None, allow_inf_nan=False)):
         def run(u, c):
             out = u.monitor(c, objective, now)
             usage = u.conn.execute("SELECT count(*), avg(score), avg((score >= threshold)::int) FROM qisha_ml.prediction_log WHERE tenant_id = %s AND objective = %s", (c.tenant, objective)).fetchone()

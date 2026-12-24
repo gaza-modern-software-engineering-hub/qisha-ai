@@ -27,22 +27,36 @@ services:
     mem_limit: 512m
     build: {context: .., dockerfile: docker/Dockerfile}
     depends_on: {setup: {condition: service_completed_successfully}}
-    env_file: .env
-    environment:
+    environment: &service_env   # listed one by one: the .env file holds every password, the administrator's included
+      ML_ENV: ${ML_ENV:-production}
+      ML_AUTH_MODE: ${ML_AUTH_MODE:-jwt}
+      ML_AUTH_ISSUER: ${ML_AUTH_ISSUER}
+      ML_AUTH_AUDIENCE: ${ML_AUTH_AUDIENCE}
+      ML_AUTH_DEV_SECRET: ${ML_AUTH_DEV_SECRET:-}
+      ML_AUTH_JWKS_FILE: ${ML_AUTH_JWKS_FILE:-}
+      ML_AUTH_PUBLIC_KEY_FILE: ${ML_AUTH_PUBLIC_KEY_FILE:-}
+      ML_POLICY_FILE: ${ML_POLICY_FILE:-}
+      ML_SERVING_MODE: ${ML_SERVING_MODE:-real}
+      ML_METRICS_TOKEN: ${ML_METRICS_TOKEN:-}
+      ML_LEARNER_REF_KEY_FILE: ${ML_LEARNER_REF_KEY_FILE:-}
+      ML_DELETION_LEDGER_FILE: ${ML_DELETION_LEDGER_FILE:-}
       ML_DATABASE_URL: postgresql://qisha_api_login@db:5432/qisha_ml
       PGPASSWORD: ${ML_API_DB_PASSWORD}
       ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     ports: ["127.0.0.1:8000:8000"]
     volumes: [artifacts:/var/lib/qisha/artifacts]
   worker:
     mem_limit: 1g
     build: {context: .., dockerfile: docker/Dockerfile}
     depends_on: {setup: {condition: service_completed_successfully}}
-    env_file: .env
     environment:
+      <<: *service_env
       ML_DATABASE_URL: postgresql://qisha_worker_login@db:5432/qisha_ml
       PGPASSWORD: ${ML_WORKER_DB_PASSWORD}
-      ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     command: ["python", "pipeline/l2/service/svc_jobs.py"]
     healthcheck: {disable: true}
     volumes: [artifacts:/var/lib/qisha/artifacts]
