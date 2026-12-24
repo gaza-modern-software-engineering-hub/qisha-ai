@@ -13,19 +13,19 @@ from .storage import Stale
 
 _CASE_ESCALATION_PATH = r"/api/v1/quarantine-cases/([a-f0-9-]+)/escalate"
 _CASE_PROBLEMS = {
-    "malformed_request": ("Malformed request", "ط·ظ„ط¨ ط؛ظٹط± طµط§ظ„ط­"),
-    "unknown_parameter": ("Unknown parameter", "ظ…ط¹ط§ظ…ظ„ ط؛ظٹط± ظ…ط¹ط±ظˆظپ"),
-    "unauthenticated": ("Authentication required", "ط§ظ„ظ…طµط§ط¯ظ‚ط© ظ…ط·ظ„ظˆط¨ط©"),
-    "csrf_rejected": ("Request verification failed", "طھط¹ط°ظ‘ط± ط§ظ„طھط­ظ‚ظ‚ ظ…ظ† ط§ظ„ط·ظ„ط¨"),
-    "not_found": ("Not Found", "ط؛ظٹط± ظ…ظˆط¬ظˆط¯"),
-    "state_conflict": ("State conflict", "طھط¹ط§ط±ط¶ ط§ظ„ط­ط§ظ„ط©"),
-    "idempotency_key_reused": ("Idempotency key already used", "ط§ط³طھظڈط®ط¯ظ… ظ…ظپطھط§ط­ ظ…ظ†ط¹ ط§ظ„طھظƒط±ط§ط± ظ…ط³ط¨ظ‚ط§ظ‹"),
-    "precondition_failed": ("Precondition failed", "ظپط´ظ„ ط§ظ„ط´ط±ط· ط§ظ„ظ…ط³ط¨ظ‚"),
-    "payload_too_large": ("Request too large", "ط§ظ„ط·ظ„ط¨ ظƒط¨ظٹط± ط¬ط¯ط§ظ‹"),
-    "unsupported_media_type": ("Unsupported media type", "ظ†ظˆط¹ ط§ظ„ظ…ط­طھظˆظ‰ ط؛ظٹط± ظ…ط¯ط¹ظˆظ…"),
-    "validation_failed": ("Validation failed", "ظپط´ظ„ ط§ظ„طھط­ظ‚ظ‚"),
-    "precondition_required": ("Precondition required", "ط§ظ„ط´ط±ط· ط§ظ„ظ…ط³ط¨ظ‚ ظ…ط·ظ„ظˆط¨"),
-    "unavailable": ("Service unavailable", "ط§ظ„ط®ط¯ظ…ط© ط؛ظٹط± ظ…طھط§ط­ط©"),
+    "malformed_request": ("Malformed request", "طلب غير صالح"),
+    "unknown_parameter": ("Unknown parameter", "معامل غير معروف"),
+    "unauthenticated": ("Authentication required", "المصادقة مطلوبة"),
+    "csrf_rejected": ("Request verification failed", "تعذّر التحقق من الطلب"),
+    "not_found": ("Not Found", "غير موجود"),
+    "state_conflict": ("State conflict", "تعارض الحالة"),
+    "idempotency_key_reused": ("Idempotency key already used", "استُخدم مفتاح منع التكرار مسبقاً"),
+    "precondition_failed": ("Precondition failed", "فشل الشرط المسبق"),
+    "payload_too_large": ("Request too large", "الطلب كبير جداً"),
+    "unsupported_media_type": ("Unsupported media type", "نوع المحتوى غير مدعوم"),
+    "validation_failed": ("Validation failed", "فشل التحقق"),
+    "precondition_required": ("Precondition required", "الشرط المسبق مطلوب"),
+    "unavailable": ("Service unavailable", "الخدمة غير متاحة"),
 }
 
 

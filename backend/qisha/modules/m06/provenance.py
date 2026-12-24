@@ -12,6 +12,7 @@ from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
 from .engine import compute
 from .engine_v1 import compute as compute_v1
+from .engine_v2 import compute as compute_v2
 from .projection import project_metrics
 
 _INPUTS = {
@@ -20,8 +21,12 @@ _INPUTS = {
 }
 _BINDINGS = {"source", "scope", "versions"}
 # A semantic engine change requires a new version and a retained handler to replay this one.
-_ENGINE_VERSION = "S1-BL-026/2"
-_ENGINE_HANDLERS = {"S1-BL-026/1": compute_v1, _ENGINE_VERSION: compute}
+_ENGINE_VERSION = "S1-BL-026/3"
+_ENGINE_HANDLERS = {
+    "S1-BL-026/1": compute_v1, "S1-BL-026/2": compute_v2, _ENGINE_VERSION: compute,
+}
+# Raw-unit sources started with version two; stored runs keep that version.
+_RAW_SOURCE_ENGINES = {"S1-BL-026/2", _ENGINE_VERSION}
 _REQUIRED_INPUTS = _BINDINGS | {"eligible", "observations"}
 _DEFINITIONS = {"skills", "skill-maps", "instruments", "targets", "attempt-policies"}
 _STATES = {"current", "stale", "superseded"}
@@ -111,7 +116,7 @@ def _manifest(snapshot):
     if set(versions) != expected_keys:
         raise ValueError("version_set_required")
     definitions = versions["definitions"]
-    if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION
+    if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) not in _RAW_SOURCE_ENGINES
             or snapshot.get("bounds") is not None or snapshot.get("target") is not None
             or not _identifier(snapshot.get("raw_unit"))
             or snapshot.get("applicability") not in (None, {})
