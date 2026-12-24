@@ -40,6 +40,7 @@ services:
       ML_METRICS_TOKEN: ${ML_METRICS_TOKEN:-}
       ML_LEARNER_REF_KEY_FILE: ${ML_LEARNER_REF_KEY_FILE:-}
       ML_DELETION_LEDGER_FILE: ${ML_DELETION_LEDGER_FILE:-}
+      ML_TENANT_CONTEXT_KEY_FILE: ${ML_TENANT_CONTEXT_KEY_FILE:-}
       ML_DATABASE_URL: postgresql://qisha_api_login@db:5432/qisha_ml
       PGPASSWORD: ${ML_API_DB_PASSWORD}
       ML_ARTIFACT_ROOT: /var/lib/qisha/artifacts

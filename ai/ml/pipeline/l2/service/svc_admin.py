@@ -11,6 +11,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_paths  # noqa: E402,F401
 import svc_config  # noqa: E402
+import svc_context  # noqa: E402
 import svc_db as db  # noqa: E402
 import svc_keys  # noqa: E402
 import svc_ledger  # noqa: E402
@@ -100,6 +101,11 @@ def main(argv=None):
     sub.add_parser("upgrade-learner-refs")
     sub.add_parser("init-ledger")
     sub.add_parser("bootstrap-roles")
+    gk = sub.add_parser("generate-context-key", help="writes a NEW key file; never replaces one")
+    gk.add_argument("out")
+    et = sub.add_parser("enable-tenant-context", help="accept only signed tenant context (keys of this file)")
+    et.add_argument("key_file")
+    sub.add_parser("disable-tenant-context")
     pl_ = sub.add_parser("prune-ledger")
     pl_.add_argument("keep_seconds", type=int)
     sub.add_parser("reconcile-restore")
@@ -129,6 +135,10 @@ def main(argv=None):
         q21_refs.provision(a.out, a.key_id, a.previous)
         print(json.dumps({"written": a.out, "active_key_id": a.key_id}))
         return 0
+    if a.cmd == "generate-context-key":
+        svc_context.provision(a.out)
+        print(json.dumps({"written": a.out}))
+        return 0
     if a.cmd in ("init-ledger", "prune-ledger"):
         ledger = svc_ledger.Ledger.from_env()
         if ledger is None:
@@ -143,6 +153,10 @@ def main(argv=None):
         raise SystemExit("ML_ADMIN_DATABASE_URL is required")
     if a.cmd == "bootstrap-roles":
         bootstrap_roles(url)
+    elif a.cmd == "enable-tenant-context":
+        svc_context.enable(url, svc_context.load_keys(a.key_file))
+    elif a.cmd == "disable-tenant-context":
+        svc_context.disable(url)
     elif a.cmd == "learner-ref-status":
         print(json.dumps(svc_keys.status(url, svc_config.load())))
     elif a.cmd == "upgrade-learner-refs":

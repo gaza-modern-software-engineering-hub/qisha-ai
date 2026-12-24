@@ -4,6 +4,7 @@ import os
 
 import psycopg
 
+import svc_context
 import svc_paths  # noqa: F401
 
 SCHEMA_HEAD = "0003"
@@ -41,7 +42,7 @@ def assert_restricted(conn):
 
 def set_tenant(conn, tenant_id):
     """Row-level security reads this setting; an empty value matches no row."""
-    conn.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant_id or "",))
+    conn.execute("SELECT set_config('app.tenant_id', %s, false), set_config('app.tenant_sig', %s, false)", (tenant_id or "", svc_context.signature_for(conn, tenant_id)))
 
 
 @contextlib.contextmanager
