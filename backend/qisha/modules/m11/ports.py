@@ -18,6 +18,22 @@ def create_results_app(**bindings):
     return create(**bindings)
 
 
+def create_reports_app(**bindings):
+    """API-RP-01/02/03 bound to the current session and the release ledger."""
+    from .report_http import create_reports_app as create
+    return create(**bindings)
+
+
+def generate_report(sql, session_proof, csrf, key, request):
+    """Generate one report inside the caller's open application transaction.
+
+    Commit before using the outcome: a refusal is returned, not raised, so that
+    its audit event persists.
+    """
+    from .report_postgres import generate_in_transaction
+    return generate_in_transaction(sql, session_proof, csrf, key, request)
+
+
 def create_result_release_service(**bindings):
     """Bind the history-aware release of persisted R13 results."""
     from .release_postgres import ResultReleaseService
