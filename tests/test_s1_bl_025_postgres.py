@@ -567,23 +567,30 @@ class StorageTests(unittest.TestCase):
         self.refused(pg.ADMIN, insert % "NULL,1,'raw_score'", "23502")
         self.refused(pg.APP, insert % "'rejected',1,'raw_score'", "42501")
 
-    def test_migration_upgrades_populated_diagnostics(self):
+    def reapply(self, name, undo):
+        """Return the populated schema to its previous shape, then upgrade it."""
         import psycopg
         from pathlib import Path
-        batch, counts = self.validated()
-        migration = Path(__file__).parents[1] / "infra/local/049_m05_import_diagnostics.sql"
+        migration = Path(__file__).parents[1] / "infra/local" / name
         with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
                              user=pg.ADMIN, autocommit=True) as db, db.transaction():
-            db.execute("""
-                DROP TRIGGER batch_header_order ON "import".import_batch;
-                DROP TRIGGER diagnostic_column ON "import".row_diagnostic;
-                DROP FUNCTION "import".guard_header_order(), "import".guard_diagnostic_column();
-                ALTER TABLE "import".import_batch DROP COLUMN header_order;
-                ALTER TABLE "import".row_diagnostic DROP COLUMN fate, DROP COLUMN column_position,
-                    DROP COLUMN permitted_header;
-            """)
+            db.execute(undo)
             db.execute(migration.read_text(encoding="utf-8"))
             self.assertEqual(db.execute("SELECT current_user::text").fetchone()[0], pg.ADMIN)
+
+    def upgrade_diagnostics(self):
+        self.reapply("049_m05_import_diagnostics.sql", """
+            DROP TRIGGER batch_header_order ON "import".import_batch;
+            DROP TRIGGER diagnostic_column ON "import".row_diagnostic;
+            DROP FUNCTION "import".guard_header_order(), "import".guard_diagnostic_column();
+            ALTER TABLE "import".import_batch DROP COLUMN header_order;
+            ALTER TABLE "import".row_diagnostic DROP COLUMN fate, DROP COLUMN column_position,
+                DROP COLUMN permitted_header;
+        """)
+
+    def test_migration_upgrades_populated_diagnostics(self):
+        batch, counts = self.validated()
+        self.upgrade_diagnostics()
         # The order of a file staged before the upgrade is unknown, never guessed.
         self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), [dict(
             row_locator=2, column_position=None, permitted_header=None,
@@ -596,3 +603,221 @@ class StorageTests(unittest.TestCase):
             self.store.read(self.scope, str(uuid4()), "diagnostics")
         self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
                                      "WHERE event_type='import.denied' AND outcome='denied'"), ["1"])
+
+    def test_batch_staged_before_upgrade_validates_without_positions(self):
+        batch, _ = self.score_batch()
+        self.upgrade_diagnostics()
+        counts = self.validate_scores(self.command(batch, "validate", 2))
+        rows = self.store.read(self.scope, batch, "diagnostics")
+        self.assertEqual({row["column_position"] for row in rows}, {None})
+        self.assertEqual([(row["row_locator"], row["permitted_header"]) for row in rows], [
+            (2, "raw_score"), (3, "raw_score"), (4, None), (5, None), (6, None),
+            (7, "trainee_pseudo_id"), (8, None), (9, "assessment_timestamp")])
+        self.validate_scores(self.command(batch, "commit", 4, counts, "commit"))
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["committed"])
+
+    def officer(self, tenant=pg.TENANT_A, cohort=pg.COHORT):
+        """A second, fully authorized officer with an independent session."""
+        from qisha.modules.m05.storage import Store
+        user, approver, role, proof = (str(uuid4()) for _ in range(4))
+        program = self.scope["program_id"]
+        self.db.rows(pg.ADMIN, f"""
+            INSERT INTO core.cohort (tenant_id,id,program_id,cohort_code,period) VALUES
+                ('{tenant}','{cohort}','{program}','L2-Other','[2030-01-01,2030-02-01)')
+                ON CONFLICT DO NOTHING;
+            INSERT INTO core.user_account VALUES ('{tenant}','{user}',1,true),('{tenant}','{approver}',1,true);
+            INSERT INTO gov.role_assignment
+              (tenant_id,id,user_id,role,program_id,cohort_id,validity,requested_by,approved_by,audit_ref)
+              VALUES ('{tenant}','{role}','{user}','MEOfficer','{program}','{cohort}',
+                      tstzrange(now()-interval '1 day',NULL),'{user}','{approver}','{uuid4()}');
+            INSERT INTO core.staff_assignment (tenant_id,id,user_id,program_id,cohort_id,duty,validity)
+              VALUES ('{tenant}','{uuid4()}','{user}','{program}','{cohort}','me',
+                      tstzrange(now()-interval '1 day',NULL));
+            INSERT INTO core.session
+              (tenant_id,id,user_id,role_assignment_id,token_sha256,csrf_sha256,auth_epoch,
+               idle_expires_at,absolute_expires_at,step_up_expires_at)
+              VALUES ('{tenant}','{uuid4()}','{user}','{role}',sha256(convert_to('{proof}','UTF8')),
+                      sha256(convert_to('synthetic-csrf','UTF8')),1,now()+interval '1 hour',
+                      now()+interval '2 hours',now()+interval '1 hour');
+        """)
+
+        def authority(db, scope, action):
+            db.execute("SELECT app.bind_session(%s)", ("l2-session-" + tenant[-1],))
+            db.execute("SELECT set_config('qisha.import_session_proof', %s, true)", (proof,))
+            return tenant, user
+        return Store(self.connect, authority, self.audit, lambda *args: True), user
+
+    def test_diagnostics_are_closed_to_other_creators_cohorts_and_tenants(self):
+        batch, _ = self.score_batch()
+        self.validate_scores(self.command(batch, "validate", 2))
+        self.assertEqual(len(self.store.read(self.scope, batch, "diagnostics")), 8)
+        other = str(uuid4())
+        for name, tenant, cohort in (("creator", pg.TENANT_A, pg.COHORT), ("cohort", pg.TENANT_A, other),
+                                     ("tenant", pg.TENANT_B, pg.COHORT)):
+            with self.subTest(name):
+                store, user = self.officer(tenant, cohort)
+                scope = dict(self.scope, cohort_id=cohort)
+                self.assertEqual(store.read(scope), [])
+                with self.assertRaises(PermissionError):
+                    store.read(scope, batch, "diagnostics")
+                self.assertEqual(self.db.rows(pg.ADMIN, f"""
+                    SELECT tenant_id::text || outcome FROM audit.audit_event
+                    WHERE event_type='import.denied' AND actor_id='{user}'
+                """), [tenant + "denied"])
+
+    def test_revocation_during_a_read_is_denied_and_audited(self):
+        batch, _ = self.validated()
+        for number, view in enumerate(("diagnostics", "records", "summary"), 1):
+            with self.subTest(view):
+                seen = []
+
+                def current(db, scope, action, actor):
+                    seen.append(action)
+                    return seen.count(("read", view, batch)) < 2
+                self.store.current = current
+                with self.assertRaises(PermissionError):
+                    self.store.read(self.scope, batch, view)
+                self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event "
+                                             "WHERE event_type='import.denied'"), [str(number)])
+
+    def test_failed_denial_audit_is_signalled_without_values(self):
+        from unittest.mock import patch
+        with patch("qisha.modules.m12.ports.append_import_denial",
+                   side_effect=RuntimeError("SYN-L2-SECRET")):
+            with self.assertLogs("qisha.modules.m05.storage", "ERROR") as logs:
+                with self.assertRaises(PermissionError):
+                    self.store.read(self.scope, str(uuid4()), "diagnostics")
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["import.denial_audit_failed RuntimeError"])
+        self.assertIsNone(logs.records[0].exc_info)
+
+    def lease(self, job):
+        """Claim once as the dispatcher; return the proof and any server warning."""
+        proof = str(uuid4())
+        result = self.db.query(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
+                                         f"sha256(convert_to('{proof}', 'UTF8')))")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return proof, result.stderr
+
+    def crash(self, job):
+        self.db.rows(pg.ADMIN, "UPDATE core.job SET lease_expires_at=clock_timestamp()-interval '1 second' "
+                               f"WHERE id='{job}' AND state='leased'")
+
+    def job(self, job):
+        return self.db.rows(pg.ADMIN, f"SELECT state,attempts,max_attempts,last_error_code FROM core.job "
+                                      f"WHERE id='{job}'")[0]
+
+    def exhaust(self, job):
+        for attempts in range(3):
+            proof, warning = self.lease(job)
+            self.assertEqual((self.job(job), warning), (f"leased|{attempts}|3|", ""))
+            self.crash(job)
+        dead, warning = self.lease(job)
+        self.assertEqual(self.job(job), "dead|3|3|lease_expired")
+        self.assertIn("qisha.job.dead", warning)
+        self.assertNotIn("SYN-L2", warning)
+        for stale in (proof, dead):
+            self.db.rejected(pg.WORKER, f"SELECT app.bind_worker_lease('{stale}')", "42501")
+        self.db.rejected(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}','{job}',"
+                                   "sha256('x'::bytea))", "42501")
+
+    def verify_chain(self):
+        import psycopg
+        from qisha.modules.m12.import_chain import import_chain_hash
+        with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
+                             user=pg.ADMIN) as db:
+            previous = "0" * 64
+            for *fields, prior, digest in db.execute("""
+                SELECT tenant_id::text,id,event_type,actor_id,resource_id,outcome,reason_code,versions,
+                       justification_ref::text,prev_hash,event_hash FROM audit.audit_event
+                WHERE event_hash IS NOT NULL ORDER BY chain_seq"""):
+                self.assertEqual((prior, digest), (previous, import_chain_hash(previous, *fields)))
+                previous = digest
+
+    def failures(self):
+        return self.db.rows(pg.ADMIN, "SELECT event_type,reason_code,actor_id,versions FROM audit.audit_event "
+                                      "WHERE outcome='failed'")
+
+    def test_crashed_validation_stops_at_the_attempt_bound(self):
+        batch, counts = self.validated()
+        job = self.command(batch, "validate", 4, key="again")
+        self.exhaust(job)
+        self.assertEqual(self.failures(), ["import.validation_failed|validation_unavailable|"
+                                           + self.actor + "|{6}"])
+        summary = self.store.read(self.scope, batch)
+        self.assertEqual((summary["state"], summary["version"], summary["job"]["state"]),
+                         ("staged", 6, "dead"))
+        # Results of the superseded validation are not shown as current.
+        self.assertNotIn("fate_counts", summary)
+        self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), [])
+        self.assertEqual(self.work(self.command(batch, "validate", 6, key="recover")), counts)
+        self.verify_chain()
+
+    def test_crashed_commit_stops_at_the_attempt_bound(self):
+        batch, counts = self.validated()
+        self.exhaust(self.command(batch, "commit", 4, counts, "commit"))
+        self.assertEqual(self.failures(), ["import.commit_failed|lease_expired|" + self.actor + "|{6}"])
+        summary = self.store.read(self.scope, batch)
+        self.assertEqual((summary["state"], summary["fate_counts"]), ("commit_failed", counts))
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM measurement.observation"), ["0"])
+        self.verify_chain()
+
+    def test_lost_authority_cannot_retry_forever(self):
+        batch, counts = self.validated()
+        job = self.command(batch, "commit", 4, counts, "commit")
+        self.allowed = False
+        for _ in range(3):
+            with self.assertRaises(PermissionError):
+                self.work(job)
+            self.crash(job)
+        self.lease(job)
+        self.assertEqual(self.job(job), "dead|3|3|lease_expired")
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_failed"])
+        self.assertEqual(self.effects, [])
+
+    def test_cancellation_wins_over_the_attempt_bound(self):
+        batch = self.create()
+        self.upload(batch, b"pseudo_id\nSYN-L2-913\n")
+        job = self.command(batch, "validate", 2)
+        for _ in range(3):
+            self.lease(job)
+            self.crash(job)
+        with self.connect() as db, db.transaction():
+            self.authority(db, self.scope, "cancel")
+            db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
+            self.db.rejected(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}','{job}',"
+                                       "sha256('x'::bytea))", "55P03")
+        self.assertEqual(self.job(job), "leased|2|3|")
+        self.command(batch, "cancel", 3, key="cancel")
+        self.assertEqual(self.job(job), "cancelled|2|3|")
+        self.assertEqual(self.failures(), [])
+
+    def test_attempt_bound_upgrades_populated_jobs(self):
+        batch, counts = self.validated()
+        job = self.command(batch, "commit", 4, counts, "commit")
+        self.lease(job)
+        self.reapply("054_m05_job_attempt_bound.sql", """
+            DROP TRIGGER job_dead ON core.job;
+            DROP FUNCTION "import".close_dead_job();
+            DROP POLICY dead_job_batch_read ON "import".import_batch;
+            DROP POLICY dead_job_batch_update ON "import".import_batch;
+            DROP POLICY dead_job_audit_head ON audit.audit_event;
+            DROP POLICY dead_job_audit ON audit.audit_event;
+            ALTER TABLE core.job DROP COLUMN attempts, DROP COLUMN max_attempts, DROP COLUMN last_error_code,
+                DROP CONSTRAINT job_state_check, DROP CONSTRAINT job_check;
+            ALTER TABLE core.job ADD CONSTRAINT job_state_check
+                CHECK (state IN ('ready','leased','succeeded','cancelled')),
+                ADD CONSTRAINT job_check CHECK (
+                (state IN ('ready','cancelled') AND lease_owner IS NULL AND lease_digest IS NULL
+                    AND lease_expires_at IS NULL AND completed_xid IS NULL)
+                OR (state IN ('leased','succeeded') AND lease_epoch > 0 AND lease_owner IS NOT NULL
+                    AND lease_digest IS NOT NULL AND lease_expires_at IS NOT NULL
+                    AND ((state='succeeded') = (completed_xid IS NOT NULL))));
+        """)
+        self.assertEqual(self.job(job), "leased|0|3|")
+        self.crash(job)
+        self.work(job)
+        self.assertEqual(self.job(job), "succeeded|1|3|")
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["committed"])
+        for change in ("attempts=4", "state='dead'"):
+            self.db.rejected(pg.ADMIN, f"UPDATE core.job SET {change} WHERE id='{job}'", "23514")

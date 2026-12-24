@@ -1,9 +1,13 @@
 """Transactional cohort import adapter for the disposable synthetic profile."""
 from hashlib import sha256
+from logging import getLogger
 from uuid import uuid4
 
 from .import_gate import template_content_sha256
 from .lifecycle import Conflict, fingerprint
+
+
+_LOGGER = getLogger(__name__)
 
 
 class Stale(Conflict):
@@ -63,10 +67,7 @@ class Store:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))",
                        (actor[0] + ":" + lock_key,))
         if check:
-            try:
-                self._check(db, scope, action, actor)
-            except PermissionError:
-                raise _Denied(actor, action) from None
+            self._check(db, scope, action, actor)
         return actor
 
     def _audit_denial(self, scope, denied, batch=None):
@@ -79,29 +80,39 @@ class Store:
                 except _Denied:
                     tenant, actor = denied.actor
                 if (tenant, actor) != denied.actor:
-                    return
+                    raise PermissionError
                 append_import_denial(db, tenant, actor,
                                      denied.action if isinstance(denied.action, str) else "read",
                                      batch)
-        except Exception:
-            pass
+        except Exception as error:
+            # Class name only: driver messages can carry row values.
+            _LOGGER.error("import.denial_audit_failed %s", type(error).__name__)
 
     def _read_role(self, db, scope, action, actor):
         role = db.execute("""
             SELECT app.status_read_role(%s,%s,%s,%s,%s)
         """, (scope["program_id"], scope["cohort_id"], action[1], *actor)).fetchone()[0]
-        if role is None or self.current(db, scope, action, actor) is not True:
+        try:
+            allowed = role is not None and self.current(db, scope, action, actor) is True
+        except PermissionError:
+            allowed = False
+        if not allowed:
             raise _Denied(actor, action)
         return role
 
     def _check(self, db, scope, action, actor):
         if isinstance(action, tuple) and action[1] in ("quarantine", "case", "trainees"):
             return self._read_role(db, scope, action, actor)
-        if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
-                or not db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
-                                  (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
-                or self.current(db, scope, action, actor) is not True):
-            raise PermissionError
+        try:
+            allowed = (
+                db.execute("SELECT app.import_actor()::text").fetchone()[0] == actor[1]
+                and db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
+                               (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
+                and self.current(db, scope, action, actor) is True)
+        except PermissionError:
+            allowed = False
+        if not allowed:
+            raise _Denied(actor, action)
 
     def create(self, scope, template, key, destination=None):
         if not isinstance(key, str) or not key.strip():
