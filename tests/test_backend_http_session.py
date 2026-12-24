@@ -214,6 +214,14 @@ class HttpSessionTests(unittest.TestCase):
         self.assertEqual([event.reason_code for event in self.audit if event.reason_code],
                          ["mfa_policy_denied", "invalid_credentials"])
 
+    def test_expired_pre_session_gets_the_same_sign_in_refusal(self):
+        _, headers, issued = self.call("GET", "/api/v1/session/csrf")
+        self.now += timedelta(minutes=5)
+        status, _, payload = self.call(
+            "POST", "/api/v1/session", {"login_handle": "synthetic-user", "password": "synthetic-password"},
+            self.cookie_header(headers), issued["csrf_token"])
+        self.assertEqual((status, payload["code"]), (401, "invalid_credentials"))
+
     def test_expired_session_is_rejected(self):
         cookie, _ = self.login()
         self.now += timedelta(minutes=11)
