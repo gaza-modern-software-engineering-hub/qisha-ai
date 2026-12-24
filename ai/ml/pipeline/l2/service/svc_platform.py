@@ -36,8 +36,13 @@ class ServicePlatform(pl.Platform):
 
     # -- persistence details ----------------------------------------------------------------------------------------------------------------------------------------
     def _log_prediction(self, t, objective_name, key, score, threshold):
-        """Append-only and lock-free, so that a running training job never blocks a prediction."""
-        self.conn.execute("INSERT INTO qisha_ml.prediction_log (tenant_id, objective, learner_id, course_id, as_of, model_version, score, threshold, tick) "
+        """Append-only and without the tenant lock, so that a running training job never blocks a prediction. It does share one lock with governed deletion: a row is
+        written only while no deletion is running, and only if none has committed since this prediction read its data."""
+        with self.conn.transaction():
+            self.conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))", ("erase:" + t,))
+            if self.conn.execute("SELECT count(*) FROM qisha_ml.deletion_receipts WHERE tenant_id = %s", (t,)).fetchone()[0] != self.canon._epoch.get(t):
+                raise db.Unavailable("learner_data_deleted_retry")
+            self.conn.execute("INSERT INTO qisha_ml.prediction_log (tenant_id, objective, learner_id, course_id, as_of, model_version, score, threshold, tick) "
                           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING", (t, objective_name, *key, score, threshold, self.clock()))
 
     def _logged_predictions(self, t, objective_name):
@@ -86,7 +91,8 @@ class ServicePlatform(pl.Platform):
             raise bs.Refused("deletion_category_unsupported")
         bs.safe_id(job_id, "job_id")
         bs.safe_id(schedule_version_ref, "schedule_version_ref")
-        with self._locks.get(t):
+        with self._locks.get(t), self.conn.transaction():
+            self.conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("erase:" + t,))  # waits for prediction rows being written
             replay = self.conn.execute("SELECT 1 FROM qisha_ml.deletion_receipts WHERE tenant_id = %s AND category = %s AND job_id = %s AND schedule_version_ref = %s",
                                        (t, category, job_id, schedule_version_ref)).fetchone() is not None
             body = self.conn.execute("SELECT qisha_ml.delete_learner_data(%s, %s, %s)", (t, job_id, schedule_version_ref)).fetchone()[0]
