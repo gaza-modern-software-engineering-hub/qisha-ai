@@ -59,7 +59,7 @@ def tree_sha(dirs):
 def fingerprint():
     src, nfiles = tree_sha(FINGERPRINT_DIRS)
     lock = ROOT / "env" / "research-v1.8.PROPOSED.requirements.txt"
-    return {"release": "v1.22", "source_tree_sha256": src, "source_files": nfiles, "python": sys.version.split()[0], "implementation": platform.python_implementation(),
+    return {"release": "v1.23", "source_tree_sha256": src, "source_files": nfiles, "python": sys.version.split()[0], "implementation": platform.python_implementation(),
             "platform": platform.system() + "-" + platform.machine(), "linux": platform.system() == "Linux",
             "dependency_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest() if lock.exists() else None,
             "linux_status": "RUN_ON_LINUX" if platform.system() == "Linux" else "NOT_RUN_LINUX"}
@@ -71,7 +71,7 @@ def main(argv=None):
     ap.add_argument("--layers")
     a = ap.parse_args(argv)
     fp = fingerprint()
-    run_id = "RUN-V122-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + fp["source_tree_sha256"][:6]
+    run_id = "RUN-V123-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + fp["source_tree_sha256"][:6]
     log_dir = Path(a.log_dir) if a.log_dir else ROOT / "verification" / "runs" / run_id
     log_dir.mkdir(parents=True, exist_ok=True)
     only = None

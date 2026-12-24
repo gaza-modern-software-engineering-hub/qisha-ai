@@ -1,0 +1,19 @@
+# INCOMPLETE — DEVELOPMENT CHECKPOINT — MODEL_UNAVAILABLE
+
+Retention and governed-deletion work (migration 0002) on top of the v1.22 delivery. This is not a release.
+
+- The only recorded run (2026-12-17) was interrupted: it has no summary and no service-layer log. Treat `tests/service/test_retention.py` as NOT VERIFIED.
+- The application retention module is mocked in the tests. Docker and Linux: NOT_RUN.
+- The retention report was written on 2026-12-17; evidence folders it mentions are not included.
+
+## The two v1.23 lines
+
+Common base: the sealed v1.22 release. They are preserved as separate branches; a merge is on `feat/ml-v1.23-merge` (see `../v1.23-merge.md`).
+
+| | `backup/ml-v1.23-checkpoint` | `backup/ml-v1.23-retention` |
+|---|---|---|
+| Purpose | Infrastructure hardening | Retention and governed deletion |
+| Changes | request limits, artifact reconciliation, worker fencing, JWKS and security checks, HTTP rollback, container files | migration `0002_retention_deletion`, deletion API and store, `test_retention.py` |
+| Evidence | Windows: service layer 101/101 in one run; the last full run was not clean | one interrupted run; NOT VERIFIED |
+
+Files changed by both: `svc_api.py`, `svc_config.py`, `svc_db.py`, `svc_platform.py`, `svc_store.py` (under `pipeline/l2/service/`). Merging needs a manual reconciliation of these files, a decision on the migration order and a new test run. Neither has been done.

@@ -8,7 +8,7 @@ v1.23 infrastructure hardening on top of the v1.22 delivery. This is not a relea
 
 ## The two v1.23 lines
 
-Common base: the sealed v1.22 release. They are kept separate and have not been merged.
+Common base: the sealed v1.22 release. They are preserved as separate branches; a merge is on `feat/ml-v1.23-merge` (see `../v1.23-merge.md`).
 
 | | `backup/ml-v1.23-checkpoint` | `backup/ml-v1.23-retention` |
 |---|---|---|

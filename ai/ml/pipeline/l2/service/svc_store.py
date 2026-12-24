@@ -165,8 +165,16 @@ class DbCanonicalStore(st.CanonicalStore):
         super().__init__()
         self.conn = conn
         self._seq = {}
+        self._epoch = {}
 
     def sync(self, tenant):
+        """Catches up from the watermark. Returns True when a governed deletion happened since this unit last looked: everything cached for the tenant is then dropped first."""
+        reset = False
+        epoch = self.conn.execute("SELECT count(*) FROM qisha_ml.deletion_receipts WHERE tenant_id = %s", (tenant,)).fetchone()[0]
+        if self._epoch.get(tenant, epoch) != epoch:
+            self.forget(tenant)
+            reset = True
+        self._epoch[tenant] = epoch
         rows = self.conn.execute("SELECT entity, ingest_key, content_sha, payload, seq FROM qisha_ml.canonical_records WHERE tenant_id = %s AND seq > %s ORDER BY seq",
                                  (tenant, self._seq.get(tenant, 0))).fetchall()
         for entity, key, sha, payload, seq in rows:
@@ -176,6 +184,15 @@ class DbCanonicalStore(st.CanonicalStore):
             self._records.setdefault((tenant, entity), {})[key] = record
             self._digest[key] = sha
             self._seq[tenant] = seq
+        return reset
+
+    def forget(self, tenant):
+        """Drops the in-memory copy of one tenant (after a governed deletion, or a rolled-back transaction); the database is the only truth."""
+        for key in [k for k in self._records if k[0] == tenant]:
+            for ingest_key in self._records.pop(key):
+                self._digest.pop(ingest_key, None)
+        self._seq.pop(tenant, None)
+        self.quarantine = [q for q in self.quarantine if q.get("tenant_id") != tenant]
 
     def ingest(self, entity, record, as_tenant):
         self.sync(as_tenant)

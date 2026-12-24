@@ -46,11 +46,11 @@ def fresh_log_problems(files):
     spec = importlib.util.spec_from_file_location("run_all_mod", str(ROOT / "tests" / "run_all.py"))
     ra = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ra)
-    runs = sorted(d for d in (ROOT / "verification" / "runs").glob("RUN-V122-*") if (d / "summary.json").is_file())
+    runs = sorted(d for d in (ROOT / "verification" / "runs").glob("RUN-V123-*") if (d / "summary.json").is_file())
     if not runs:
-        return ["no fresh RUN-V122 test log directory with summary.json"]
+        return ["no fresh RUN-V123 test log directory with summary.json"]
     if len(runs) != 1:
-        return ["exactly one RUN-V122 log directory must be packaged; found %d" % len(runs)]
+        return ["exactly one RUN-V123 log directory must be packaged; found %d" % len(runs)]
     import json
     rec = json.loads((runs[0] / "summary.json").read_text(encoding="utf-8"))
     now, n = ra.tree_sha(ra.FINGERPRINT_DIRS)

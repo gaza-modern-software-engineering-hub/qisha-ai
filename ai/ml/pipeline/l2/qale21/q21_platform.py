@@ -256,7 +256,14 @@ class Platform:
 
     # ================================================================== revocation and rights ===================================================================
     def _revocations(self, t):
-        return self.fs.read(("tenants", t, "revocations.json"), {"learners": [], "sources": [], "datasets": [], "log": []})
+        doc = self.fs.read(("tenants", t, "revocations.json"), {"learners": [], "sources": [], "datasets": [], "log": []})
+        return dt.hide_revocations(self._nonce, t, doc)  # also covers a document written before references were introduced
+
+    def _learner_ref(self, t, learner_id):
+        return dt.learner_ref(self._nonce, t, learner_id)
+
+    def _row_ref(self, t, row):
+        return dt.row_ref(self._nonce, t, dt.row_key(row))
 
     def _view(self, t):
         rv = self._revocations(t)
@@ -265,7 +272,7 @@ class Platform:
         c = self._vc.get(t)
         if c and c[0] == key:
             return c[1]
-        v = dt.FilteredView(self.canon.view(t), rv["sources"], rv["learners"])
+        v = dt.FilteredView(self.canon.view(t), rv["sources"], rv["learners"], lambda i: self._learner_ref(t, i))
         self._vc[t] = (key, v)
         return v
 
@@ -289,8 +296,9 @@ class Platform:
             bs.safe_id(i, "revoked_id")
         with self._locks.get(t):
             rv = self._revocations(t)
-            rv[scope] = sorted(set(rv[scope]) | set(ids))
-            rv["log"].append({"scope": scope, "ids": sorted(ids), "reason": reason, "tick": self.clock(), "by": ctx.principal})
+            kept = [self._learner_ref(t, i) for i in ids] if scope == "learners" else ids
+            rv[scope] = sorted(set(rv[scope]) | set(kept))
+            rv["log"].append({"scope": scope, "ids": sorted(kept), "reason": reason, "tick": self.clock(), "by": ctx.principal})
             self.fs.write(("tenants", t, "revocations.json"), rv)
             self._event(t, "REVOCATION", actor_role=ctx.roles[0], scope=scope, count=len(ids), reason=reason)
             hit = self._propagate_revocation(t)
@@ -306,7 +314,7 @@ class Platform:
                 return "dataset_missing:" + dsid
             if set(ds["manifest"]["source_ids"]) & set(rv["sources"]):
                 return "dataset_source_revoked:" + dsid
-            if {r["learner_id"] for r in ds["rows"]} & set(rv["learners"]):
+            if rv["learners"] and {self._learner_ref(t, r["learner_id"]) for r in ds["rows"]} & set(rv["learners"]):
                 return "dataset_learner_revoked:" + dsid
         return None
 
@@ -603,16 +611,16 @@ class Platform:
         return out
 
     def _window_problem(self, t, part, evl):
-        keys = {dt.row_key(r) for r in evl}
+        keys = {self._row_ref(t, r) for r in evl}
         for w in self._reservations(t):
             if part["eval_from"] <= w["eval_to"]:
                 return "evaluation_window_not_after_consumed_window"
-            if keys & set(w["member_keys"]):
+            if keys & set(dt.hide_reservation(self._nonce, t, w)["member_keys"]):
                 return "evaluation_cohort_overlaps_consumed_window"
         return None
 
     def _reserve(self, t, cohort_sha, part, evl, version):
-        keys = {dt.row_key(r) for r in evl}
+        keys = {self._row_ref(t, r) for r in evl}
         why = self._window_problem(t, part, evl)
         if why:
             raise EvaluationReuse(why)
