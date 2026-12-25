@@ -20,6 +20,7 @@ class KeyedReferencesInTheService(kit.Base):
         path = os.path.join(tmp.name, "keys.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"active": "k1", "keys": {"k1": "ab" * 32}}, f)
+        os.chmod(path, 0o600)  # the loader refuses a key that other users can read
         client = env.client()
         a = kit.Institution(env, client, "T-K")
         body = {"scope": "learners", "ids": a.ids[1][:1], "reason": "CONSENT_WITHDRAWN"}

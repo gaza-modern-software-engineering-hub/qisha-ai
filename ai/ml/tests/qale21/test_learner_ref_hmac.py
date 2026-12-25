@@ -14,6 +14,7 @@ def ring(tmp, keys, active):
     path = os.path.join(tmp, "keys-%s-%s.json" % (active, "".join(sorted(keys))))
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"active": active, "keys": keys}, f)
+    os.chmod(path, 0o600)  # the loader refuses a key that other users can read
     return refs.load(path)
 
 
@@ -30,6 +31,16 @@ class KeyFile(unittest.TestCase):
             self.assertFalse(os.path.exists(missing))
             with self.assertRaises(bs.Refused):
                 ring(tmp, {"k1": "11" * 8}, "k1")
+
+
+    @unittest.skipUnless(os.name == "posix", "file permission bits are only checked on POSIX")
+    def test_a_key_that_others_can_read_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ring(tmp, {"k1": K1}, "k1")
+            path = os.path.join(tmp, "keys-k1-k1.json")
+            os.chmod(path, 0o640)
+            with self.assertRaises(bs.Refused):
+                refs.load(path)
 
 
 class KeyedReferences(unittest.TestCase):
