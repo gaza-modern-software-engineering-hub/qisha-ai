@@ -148,7 +148,7 @@ class LocalStack(Stack):
             return [["" if v is None else str(v) for v in row] for row in cur.fetchall()] if cur.description else []
 
     def set_artifacts_writable(self, writable):
-        os.chmod(self.work / "artifacts", 0o700 if writable else 0o500)
+        subprocess.run(["chmod", "-R", "u+w" if writable else "u-w", str(self.work / "artifacts")], check=True)
 
     def _tool(self, name, *args):
         subprocess.run([os.path.join(self.pg_local.bin_dir(), name + self.pg_local.EXE)] + list(args), check=True, capture_output=True, timeout=300)
@@ -255,7 +255,7 @@ class ComposeStack(Stack):
         return [line.split("\t") for line in p.stdout.splitlines() if line]
 
     def set_artifacts_writable(self, writable):
-        self.compose("exec", "-T", "api", "chmod", "700" if writable else "500", "/var/lib/qisha/artifacts")
+        self.compose("exec", "-T", "api", "chmod", "-R", "u+w" if writable else "u-w", "/var/lib/qisha/artifacts")
 
     def backup(self):
         self.compose("exec", "-T", "db", "sh", "-c", "pg_dump -U postgres -Fc -f /tmp/backup.dump qisha_ml")
