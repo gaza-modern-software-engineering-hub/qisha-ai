@@ -220,6 +220,8 @@ try {
         '-f', 'infra/local/051_m11_report_export.sql',
         '-f', 'infra/local/047_m15_user_preference.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/049_m05_import_diagnostics.sql', '-f', 'infra/local/054_m05_job_attempt_bound.sql',
+        '-f', 'infra/local/055_m00_job_dispatch.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',
@@ -247,6 +249,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable worker login.' }
         Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
             "127.0.0.1:${port}:${database}:qisha_worker:$workerPassword"
+        )
+    }
+    if ($Imports) {
+        $dispatcherPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+        "ALTER ROLE qisha_dispatcher PASSWORD '$dispatcherPassword';" | & $psql @connection -f -
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the disposable dispatcher login.' }
+        Add-Content -LiteralPath $env:PGPASSFILE -Encoding Ascii -Value (
+            "127.0.0.1:${port}:${database}:qisha_dispatcher:$dispatcherPassword"
         )
     }
     $env:QISHA_INT001_POSTGRES = if ($AuthorityFoundation) { '1' } else { '0' }
@@ -297,7 +307,8 @@ try {
         }
         if ($Imports -and ($Full -or -not $Triage)) {
             $expectedCounts['test_s1_bl_003_statuses'] = 5
-            $expectedCounts['test_s1_bl_025_postgres'] = 19
+            $expectedCounts['test_s1_bl_025_postgres'] = 33
+            $expectedCounts['test_s1_bl_025_dispatch_postgres'] = 23
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
