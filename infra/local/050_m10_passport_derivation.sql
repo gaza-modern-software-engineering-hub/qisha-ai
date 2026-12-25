@@ -269,7 +269,9 @@ REVOKE ALL ON FUNCTION passport.member_evidence(text,text) FROM PUBLIC;
 -- discarded duplicate). A correction that arrives as a new import is therefore never linked.
 -- It is detected only when both imports name the same occurrence, person and attempt but differ
 -- in score or time; the affected dimensions are then flagged. A correction under a new
--- occurrence id cannot be told from new evidence and is not flagged.
+-- occurrence id cannot be told from new evidence and is not flagged. Neither is a removal: when a
+-- corrected import drops an attempt, nothing contradicts the older batch, so its withdrawn value
+-- can still be shown without a flag.
 --
 -- The roster and batch rows are visible only through the exact-transaction read context.
 CREATE FUNCTION passport.passport_dimension_v(owner_tenant uuid, owner_program uuid, subject uuid)

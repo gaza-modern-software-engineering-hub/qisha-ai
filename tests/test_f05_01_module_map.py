@@ -83,6 +83,15 @@ class ModuleMapTests(unittest.TestCase):
                   for record in entry["owned_logical_records"]}
         storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
         self.assertEqual(storage["core.trainee_account"]["owner"], "m01")
+        # Physical storage names a real owner: the module that owns the record it implements.
+        records = owners | {entry["identifier"]: entry["owner"] for entry in self.map["non_record_ownership"]}
+        self.assertEqual(len(storage), len(self.map["physical_storage"]))
+        for identifier, entry in storage.items():
+            with self.subTest(storage=identifier):
+                self.assertIn(entry["owner"], modules)
+                self.assertNotIn(identifier, owners)
+                self.assertEqual(entry["owner"], records[entry["implements"]])
+        known = owners | {identifier: entry["owner"] for identifier, entry in storage.items()}
         self.assertIn("not permitted", self.map["python_import_policy"]["unlisted_cross_module_sql"])
 
         sql = (Path(__file__).resolve().parents[1] / name).read_text(encoding="utf-8")
@@ -96,15 +105,15 @@ class ModuleMapTests(unittest.TestCase):
                 used = {".".join(found) for found in re.findall(
                     r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', part)}
                 own = {identifier for identifier in used if identifier.startswith("passport.") and consumer == "m10"
-                       or owners.get(identifier, storage.get(identifier, {}).get("owner")) == consumer}
+                       or known.get(identifier) == consumer}
                 exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
                               if (entry["consumer"], entry["migration"]) == (consumer, name)]
-                self.assertEqual(exception["status"], "RECORDED_EXCEPTION_PENDING_ATTRIBUTED_DECISION")
+                self.assertEqual(exception["status"], "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION")
+                self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-001")
                 listed = {entry["identifier"]: entry for entry in exception["objects"]}
                 self.assertEqual(set(listed), used - own)
                 for identifier, entry in listed.items():
-                    self.assertIn(entry["owner"], modules)
-                    self.assertEqual(entry["owner"], owners.get(identifier, entry["owner"]))
+                    self.assertEqual(entry["owner"], known.get(identifier))
                     self.assertTrue(entry["access"])
 
     def test_public_interface_policy_matches_checker(self):

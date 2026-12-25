@@ -10,7 +10,7 @@
     "dynamic_imports": "No dynamic loader usage in backend source, including the composition root. The static gate covers specified loader APIs and import forms.",
     "cross_module_orm_sql": false,
     "data_access_rule": "Direct ORM or SQL reads and writes to another module's tables are forbidden. Access goes through its published or injected interface.",
-    "unlisted_cross_module_sql": "Cross-module SQL that cross_module_sql_exceptions does not list is not permitted. The list is a recorded exception pending an attributed decision; it is not an approval."
+    "unlisted_cross_module_sql": "Cross-module SQL that cross_module_sql_exceptions does not list is not permitted. The list is a recorded exception under engineering decision QISHA-ENG-CROSS-MODULE-SQL-001, until the owner modules provide ports; it permits nothing else."
   },
   "non_record_ownership": [
     {"identifier": "passport.passport_dimension_v", "owner": "m10", "kind": "derived_view"},
@@ -22,6 +22,7 @@
     {"identifier": "app.m01_create_trainee_account", "owner": "m01", "kind": "function", "implements": "core.user_account", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "Not executable by the application role. API-A-02 is not delivered."},
     {"identifier": "passport", "owner": "m10", "kind": "schema", "implements": "passport.passport_dimension_v", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "The derivation, a function with the trainee as a parameter, and its private helper functions; no table."},
     {"identifier": "app.m10_own_passport", "owner": "m10", "kind": "function", "implements": "passport.passport_dimension_v", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "API-PP-01 read entry point."},
+    {"identifier": "measure.aggregate_read_context", "owner": "m06", "kind": "table", "implements": "measure.calculation_run", "migration": "infra/local/030_m06_canonical_aggregate_read.sql", "note": "Runs that the current transaction may read."},
     {"identifier": "app.current_tenant", "owner": "m01", "kind": "function", "implements": "core.tenant", "migration": "infra/local/001_f05_03.sql", "note": "Tenant of the locked session."},
     {"identifier": "int001_private.lock_session", "owner": "m01", "kind": "function", "implements": "core.session", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Checks and locks the session proof."},
     {"identifier": "core.session_role_binding", "owner": "m01", "kind": "table", "implements": "core.session", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Role assignments that a session holds."},
@@ -33,7 +34,8 @@
       "consumer": "m01",
       "migration": "infra/local/050_m10_passport_derivation.sql",
       "reason": "The account command binds an account to an existing trainee-in-program and records each outcome in the audit log.",
-      "status": "RECORDED_EXCEPTION_PENDING_ATTRIBUTED_DECISION",
+      "status": "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION",
+      "decision": "QISHA-ENG-CROSS-MODULE-SQL-001",
       "objects": [
         {"identifier": "core.trainee_in_program", "owner": "m03", "access": "read, foreign key and a tenant-bound read policy"},
         {"identifier": "int001_private.session_scope", "owner": "m02", "access": "call"},
@@ -44,7 +46,8 @@
       "consumer": "m10",
       "migration": "infra/local/050_m10_passport_derivation.sql",
       "reason": "W04-02 section 16 defines the Passport as a SQL view or function over other modules' records. Definer functions with a checked session are the only entry; the application role gets no table access.",
-      "status": "RECORDED_EXCEPTION_PENDING_ATTRIBUTED_DECISION",
+      "status": "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION",
+      "decision": "QISHA-ENG-CROSS-MODULE-SQL-001",
       "objects": [
         {"identifier": "core.trainee_account", "owner": "m01", "access": "read"},
         {"identifier": "app.lock_int001_session", "owner": "m01", "access": "call"},
