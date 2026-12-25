@@ -29,6 +29,12 @@ class PassportFixture:
     def use(self, fixture):
         self.fixture, self.tenant, self.program = fixture, fixture.tenant, fixture.program
         self.tenants = {}
+        # The migration leaves the binding command closed; only this suite opens it, temporarily.
+        command = "FUNCTION app.m01_create_trainee_account(text,text,uuid,text,uuid)"
+        self.assertEqual(self.query("SELECT has_function_privilege('qisha_app',%s,'EXECUTE')",
+                                    command.removeprefix("FUNCTION ")), [(False,)])
+        self.change(f"GRANT EXECUTE ON {command} TO qisha_app")
+        self.addCleanup(self.change, f"REVOKE EXECUTE ON {command} FROM qisha_app")
 
     def query(self, statement, *values):
         with self.fixture.connect() as db:
@@ -163,7 +169,8 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
         foreign, _ = self.enroll(tenant=self.fixture.foreign)
         for target in (None, uuid4(), foreign):
             self.assertEqual(self.create(admin, target), {"code": "validation_failed"})
-        for handle in ("ab", "x" * 65, "has space", "name@example", "اسم-متدرب", "line\nbreak"):
+        for handle in ("ab", "x" * 65, "has space", "name@example", "اسم-متدرب", "line\nbreak",
+                       "0599123456", "970-59-912.3456"):
             with self.subTest(handle=handle):
                 self.assertEqual(self.create(admin, trainee, handle=handle), {"code": "validation_failed"})
         other = uuid4()
@@ -223,6 +230,9 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
         self.assertEqual(self.read(elsewhere), {"code": "forbidden"})
         self.assertEqual(self.denials(elsewhere), [("R", "scope_denied")])
         self.assertEqual(self.read(SimpleNamespace(proof="unknown")), {"code": "unauthenticated"})
+        # Own scope is identity with the bound trainee, so a narrower role in the same program reads it.
+        in_cohort = self.session("Trainee", user=user, program=self.program, cohort=self.fixture.cohort)
+        self.assertEqual(self.read(in_cohort)["trainee_pseudo_id"], pseudo)
 
     def test_an_empty_record_belongs_to_the_bound_program_and_ends_with_the_account(self):
         admin, (trainee, pseudo) = self.session("OrgAdmin"), self.enroll()
@@ -292,16 +302,37 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
         self.assertEqual([item["dimension"] for item in skill["dimensions"]], list(DIMENSIONS))
         return {item.pop("dimension"): item for item in skill["dimensions"]}
 
-    def replace_run(self, position, **changes):
-        """Save a later run of the same committed source with a changed snapshot."""
+    def copy_batch(self, position):
+        """A second committed import for the same frozen roster."""
+        batch = uuid4()
+        self.assertEqual(self.change("""INSERT INTO "import".import_batch
+            SELECT (jsonb_populate_record(b, jsonb_build_object('id',%s::text,'replay_key',%s::text))).*
+              FROM "import".import_batch b JOIN measure.calculation_run r
+                ON (r.tenant_id,r.batch_id)=(b.tenant_id,b.id) WHERE r.id=%s""",
+                                     batch, str(uuid4()), self.requests[position]["run_id"]), 1)
+        return str(batch)
+
+    def seen(self, member, occasion, score, days):
+        return {"source_record_id": str(uuid4()), "row_locator": 1, "member": str(member),
+                "occasion": occasion, "score": score, "separator": ".", "attempt_seq": 1,
+                "assessed_at": datetime.now(timezone.utc) + timedelta(days=days), "status": "accepted"}
+
+    def mark_stale(self, run):
+        self.change("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
+                    "VALUES(%s,%s,'stale')", self.tenant, run)
+
+    def replace_run(self, position, *, batch=None, **changes):
+        """Save a later run of the same committed source, or of another batch."""
         from qisha.modules.m06.provenance import CalculationRun, _decode
         from qisha.modules.m06.provenance_postgres import load_run, save_run
         scope = {k: v for k, v in self.requests[position].items() if k != "run_id"}
         with self.fixture.connect() as db:
             original = load_run(db, scope, self.requests[position]["run_id"])
             snapshot = _decode(json.loads(original.storage_payload()["snapshot_payload"]))
+            batch = batch or original.source["batch"]
+            changes["source"] = {**original.source, "batch": batch}
             run = CalculationRun.create(snapshot={**snapshot, **changes})
-            save_run(db, scope, original.source["batch"], run)
+            save_run(db, scope, batch, run)
         return run, {**snapshot, **changes}
 
     def test_a_trainee_in_a_small_group_sees_only_their_own_exact_values(self):
@@ -421,8 +452,11 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
 
     def compare(self, run, snapshot, member, actor, expected):
         if member not in snapshot["eligible"]:
-            # The earlier run stays the latest one that measured this person.
-            self.assertNotEqual(self.dimensions(actor)["learning_improvement"]["source_ref"], run.id)
+            # A later run of the same source superseded the one that included this person.
+            shown = self.dimensions(actor)
+            for name, status in zip(DIMENSIONS[2:5], ("unavailable", "unavailable", "insufficient")):
+                self.assertEqual((shown[name]["status"], shown[name]["reason_code"], shown[name]["source_ref"]),
+                                 (status, "EX-NOT-ELIGIBLE", run.id))
             return
         exact, shown = expected(snapshot, member), self.dimensions(actor)
         improvement, threshold, evidence = (shown[name] for name in DIMENSIONS[2:5])
@@ -449,12 +483,11 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             actor = self.trainee(admin, self.members(0)[0])
             self.assertEqual(self.dimensions(actor)["learning_improvement"]["status"], "available")
             stale = self.requests[0]["run_id"]
-            self.change("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
-                        "VALUES(%s,%s,'stale')", self.tenant, stale)
+            self.mark_stale(stale)
             shown = self.dimensions(actor)
             for name, status in (("learning_improvement", "unavailable"),
                                  ("threshold_attainment", "unavailable"),
-                                 ("evidence_sufficiency", "unassessed")):
+                                 ("evidence_sufficiency", "insufficient")):
                 self.assertEqual(shown[name], {"status": status, "reason_code": "stale",
                                                "source_ref": str(stale), "needs_re_review": True})
             for name in (*DIMENSIONS[:2], *DIMENSIONS[5:]):
@@ -462,7 +495,75 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             run, _ = self.replace_run(0, target=95)
             shown = self.dimensions(actor)
             self.assertEqual(shown["threshold_attainment"], {
-                "status": "not_attained", "source_ref": run.id, "needs_re_review": False})
+                "status": "not_attained", "source_ref": run.id, "needs_re_review": True})
+            # Only the dimension whose exact result changed is flagged.
+            self.assertIs(shown["learning_improvement"]["needs_re_review"], False)
+            self.assertIs(shown["evidence_sufficiency"]["needs_re_review"], False)
+            # An equal later recomputation does not clear a change nobody has reviewed.
+            self.mark_stale(run.id)
+            again, _ = self.replace_run(0, target=96)
+            self.assertEqual(self.dimensions(actor)["threshold_attainment"], {
+                "status": "not_attained", "source_ref": again.id, "needs_re_review": True})
+        self.with_runs(check)
+
+    def test_a_later_unrelated_run_never_erases_evidence(self):
+        def check(admin):
+            member = self.members(0)[0]
+            actor, original = self.trainee(admin, member), str(self.requests[0]["run_id"])
+            before = self.dimensions(actor)
+            # Another import that holds nothing, then only a pre score, for this person.
+            self.replace_run(0, batch=self.copy_batch(0), observations=[])
+            self.replace_run(0, batch=self.copy_batch(0), observations=[self.seen(member, "pre", "10", 3)])
+            self.assertEqual(self.dimensions(actor), before)
+            # A later post-only import replaces the threshold result but not the paired improvement.
+            partial, _ = self.replace_run(0, batch=self.copy_batch(0),
+                                          observations=[self.seen(member, "post", "50", 5)])
+            shown = self.dimensions(actor)
+            self.assertEqual(shown["learning_improvement"], before["learning_improvement"])
+            self.assertEqual(shown["threshold_attainment"], {
+                "status": "not_attained", "source_ref": partial.id, "needs_re_review": False})
+            self.assertEqual(shown["evidence_sufficiency"]["source_ref"], partial.id)
+            # Recomputing the older batch does not bring its older threshold result back.
+            again, _ = self.replace_run(0)
+            shown = self.dimensions(actor)
+            self.assertEqual(shown["threshold_attainment"]["source_ref"], partial.id)
+            self.assertEqual(shown["learning_improvement"], {
+                **before["learning_improvement"], "source_ref": again.id})
+            self.assertNotEqual(again.id, original)
+        self.with_runs(check)
+
+    def test_older_evidence_never_stands_in_for_a_newer_stale_result(self):
+        def check(admin):
+            member = self.members(0)[0]
+            actor = self.trainee(admin, member)
+            newer, _ = self.replace_run(0, batch=self.copy_batch(0), observations=[
+                self.seen(member, "pre", "50", 3), self.seen(member, "post", "60", 5)])
+            self.assertEqual(self.dimensions(actor)["learning_improvement"]["value"]["exact"], "10")
+            self.mark_stale(newer.id)
+            shown = self.dimensions(actor)
+            for name in DIMENSIONS[2:5]:
+                self.assertEqual((shown[name]["reason_code"], shown[name]["source_ref"]), ("stale", newer.id))
+        self.with_runs(check)
+
+    def test_a_run_committed_during_the_read_is_not_hidden(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def check(admin):
+            member = self.members(0)[0]
+            actor, batch = self.trainee(admin, member), self.copy_batch(0)
+            with self.fixture.connect() as writer, ThreadPoolExecutor(max_workers=1) as pool:
+                # Hold the reader at the run lock, after it has listed the runs it may read.
+                writer.execute("SELECT 1 FROM measure.calculation_run WHERE id=%s FOR UPDATE",
+                               (self.requests[0]["run_id"],))
+                reading = pool.submit(self.dimensions, actor)
+                try:
+                    self.fixture.await_any_fence_writer(writer.info.backend_pid, "qisha_app")
+                    newer, _ = self.replace_run(0, batch=batch, observations=[
+                        self.seen(member, "pre", "50", 3), self.seen(member, "post", "60", 5)])
+                finally:
+                    writer.rollback()
+                shown = reading.result(timeout=8)
+            self.assertEqual(shown["learning_improvement"]["source_ref"], newer.id)
         self.with_runs(check)
 
     def test_weighted_unknown_and_altered_runs_release_no_value(self):
@@ -479,21 +580,16 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
                             run, digest, *alter, *alter, self.requests[0]["run_id"])
                 return run
             engine = REPOSITORY_ENGINES[-1]
-            for name, arguments, improvement in (
-                    ("weighted", ((engine, "S1-BL-026/4"), None), {"value": {"state": "withheld"}}),
-                    ("unknown engine", ((engine, "S1-BL-026/9"), None), {"value": {"state": "withheld"}}),
-                    ("altered", (('"70"', '"10"'), "0" * 64), {"reason_code": "CALCULATION_FAILED"})):
+            for name, arguments in (
+                    ("weighted", ((engine, "S1-BL-026/4"), None)),
+                    ("unknown engine", ((engine, "S1-BL-026/9"), None)),
+                    ("altered", (('"70"', '"10"'), "0" * 64))):
                 with self.subTest(name):
                     run = save(*arguments)
                     shown = self.dimensions(actor)
-                    source = {"source_ref": run, "needs_re_review": False}
-                    self.assertEqual(shown["learning_improvement"],
-                                     {**source, "status": "unavailable", **improvement})
-                    reason = {k: v for k, v in improvement.items() if k == "reason_code"}
-                    self.assertEqual(shown["threshold_attainment"],
-                                     {**source, "status": "unavailable", **reason})
-                    self.assertEqual(shown["evidence_sufficiency"],
-                                     {**source, "status": "unassessed", **reason})
+                    source = {"source_ref": run, "needs_re_review": False, "reason_code": "CALCULATION_FAILED"}
+                    for dimension, status in zip(DIMENSIONS[2:5], ("unavailable", "unavailable", "insufficient")):
+                        self.assertEqual(shown[dimension], {**source, "status": status})
         self.with_runs(check)
 
     def test_raw_unit_runs_name_no_skill_and_are_not_attributed(self):
