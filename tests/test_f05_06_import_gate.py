@@ -157,6 +157,7 @@ class ImportGateTests(unittest.TestCase):
             source_sha256=sha256(body).hexdigest(),
             rows_read=1, trailing_blanks=0,
             rows=({"pseudo_id": PSEUDO_ID, "raw_score": SCORE},),
+            header_order=("pseudo_id", "raw_score"),
         )
         self.assertNotIn(repr(body), repr(self.writes.mock_calls))
 
