@@ -243,6 +243,11 @@ def create_app(settings=None, pool_size=8):
                 out["database"] = "ok"
                 out["schema"] = "ok" if db.schema_version(conn) == db.SCHEMA_HEAD else "not_migrated"
                 if out["schema"] == "ok":
+                    try:
+                        db.assert_restricted(conn)  # what every request will demand: ready must not say otherwise
+                    except db.Unavailable as err:
+                        out["database"] = str(err)
+                        raise
                     out["platform"] = "ok" if conn.execute("SELECT 1 FROM qisha_ml.platform_documents WHERE doc_key = 'platform.json'").fetchone() else "not_initialised"
                     alive = conn.execute("SELECT count(*) FROM qisha_ml.worker_heartbeats WHERE seen_at > now() - interval '60 seconds'").fetchone()[0]
                     out["worker"] = "ok" if alive else "none_seen"

@@ -47,6 +47,26 @@ def enabled(conn):
     return conn.execute("SELECT to_regprocedure('qisha_ml.signed_tenant()') IS NOT NULL").fetchone()[0]
 
 
+def problem(conn):
+    """Why this process cannot work with the configured context key, or None. Asks the database to accept one real signature."""
+    path = os.environ.get(ENV)
+    if not path:
+        return "tenant_context_key_required" if enabled(conn) else None
+    try:
+        key = load_keys(path)[0]
+    except (OSError, ValueError):
+        return "tenant_context_key_invalid"
+    if not enabled(conn):
+        return None
+    probe = "key-probe"
+    try:
+        conn.execute("SELECT set_config('app.tenant_id', %s, false), set_config('app.tenant_sig', %s, false)", (probe, sign(key, probe, conn.info.backend_pid)))
+        accepted = conn.execute("SELECT qisha_ml.signed_tenant() IS NOT DISTINCT FROM %s", (probe,)).fetchone()[0]
+    finally:
+        conn.execute("SELECT set_config('app.tenant_id', '', false), set_config('app.tenant_sig', '', false)")
+    return None if accepted else "tenant_context_key_rejected"
+
+
 def _script():
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tenant_context.sql"), encoding="utf-8") as f:
         return f.read()

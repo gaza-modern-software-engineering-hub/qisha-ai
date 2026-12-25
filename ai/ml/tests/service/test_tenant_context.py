@@ -76,6 +76,20 @@ class SignedContext(kit.Base):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertGreater(self.env.sql(COUNT + " WHERE tenant_id = 'T-B'")[0][0], 0)
 
+    def test_an_unusable_key_is_reported_by_readiness_and_every_start(self):
+        wrong = os.path.join(self.tmp, "wrong.key")
+        svc_context.provision(wrong)
+        for path, code in (("", "tenant_context_key_required"), (os.path.join(self.tmp, "absent.key"), "tenant_context_key_invalid"), (wrong, "tenant_context_key_rejected")):
+            with self.subTest(code), mock.patch.dict(os.environ, {"ML_TENANT_CONTEXT_KEY_FILE": path}):
+                client = self.env.client()
+                ready = client.get("/ready")
+                self.assertEqual((ready.status_code, ready.json()["dependencies"]["database"]), (503, code), ready.text)
+                r = client.get(self.b.base + "/config", headers=self.b.req)
+                self.assertEqual((r.status_code, r.json()["error"]["code"]), (503, code), r.text)
+                with self.assertRaisesRegex(svc_db.Unavailable, code):
+                    self.env.worker()
+        self.assertEqual(self.client.get("/ready").status_code, 200)
+
     def test_pooled_connections_carry_no_tenant_between_requests(self):
         for inst in (self.a, self.b, self.a):
             inst.ok("GET", "/config")
