@@ -87,7 +87,9 @@ class ModuleMapTests(unittest.TestCase):
         self.assertEqual(owners.get("passport.passport_dimension_v", "m10"), "m10")
         sql = (Path(__file__).resolve().parents[1] / exception["migration"]).read_text(encoding="utf-8")
         derived = sql[sql.index("CREATE VIEW passport.passport_dimension_v"):]
-        used = set(re.findall(r'(?:FROM|JOIN|INTO)\s+"?([a-z_0-9]+)"?\.([a-z_0-9]+)(?!\()\b(?!\()', derived))
+        # A name followed by a parenthesis is a function call, except in INSERT INTO table(...).
+        used = set(re.findall(r'(?:(?:FROM|JOIN)\s+"?([a-z_0-9]+)"?\.([a-z_0-9]+)\b(?!\())', derived))
+        used |= set(re.findall(r'INSERT INTO\s+"?([a-z_0-9]+)"?\.([a-z_0-9]+)', derived))
         foreign = {".".join(name) for name in used} - {"passport.passport_dimension_v"}
         self.assertEqual({entry["identifier"] for entry in exception["objects"]}, foreign)
         for entry in exception["objects"]:
