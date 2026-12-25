@@ -26,9 +26,13 @@ class ReportOutcome(NamedTuple):
     replayed: bool = False
 
 
+def canonical_projection(projection):
+    """The one text form of a projection; a snapshot stores the digest of exactly this."""
+    return json.dumps(projection, sort_keys=True, separators=(",", ":"))
+
+
 def _digest(projection):
-    return hashlib.sha256(json.dumps(
-        projection, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(canonical_projection(projection).encode()).hexdigest()
 
 
 def _report(record, report_type, request, context, projection):
