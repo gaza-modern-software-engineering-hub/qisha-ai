@@ -24,6 +24,12 @@ def create_reports_app(**bindings):
     return create(**bindings)
 
 
+def create_exports_app(**bindings):
+    """API-RP-04/05 over stored reports, their release and the caller's export grant."""
+    from .export_http import create_exports_app as create
+    return create(**bindings)
+
+
 def generate_report(sql, session_proof, csrf, key, request):
     """Generate one report inside the caller's open application transaction.
 

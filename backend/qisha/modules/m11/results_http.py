@@ -16,26 +16,30 @@ _STATUS = {200: "200 OK", 201: "201 Created", 400: "400 Bad Request", 401: "401 
            403: "403 Forbidden", 404: "404 Not Found", 405: "405 Method Not Allowed",
            409: "409 Conflict", 413: "413 Content Too Large", 415: "415 Unsupported Media Type",
            422: "422 Unprocessable Entity",
+           429: "429 Too Many Requests",
            503: "503 Service Unavailable"}
 _TITLES = {
     "malformed_request": ("Malformed request", "طلب غير صالح"),
     "forbidden": ("Forbidden", "ممنوع"),
     "csrf_rejected": ("CSRF validation failed", "فشل التحقق من CSRF"),
     "idempotency_key_reused": ("Conflict", "تعارض"),
+    "state_conflict": ("Conflict", "تعارض"),
+    "reauth_required": ("Reauthentication required", "إعادة المصادقة مطلوبة"),
     "payload_too_large": ("Payload too large", "حجم الطلب كبير جدًا"),
     "unsupported_media_type": ("Unsupported media type", "نوع المحتوى غير مدعوم"),
     "unauthenticated": ("Unauthenticated", "\u063a\u064a\u0631 \u0645\u0635\u0627\u062f\u0642"),
     "not_found": ("Not found", "\u063a\u064a\u0631 \u0645\u0648\u062c\u0648\u062f"),
     "method_not_allowed": ("Method not allowed", "\u0627\u0644\u0637\u0631\u064a\u0642\u0629 \u063a\u064a\u0631 \u0645\u0633\u0645\u0648\u062d\u0629"),
     "validation_failed": ("Validation failed", "\u0641\u0634\u0644 \u0627\u0644\u062a\u062d\u0642\u0642"),
+    "rate_limited": ("Too many requests", "طلبات كثيرة جدًا"),
     "unavailable": ("Service unavailable", "\u0627\u0644\u062e\u062f\u0645\u0629 \u063a\u064a\u0631 \u0645\u062a\u0627\u062d\u0629"),
 }
 
 
 class _Refused(Exception):
-    def __init__(self, status, code):
+    def __init__(self, status, code, headers=()):
         super().__init__(code)
-        self.status, self.code = status, code
+        self.status, self.code, self.headers = status, code, headers
 
 
 def _language(environ):
@@ -94,16 +98,20 @@ def create_results_app(*, open_application, session_policy):
 
 
 def problem_app(dispatch, fault_event):
-    """WSGI shell shared by M11: dispatch returns (status, payload, headers) or refuses."""
+    """WSGI shell shared by M11: dispatch returns (status, payload, headers) or refuses.
+
+    A payload of bytes is a finished CSV file; anything else is sent as JSON.
+    """
     def app(environ, start_response):
         language = _language(environ)
         request_id = environ.get("qisha.request_id") or secrets.token_hex(16)
+        environ["qisha.request_id"] = request_id
         extra, failed = (), True
         try:
             status, payload, extra = dispatch(environ)
             failed = False
         except _Refused as refused:
-            status, payload = refused.status, {"code": refused.code}
+            status, payload, extra = refused.status, {"code": refused.code}, refused.headers
         except PermissionError as error:
             status, code = ((401, "unauthenticated")
                             if str(error) == "result_unauthenticated" else (404, "not_found"))
@@ -114,10 +122,13 @@ def problem_app(dispatch, fault_event):
         if failed:
             payload.update(type="about:blank", status=status, request_id=request_id,
                            title=_TITLES[payload["code"]][language == "ar"])
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        media = "application/problem+json" if failed else "application/json"
+        if isinstance(payload, bytes):
+            media, data = "text/csv", payload
+        else:
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         start_response(_STATUS[status], [
-            ("Content-Type", ("application/problem+json" if failed
-                              else "application/json") + "; charset=utf-8"),
+            ("Content-Type", media + "; charset=utf-8"),
             ("Cache-Control", "no-store"), ("Content-Language", language),
             ("Vary", "Accept-Language"), ("Content-Length", str(len(data))),
             ("X-Request-Id", request_id), *extra])

@@ -121,6 +121,7 @@ _ROUTES = {
        ("mfa", "role-switch", "reauth", "logout", "revoke-others")},
 }
 _MAX_BODY = 64 * 1024
+_EXPORTS = re.compile(r"/api/v1/(?:reports/[^/]+/exports|export-requests)")
 _CSRF_COOKIE = "__Host-qisha_csrf"
 
 
@@ -166,7 +167,7 @@ def _valid_factor(data):
 
 
 def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, locale_app=None, retention_app=None,
-               reports_app=None,
+               reports_app=None, exports_app=None,
                allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
@@ -218,8 +219,11 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
         if route is None:
             mounted = None
             reports = path == "/api/v1/reports" or path.startswith("/api/v1/reports/")
+            exports = exports_app is not None and _EXPORTS.fullmatch(path) is not None
             if path == "/api/v1/calculation-runs" or path.startswith("/api/v1/calculation-runs/"):
                 mounted = results_app
+            elif exports:
+                mounted = exports_app
             elif reports:
                 mounted = reports_app
             elif path in ("/api/v1/i18n/catalog", "/api/v1/me/preferences"):
@@ -229,7 +233,9 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 if origin in allowed_origins:
                     extra += [("Access-Control-Allow-Origin", origin),
                               ("Access-Control-Allow-Credentials", "true")]
-                    if reports:
+                    if exports:
+                        extra.append(("Access-Control-Expose-Headers", "Content-Disposition"))
+                    elif reports:
                         extra.append(("Access-Control-Expose-Headers", "Idempotent-Replayed"))
                 return mounted(
                     env, lambda status, headers: start_response(status, [*headers, *extra]))
@@ -453,6 +459,13 @@ def create_postgres_reports_app(*,open_application,session_policy):
     """Report snapshots; every value comes from a replayed M11 release."""
     from qisha.modules.m11.ports import create_reports_app
     return create_reports_app(open_application=open_application,session_policy=session_policy)
+
+
+def create_postgres_exports_app(*,open_application,session_policy,retry_after=None):
+    """CSV exports of stored reports, and their history; both need a replayable release."""
+    from qisha.modules.m11.ports import create_exports_app
+    return create_exports_app(open_application=open_application,session_policy=session_policy,
+                              retry_after=retry_after)
 
 
 def create_postgres_retention_app(*, open_application, session_policy):

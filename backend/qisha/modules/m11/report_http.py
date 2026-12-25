@@ -1,4 +1,4 @@
-"""API-RP-01/02/03 on the current session. Export (API-RP-04) is not mounted."""
+"""API-RP-01/02/03 on the current session. Exports (API-RP-04/05) are in export_http."""
 import json
 import re
 from urllib.parse import parse_qs
