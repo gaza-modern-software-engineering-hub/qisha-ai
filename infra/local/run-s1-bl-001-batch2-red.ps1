@@ -217,6 +217,7 @@ try {
         '-f', 'infra/local/030_m06_canonical_aggregate_read.sql', '-f', 'infra/local/045_m06_aggregate_read_stale_recheck.sql',
         '-f', 'infra/local/042_m11_result_release_ledger.sql',
         '-f', 'infra/local/046_m11_report_snapshot.sql',
+        '-f', 'infra/local/051_m11_report_export.sql',
         '-f', 'infra/local/047_m15_user_preference.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
@@ -300,6 +301,7 @@ try {
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
+            $expectedCounts['test_s1_bl_027_report_export_postgres'] = 17
             $expectedCounts['test_s1_bl_027_report_snapshot_postgres'] = 22
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
         }
