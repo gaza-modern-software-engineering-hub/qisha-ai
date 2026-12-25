@@ -112,6 +112,16 @@ class Configuration(unittest.TestCase):
             self.assertRegex(line, r"==\S+\s+--hash=sha256:[0-9a-f]{64}")
         self.assertIn("--require-hashes", (ML / "docker" / "Dockerfile").read_text(encoding="utf-8"))
 
+    def test_every_operator_limit_reaches_the_containers_and_an_empty_value_keeps_the_default(self):
+        compose = (ML / "docker" / "compose.yaml").read_text(encoding="utf-8")
+        names = ["ML_AUTH_MAX_TOKEN_SECONDS", "ML_RATE_LIMIT_PER_MINUTE", "ML_MAX_QUEUED_JOBS_PER_TENANT", "ML_MAX_RECORDS_PER_TENANT", "ML_MAX_BODY_BYTES", "ML_LOCK_TIMEOUT_MS",
+                 "ML_READY_CACHE_SECONDS", "ML_AUTH_JWKS_MIN_REFRESH_SECONDS", "ML_AUTH_JWKS_MAX_AGE_SECONDS"]
+        for name in names:
+            self.assertIn("%s: ${%s:-}" % (name, name), compose)
+        env = {"ML_ENV": "test", "ML_DATABASE_URL": "postgresql://u@h/d", "ML_ARTIFACT_ROOT": "a", "ML_AUTH_ISSUER": "i", "ML_AUTH_AUDIENCE": "a", "ML_AUTH_MODE": "dev", "ML_AUTH_DEV_SECRET": "x" * 32}
+        import svc_config
+        self.assertEqual(svc_config.load(dict(env, **{n: "" for n in names})), svc_config.load(env))
+
     def test_only_the_database_and_setup_containers_see_the_administrator_password(self):
         text = (ML / "docker" / "compose.yaml").read_text(encoding="utf-8")
         blocks = dict(re.findall(r"^  (\w+):[^\n]*\n((?:(?:    .*)?\n)+)", text, re.M))

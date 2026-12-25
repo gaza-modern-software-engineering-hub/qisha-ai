@@ -94,8 +94,8 @@ def load(env=None):
 
     return Settings(environment=mode_env, database_url=e["ML_DATABASE_URL"], artifact_root=e["ML_ARTIFACT_ROOT"], auth_mode=auth, issuer=e["ML_AUTH_ISSUER"], audience=e["ML_AUTH_AUDIENCE"],
                     algorithms=algs, public_key=public_key, jwks_file=jwks, dev_secret=secret, tenant_claim=e.get("ML_AUTH_TENANT_CLAIM", "tenant_id"), roles_claim=e.get("ML_AUTH_ROLES_CLAIM", "roles"),
-                    serving_mode=serving, policy=policy, lock_timeout_ms=int(e.get("ML_LOCK_TIMEOUT_MS", "10000")), max_body_bytes=int(e.get("ML_MAX_BODY_BYTES", "2000000")),
-                    metrics_token=e.get("ML_METRICS_TOKEN", ""), jwks_min_refresh_seconds=int(e.get("ML_AUTH_JWKS_MIN_REFRESH_SECONDS", "30")),
+                    serving_mode=serving, policy=policy, lock_timeout_ms=number("ML_LOCK_TIMEOUT_MS", 10000), max_body_bytes=number("ML_MAX_BODY_BYTES", 2_000_000),
+                    metrics_token=e.get("ML_METRICS_TOKEN", ""), jwks_min_refresh_seconds=number("ML_AUTH_JWKS_MIN_REFRESH_SECONDS", 30),
                     max_token_seconds=number("ML_AUTH_MAX_TOKEN_SECONDS", 3600 if strict else 86400),
                     rate_limit_per_minute=number("ML_RATE_LIMIT_PER_MINUTE", 600 if strict else 0), ready_cache_seconds=number("ML_READY_CACHE_SECONDS", 5 if strict else 0),
-                    max_queued_jobs=number("ML_MAX_QUEUED_JOBS_PER_TENANT", 20), max_records=number("ML_MAX_RECORDS_PER_TENANT", 5_000_000), jwks_max_age_seconds=int(e.get("ML_AUTH_JWKS_MAX_AGE_SECONDS", "300")))
+                    max_queued_jobs=number("ML_MAX_QUEUED_JOBS_PER_TENANT", 20), max_records=number("ML_MAX_RECORDS_PER_TENANT", 5_000_000), jwks_max_age_seconds=number("ML_AUTH_JWKS_MAX_AGE_SECONDS", 300))
