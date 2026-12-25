@@ -5,13 +5,15 @@ DO $$ BEGIN IF current_setting('cluster_name',true) IS DISTINCT FROM 'qisha_f05_
 CREATE SCHEMA passport AUTHORIZATION qisha_f05_03_owner;
 SET ROLE qisha_f05_03_owner;
 
--- One account per trainee-in-program and one trainee-in-program per account.
+-- M01 storage. One account per trainee-in-program and one trainee-in-program per account.
+-- PDG-09 refuses a phone number, so a handle of seven or more digits needs a letter.
 CREATE TABLE core.trainee_account (
  tenant_id uuid NOT NULL,
  user_id uuid NOT NULL,
  program_id uuid NOT NULL,
  trainee_in_program_id uuid NOT NULL,
- login_handle text NOT NULL CHECK (login_handle ~ '^[A-Za-z0-9._-]{3,64}$'),
+ login_handle text NOT NULL CHECK (login_handle ~ '^[A-Za-z0-9._-]{3,64}$'
+  AND login_handle !~ '^[._-]*([0-9][._-]*){7,}$'),
  created_by uuid NOT NULL,
  created_at timestamptz NOT NULL,
  key_digest bytea NOT NULL CHECK (octet_length(key_digest) = 32),
@@ -26,14 +28,14 @@ CREATE TABLE core.trainee_account (
   REFERENCES core.trainee_in_program (tenant_id, program_id, id)
 );
 
-CREATE FUNCTION passport.reject_account_change() RETURNS trigger
+CREATE FUNCTION core.reject_trainee_account_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
  RAISE EXCEPTION 'Trainee account bindings are append-only' USING ERRCODE = '42501';
 END $$;
-REVOKE ALL ON FUNCTION passport.reject_account_change() FROM PUBLIC;
+REVOKE ALL ON FUNCTION core.reject_trainee_account_change() FROM PUBLIC;
 CREATE TRIGGER protect_trainee_account BEFORE UPDATE OR DELETE ON core.trainee_account
- FOR EACH ROW EXECUTE FUNCTION passport.reject_account_change();
+ FOR EACH ROW EXECUTE FUNCTION core.reject_trainee_account_change();
 
 ALTER TABLE core.trainee_account ENABLE ROW LEVEL SECURITY;
 ALTER TABLE core.trainee_account FORCE ROW LEVEL SECURITY;
@@ -69,7 +71,7 @@ BEGIN
   RETURN jsonb_build_object('code',CASE refusal WHEN 'csrf_rejected' THEN refusal ELSE 'forbidden' END);
  END IF;
  IF idempotency_key IS NULL OR trainee IS NULL OR handle IS NULL
-    OR handle !~ '^[A-Za-z0-9._-]{3,64}$' THEN
+    OR handle !~ '^[A-Za-z0-9._-]{3,64}$' OR handle ~ '^[._-]*([0-9][._-]*){7,}$' THEN
   RETURN jsonb_build_object('code','validation_failed');
  END IF;
 
@@ -117,7 +119,7 @@ BEGIN
    'trainee_in_program_id',account.trainee_in_program_id));
 END $$;
 REVOKE ALL ON FUNCTION app.m01_create_trainee_account(text,text,uuid,text,uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.m01_create_trainee_account(text,text,uuid,text,uuid) TO qisha_app;
+-- Closed to the application: the contract names no way to correct a wrong binding.
 
 -- A run manifest encodes a mapping as ["dict", [[key, value], ...]].
 CREATE FUNCTION passport.manifest_field(node jsonb, field text) RETURNS jsonb
@@ -165,7 +167,7 @@ REVOKE ALL ON FUNCTION passport.exact_pp(numeric,numeric) FROM PUBLIC;
 -- BR-014, BR-028). Any other engine or input form is unsupported and gives no value.
 CREATE FUNCTION passport.member_evidence(payload text, subject text)
 RETURNS TABLE (supported boolean, pre numeric, pre_reason text, post numeric, post_reason text,
-  low numeric, high numeric, target numeric, target_reason text)
+  low numeric, high numeric, target numeric, target_reason text, seen_at timestamptz)
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
  WITH manifest AS (SELECT payload::jsonb AS m), pinned AS (
   SELECT passport.manifest_field(m,'engine_version') #>> '{}' AS engine,
@@ -221,22 +223,30 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
         a.score, a.reason, b.score, b.reason, p.low, p.high, passport.exact_decimal(p.target,'.'),
         CASE WHEN p.target = 'null' THEN 'NO_APPROVED_TARGET'
              WHEN p.applies IS NULL AND NOT p.universal THEN 'EX-APPLICABILITY-MISSING'
-             WHEN p.applies <> 'true' THEN 'EX-APPLICABILITY-INVALID' END
+             WHEN p.applies <> 'true' THEN 'EX-APPLICABILITY-INVALID' END,
+        (SELECT max(coalesce(r.assessed_at,'infinity')) FROM result r WHERE r.member = subject)
    FROM pinned p, chosen a, chosen b WHERE a.occasion = 'pre' AND b.occasion = 'post'
 $$;
 REVOKE ALL ON FUNCTION passport.member_evidence(text,text) FROM PUBLIC;
 
 -- W04-02 section 16: seven separate rows for each trainee and measured skill version.
--- The latest run that measured the trainee is the source; an older one never stands in for it.
+-- Supersession (W04-06 section 6.1) uses what a run records. A run pins one committed batch, and
+-- the batch pins the scope and version set, so the runs of a batch are one lineage and its last
+-- run is the only one that counts. Different batches are independent evidence: finishing later
+-- gives no priority. Each dimension takes the lineage that has a result for this person, then
+-- the most recently assessed one. A stale or failed last run keeps its place and shows no value.
+-- needs_re_review stays set once a recomputation changed the exact result (section 6.3): no
+-- record of a completed Passport re-review exists that could clear it.
 -- The roster and batch rows are visible only through the exact-transaction read context.
 CREATE VIEW passport.passport_dimension_v AS
-WITH source AS (
- SELECT DISTINCT ON (r.tenant_id,r.program_id,member.trainee_id,skill.id)
-        r.tenant_id, r.program_id, member.trainee_id AS trainee_in_program_id,
-        skill.id AS skill_version_id, r.id AS run_id, r.snapshot_payload,
+WITH run AS (
+ SELECT r.tenant_id, r.program_id, member.trainee_id, r.batch_id, r.id, r.finished_at,
+        r.snapshot_payload, r.snapshot_payload::jsonb AS m,
         encode(sha256(convert_to(r.snapshot_payload,'UTF8')),'hex') = r.input_manifest_sha256 AS intact,
         EXISTS (SELECT 1 FROM measure.result_status_event e
-                 WHERE (e.tenant_id,e.run_id) = (r.tenant_id,r.id)) AS stale
+                 WHERE (e.tenant_id,e.run_id) = (r.tenant_id,r.id)) AS stale,
+        row_number() OVER (PARTITION BY r.tenant_id,r.program_id,member.trainee_id,r.batch_id
+                           ORDER BY r.finished_at DESC,r.id DESC) = 1 AS is_last
    FROM measure.calculation_run r
    JOIN core.roster_version roster ON (roster.tenant_id,roster.program_id,roster.id)
         = (r.tenant_id,r.program_id,r.roster_version_id) AND roster.frozen_at IS NOT NULL
@@ -244,59 +254,96 @@ WITH source AS (
         = (r.tenant_id,r.program_id,r.roster_version_id) AND member.eligible
    JOIN "import".import_batch batch ON (batch.tenant_id,batch.id) = (r.tenant_id,r.batch_id)
         AND batch.state = 'committed'
-   CROSS JOIN LATERAL (SELECT r.snapshot_payload::jsonb AS m) manifest
+), judged AS (
+ SELECT run.*, skill.id AS skill_id, e.pre, e.pre_reason, e.post, e.post_reason, e.low, e.high,
+        e.target, e.target_reason, e.seen_at, run.intact AND e.supported AS usable,
+        passport.manifest_field(run.m,'eligible')->1 ? run.trainee_id::text AS eligible
+   FROM run
    CROSS JOIN LATERAL (SELECT passport.manifest_field(passport.manifest_field(
-        passport.manifest_field(m,'versions'),'definitions'),'skills') AS reference) pinned
-   JOIN defs.skill_version skill ON skill.tenant_id = r.tenant_id AND skill.program_id = r.program_id
+        passport.manifest_field(run.m,'versions'),'definitions'),'skills') AS reference) pinned
+   JOIN defs.skill_version skill ON skill.tenant_id = run.tenant_id AND skill.program_id = run.program_id
         AND skill.kind = 'skills' AND skill.status IN ('approved','retired')
         AND skill.id::text = passport.manifest_field(pinned.reference,'id') #>> '{}'
         AND skill.content_sha256 = passport.manifest_field(pinned.reference,'sha256') #>> '{}'
-  WHERE passport.manifest_field(m,'eligible')->1 ? member.trainee_id::text
-  ORDER BY r.tenant_id,r.program_id,member.trainee_id,skill.id,r.finished_at DESC,r.id DESC
-), judged AS (
- SELECT s.*, e.*,
-        CASE WHEN s.stale THEN 'stale' WHEN NOT s.intact THEN 'CALCULATION_FAILED' END AS run_reason,
-        NOT s.stale AND s.intact AND e.supported AS usable
-   FROM source s CROSS JOIN LATERAL passport.member_evidence(
-        s.snapshot_payload, s.trainee_in_program_id::text) e
+   CROSS JOIN LATERAL passport.member_evidence(run.snapshot_payload,run.trainee_id::text) e
+), measured AS (
+ -- grade 1 has a result, 2 partial evidence, 3 none. A failed run ranks as the result it hides.
+ SELECT j.*, d.*
+   FROM judged j CROSS JOIN LATERAL (
+    SELECT j.usable AND j.eligible AS sound,
+           CASE WHEN NOT j.usable THEN 'CALCULATION_FAILED'
+                WHEN NOT j.eligible THEN 'EX-NOT-ELIGIBLE' END AS run_reason,
+           CASE WHEN NOT j.usable AND j.seen_at IS NOT NULL THEN 1 ELSE 3 END AS run_grade
+   ) state CROSS JOIN LATERAL (VALUES
+    (3,'learning_improvement',
+     CASE WHEN state.sound AND j.pre IS NOT NULL AND j.post IS NOT NULL THEN 'available' ELSE 'unavailable' END,
+     CASE WHEN state.sound AND j.pre IS NOT NULL AND j.post IS NOT NULL
+          THEN passport.exact_pp(100 * (j.post - j.pre), j.high - j.low) END,
+     coalesce(state.run_reason,j.post_reason,j.pre_reason),
+     CASE WHEN state.sound AND j.pre IS NOT NULL AND j.post IS NOT NULL THEN 1 ELSE state.run_grade END),
+    (4,'threshold_attainment',
+     CASE WHEN NOT state.sound OR j.target_reason IS NOT NULL OR j.post IS NULL THEN 'unavailable'
+          WHEN 100 * (j.post - j.low) >= j.target * (j.high - j.low) THEN 'attained'
+          ELSE 'not_attained' END,
+     NULL,
+     coalesce(state.run_reason,j.post_reason,j.target_reason),
+     CASE WHEN state.sound AND j.target_reason IS NULL AND j.post IS NOT NULL THEN 1 ELSE state.run_grade END),
+    (5,'evidence_sufficiency',
+     CASE WHEN NOT state.sound THEN 'insufficient'
+          WHEN j.post IS NOT NULL AND j.target_reason IS NULL THEN 'sufficient'
+          WHEN j.post IS NOT NULL OR j.pre IS NOT NULL THEN 'partial'
+          ELSE 'insufficient' END,
+     NULL,
+     coalesce(state.run_reason,j.post_reason,j.target_reason),
+     CASE WHEN NOT state.sound THEN state.run_grade
+          WHEN j.post IS NOT NULL AND j.target_reason IS NULL THEN 1
+          WHEN j.post IS NOT NULL OR j.pre IS NOT NULL THEN 2 ELSE 3 END)
+   ) d(position,dimension,status,value,reason_code,grade)
+), compared AS (
+ SELECT c.tenant_id, c.batch_id, c.trainee_id, c.skill_id, c.position,
+        bool_or(c.previous IS NOT NULL AND c.previous <> c.result) AS changed
+   FROM (SELECT v.*, lag(v.result) OVER (PARTITION BY v.tenant_id,v.program_id,v.trainee_id,
+                 v.batch_id,v.skill_id,v.position ORDER BY v.finished_at,v.id) AS previous
+           FROM (SELECT e.*, jsonb_build_array(e.status,e.value,e.reason_code) AS result
+                   FROM measured e WHERE e.usable) v) c
+  GROUP BY c.tenant_id, c.program_id, c.trainee_id, c.batch_id, c.skill_id, c.position
+), chosen AS (
+ SELECT DISTINCT ON (e.tenant_id,e.program_id,e.trainee_id,e.skill_id,e.position)
+        e.*, coalesce(c.changed,false) AS changed
+   FROM measured e LEFT JOIN compared c
+     ON (c.tenant_id,c.batch_id,c.trainee_id,c.skill_id,c.position)
+      = (e.tenant_id,e.batch_id,e.trainee_id,e.skill_id,e.position)
+  WHERE e.is_last
+  ORDER BY e.tenant_id,e.program_id,e.trainee_id,e.skill_id,e.position,
+           e.grade,e.seen_at DESC NULLS LAST,e.finished_at DESC,e.id DESC
 )
-SELECT j.tenant_id, j.program_id, j.trainee_in_program_id, j.skill_version_id, d.position, d.dimension,
-       d.status, d.value, d.reason_code,
-       CASE WHEN d.measured THEN j.run_id END AS source_run_id,
-       d.measured AND j.stale AS needs_re_review
-  FROM judged j CROSS JOIN LATERAL (VALUES
-   (1,'attendance','unassessed',NULL::jsonb,'NO_APPROVED_SOURCE',false),
-   (2,'completion','unassessed',NULL,'NO_APPROVED_SOURCE',false),
-   (3,'learning_improvement',
-    CASE WHEN j.usable AND j.pre IS NOT NULL AND j.post IS NOT NULL THEN 'available' ELSE 'unavailable' END,
-    CASE WHEN j.usable AND j.pre IS NOT NULL AND j.post IS NOT NULL
-          THEN passport.exact_pp(100 * (j.post - j.pre), j.high - j.low)
-         WHEN j.run_reason IS NULL AND NOT j.supported THEN jsonb_build_object('state','withheld') END,
-    CASE WHEN j.usable THEN coalesce(j.post_reason,j.pre_reason) ELSE j.run_reason END,true),
-   (4,'threshold_attainment',
-    CASE WHEN NOT j.usable OR j.target_reason IS NOT NULL OR j.post IS NULL THEN 'unavailable'
-         WHEN 100 * (j.post - j.low) >= j.target * (j.high - j.low) THEN 'attained'
-         ELSE 'not_attained' END,
-    NULL,
-    CASE WHEN j.usable THEN coalesce(j.post_reason,j.target_reason) ELSE j.run_reason END,true),
-   (5,'evidence_sufficiency',
-    CASE WHEN NOT j.usable THEN 'unassessed'
-         WHEN j.post IS NOT NULL AND j.target_reason IS NULL THEN 'sufficient'
-         WHEN j.post IS NOT NULL OR j.pre IS NOT NULL THEN 'partial'
-         ELSE 'insufficient' END,
-    NULL,
-    CASE WHEN j.usable THEN coalesce(j.post_reason,j.target_reason) ELSE j.run_reason END,true),
-   (6,'reviewed_practical_competency','unassessed',NULL,NULL,false),
-   (7,'institutional_certification','external_not_recorded',NULL,NULL,false)
-  ) d(position,dimension,status,value,reason_code,measured);
+SELECT c.tenant_id, c.program_id, c.trainee_id AS trainee_in_program_id, c.skill_id AS skill_version_id,
+       c.position, c.dimension,
+       CASE WHEN NOT c.stale THEN c.status WHEN c.position = 5 THEN 'insufficient' ELSE 'unavailable' END AS status,
+       CASE WHEN NOT c.stale THEN c.value END AS value,
+       CASE WHEN c.stale THEN 'stale' ELSE c.reason_code END AS reason_code,
+       c.id AS source_run_id, c.stale OR c.changed AS needs_re_review
+  FROM chosen c
+UNION ALL
+SELECT c.tenant_id, c.program_id, c.trainee_id, c.skill_id, f.position, f.dimension, f.status,
+       NULL, f.reason_code, NULL, false
+  FROM chosen c CROSS JOIN (VALUES
+   (1,'attendance','unassessed','NO_APPROVED_SOURCE'),
+   (2,'completion','unassessed','NO_APPROVED_SOURCE'),
+   (6,'reviewed_practical_competency','unassessed',NULL),
+   (7,'institutional_certification','external_not_recorded',NULL)) f(position,dimension,status,reason_code)
+ WHERE c.position = 3;
 REVOKE ALL ON passport.passport_dimension_v FROM PUBLIC, qisha_app;
 
--- API-PP-01, R20 read in own scope (projection P-OWN). The trainee and program come only from
--- the account binding. The minimum-cell rule governs aggregates; this answer holds none.
+-- API-PP-01, R20 read in own scope: W04-04 section 5 gives a Trainee R:O and projection P-OWN
+-- (the full permitted record in their own program), and W04-03 step P9 applies M11 suppression
+-- to aggregate outputs. This answer holds one person's record and no aggregate.
+-- The trainee and program come only from the account binding. Own scope is identity with that
+-- trainee (W04-04 E6), so a cohort or group role inside the bound program is enough.
 -- The contract audits non-owner views, so a permitted own read adds no event.
 CREATE FUNCTION app.m10_own_passport(proof text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-DECLARE actor record; own core.trainee_account; refusal text; answer jsonb;
+DECLARE actor record; own core.trainee_account; refusal text; answer jsonb; complete boolean := false;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'passport unavailable' USING ERRCODE='42501'; END IF;
  SELECT * INTO actor FROM app.lock_int001_session(proof);
@@ -306,7 +353,7 @@ BEGIN
   SELECT * INTO own FROM core.trainee_account a
    WHERE a.tenant_id = actor.tenant_id AND a.user_id = actor.user_id;
   IF NOT FOUND OR NOT EXISTS (SELECT 1 FROM int001_private.session_scope(
-      actor.tenant_id,actor.session_id,own.program_id,NULL,NULL)) THEN
+      actor.tenant_id,actor.session_id,own.program_id,actor.cohort_id,actor.group_id)) THEN
    refusal := 'scope_denied';
   END IF;
  END IF;
@@ -318,13 +365,18 @@ BEGIN
   RETURN jsonb_build_object('code','forbidden');
  END IF;
 
+ -- A run committed after its batch was listed would be hidden from the view, so the statement
+ -- that reads the view also proves that the list was complete. Otherwise the list is rebuilt.
+ FOR attempt IN 1..5 LOOP
  DELETE FROM measure.aggregate_read_context c
   WHERE c.backend = pg_backend_pid() AND c.transaction_id = txid_current();
  INSERT INTO measure.aggregate_read_context
  SELECT pg_backend_pid(),txid_current(),r.tenant_id,r.program_id,r.roster_version_id,r.batch_id,r.id
    FROM measure.calculation_run r
-  WHERE r.tenant_id = own.tenant_id AND r.program_id = own.program_id
-    AND strpos(r.snapshot_payload,own.trainee_in_program_id::text) > 0;
+  WHERE r.tenant_id = own.tenant_id AND r.program_id = own.program_id AND r.batch_id IN (
+   SELECT m.batch_id FROM measure.calculation_run m
+    WHERE m.tenant_id = own.tenant_id AND m.program_id = own.program_id
+      AND strpos(m.snapshot_payload,own.trainee_in_program_id::text) > 0);
  -- Wait for a concurrent stale marker here, so that the next statement sees it.
  PERFORM 1 FROM measure.calculation_run r
   WHERE r.tenant_id = own.tenant_id AND r.id IN (
@@ -344,13 +396,20 @@ BEGIN
            WHERE d.tenant_id = own.tenant_id AND d.program_id = own.program_id
              AND d.trainee_in_program_id = own.trainee_in_program_id
            GROUP BY d.skill_version_id) v
-    JOIN defs.skill_version s ON s.tenant_id = own.tenant_id AND s.id = v.skill_version_id),'[]'::jsonb))
-  INTO answer
+    JOIN defs.skill_version s ON s.tenant_id = own.tenant_id AND s.id = v.skill_version_id),'[]'::jsonb)),
+   NOT EXISTS (SELECT 1 FROM measure.calculation_run r
+    WHERE r.tenant_id = own.tenant_id AND r.program_id = own.program_id
+      AND strpos(r.snapshot_payload,own.trainee_in_program_id::text) > 0
+      AND NOT EXISTS (SELECT 1 FROM measure.aggregate_read_context c WHERE c.run_id = r.id
+        AND c.backend = pg_backend_pid() AND c.transaction_id = txid_current()))
+  INTO answer, complete
   FROM core.trainee_in_program t JOIN core.program p ON (p.tenant_id,p.id) = (t.tenant_id,t.program_id)
   WHERE t.tenant_id = own.tenant_id AND t.program_id = own.program_id AND t.id = own.trainee_in_program_id;
+ EXIT WHEN complete;
+ END LOOP;
  DELETE FROM measure.aggregate_read_context c
   WHERE c.backend = pg_backend_pid() AND c.transaction_id = txid_current();
- IF answer IS NULL THEN RAISE EXCEPTION 'passport unavailable'; END IF;
+ IF answer IS NULL OR complete IS NOT TRUE THEN RAISE EXCEPTION 'passport unavailable'; END IF;
  RETURN answer;
 END $$;
 REVOKE ALL ON FUNCTION app.m10_own_passport(text) FROM PUBLIC;

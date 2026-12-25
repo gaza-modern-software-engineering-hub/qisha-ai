@@ -15,6 +15,33 @@
     {"identifier": "passport.passport_dimension_v", "owner": "m10", "kind": "derived_view"},
     {"identifier": "deletion_ledger", "owner": "m14", "kind": "external_store"}
   ],
+  "physical_storage": [
+    {"identifier": "core.trainee_account", "owner": "m01", "kind": "table", "implements": "core.user_account", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "Trainee account fields and the ERD user link of core.trainee_in_program. Append-only; no application access."},
+    {"identifier": "app.m01_create_trainee_account", "owner": "m01", "kind": "function", "implements": "core.user_account", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "Not executable by the application role. API-A-02 is not delivered."},
+    {"identifier": "passport", "owner": "m10", "kind": "schema", "implements": "passport.passport_dimension_v", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "Derived view and its private helper functions; no table."},
+    {"identifier": "app.m10_own_passport", "owner": "m10", "kind": "function", "implements": "passport.passport_dimension_v", "migration": "infra/local/050_m10_passport_derivation.sql", "note": "API-PP-01 read entry point."}
+  ],
+  "cross_module_sql_exceptions": [
+    {
+      "consumer": "m10",
+      "migration": "infra/local/050_m10_passport_derivation.sql",
+      "reason": "W04-02 section 16 defines the Passport as a SQL view over other modules' records. Definer functions with a checked session are the only entry; the application role gets no table access.",
+      "status": "RECORDED_EXCEPTION_PENDING_OWNER_PORTS",
+      "objects": [
+        {"identifier": "core.trainee_account", "owner": "m01", "access": "read"},
+        {"identifier": "core.program", "owner": "m03", "access": "read"},
+        {"identifier": "core.trainee_in_program", "owner": "m03", "access": "read"},
+        {"identifier": "core.roster_version", "owner": "m03", "access": "read"},
+        {"identifier": "core.roster_membership", "owner": "m03", "access": "read"},
+        {"identifier": "defs.skill_version", "owner": "m04", "access": "read"},
+        {"identifier": "import.import_batch", "owner": "m05", "access": "read"},
+        {"identifier": "measure.calculation_run", "owner": "m06", "access": "read"},
+        {"identifier": "measure.result_status_event", "owner": "m06", "access": "read"},
+        {"identifier": "measure.aggregate_read_context", "owner": "m06", "access": "read and write within the transaction"},
+        {"identifier": "audit.audit_event", "owner": "m12", "access": "append denial"}
+      ]
+    }
+  ],
   "architecture_fitness": {
     "TP-032": {
       "status": "PARTIAL",
