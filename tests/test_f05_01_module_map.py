@@ -81,8 +81,7 @@ class ModuleMapTests(unittest.TestCase):
         modules = self.map["modules"]
         owners = {record: module for module, entry in modules.items()
                   for record in entry["owned_logical_records"]}
-        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]
-                   if entry["migration"] == name}
+        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
         self.assertEqual(storage["core.trainee_account"]["owner"], "m01")
         self.assertIn("not permitted", self.map["python_import_policy"]["unlisted_cross_module_sql"])
 

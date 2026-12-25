@@ -163,11 +163,22 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
 $$;
 REVOKE ALL ON FUNCTION passport.exact_pp(numeric,numeric) FROM PUBLIC;
 
+-- NULL when the value is not an encoded timestamp.
+CREATE FUNCTION passport.manifest_instant(node jsonb) RETURNS timestamptz
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+ SELECT CASE WHEN pg_input_is_valid(node->>1,'timestamp with time zone') THEN (node->>1)::timestamptz END
+$$;
+REVOKE ALL ON FUNCTION passport.manifest_instant(jsonb) FROM PUBLIC;
+
 -- One person's selected attempts, by the rules of the retained engines /1 to /3 (BR-010 to
 -- BR-014, BR-028). Any other engine or input form is unsupported and gives no value.
+-- Of the other people in the run only the assessment times are read, because BR-010 needs the
+-- first result of the whole scope. A malformed one leaves the attempt policy unproven.
+-- An engine /4 row holds an item ratio instead of a score; it still shows that the run measured
+-- this person, so seen_at counts it and the unsupported run keeps its place.
 CREATE FUNCTION passport.member_evidence(payload text, subject text)
 RETURNS TABLE (supported boolean, pre numeric, pre_reason text, post numeric, post_reason text,
-  low numeric, high numeric, target numeric, target_reason text, seen_at timestamptz)
+  low numeric, high numeric, target numeric, target_reason text, seen_at timestamptz, attempts jsonb)
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
  WITH manifest AS (SELECT payload::jsonb AS m), pinned AS (
   SELECT passport.manifest_field(m,'engine_version') #>> '{}' AS engine,
@@ -178,28 +189,34 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
          coalesce(passport.manifest_field(m,'target'),'null') AS target,
          passport.manifest_field(passport.manifest_field(m,'applicability'),subject) AS applies,
          coalesce(passport.manifest_field(m,'universal_applicability') = 'true',false) AS universal,
-         (passport.manifest_field(m,'policy_approved_at')->>1)::timestamptz AS policy_approved_at
+         passport.manifest_instant(passport.manifest_field(m,'policy_approved_at')) AS policy_approved_at
     FROM manifest
- ), result AS (
-  SELECT passport.manifest_field(o,'member') #>> '{}' AS member,
-         passport.manifest_field(o,'occasion') #>> '{}' AS occasion,
-         passport.exact_decimal(passport.manifest_field(o,'score'),
-           coalesce(passport.manifest_field(o,'separator') #>> '{}','.')) AS score,
-         (passport.manifest_field(o,'assessed_at')->>1)::timestamptz AS assessed_at,
-         coalesce((passport.manifest_field(o,'attempt_seq') #>> '{}')::bigint,1) AS attempt_seq,
-         passport.manifest_field(o,'value_kind') #>> '{}' AS value_kind
+ ), counted AS (
+  SELECT o, passport.manifest_instant(passport.manifest_field(o,'assessed_at')) AS assessed_at,
+         passport.manifest_field(o,'member') #>> '{}' = subject AS is_own
     FROM pinned, jsonb_array_elements(pinned.observations) o
    WHERE passport.manifest_field(o,'status') = '"accepted"'
      AND passport.manifest_field(o,'occasion') IN ('"pre"','"post"')
-     AND passport.manifest_field(o,'score') <> 'null'
+     AND coalesce(passport.manifest_field(o,'score'),passport.manifest_field(o,'ratio')) <> 'null'
      AND pinned.eligible ? (passport.manifest_field(o,'member') #>> '{}')
+ ), result AS (
+  SELECT passport.manifest_field(o,'occasion') #>> '{}' AS occasion,
+         passport.exact_decimal(passport.manifest_field(o,'score'),
+           coalesce(passport.manifest_field(o,'separator') #>> '{}','.')) AS score,
+         assessed_at, attempt.seq AS attempt_seq,
+         passport.manifest_field(o,'value_kind') #>> '{}' AS value_kind
+    FROM counted CROSS JOIN LATERAL (
+     SELECT CASE WHEN sequence IS NULL THEN 1 WHEN sequence ~ '^[0-9]{1,10}$' THEN sequence::bigint END AS seq
+       FROM (SELECT passport.manifest_field(o,'attempt_seq') #>> '{}' AS sequence) raw) attempt
+   WHERE is_own
  ), policy AS (
   -- Approval counts only when it precedes the first result of the whole scope.
-  SELECT coalesce((SELECT p.policy_approved_at FROM pinned p)
-                  < (SELECT min(r.assessed_at) FROM result r),false) AS effective
+  SELECT coalesce((SELECT p.policy_approved_at FROM pinned p) < min(c.assessed_at)
+                  AND bool_and(c.assessed_at IS NOT NULL),false) AS effective
+    FROM counted c
  ), attempt AS (
   SELECT r.occasion, r.score, dense_rank() OVER chronological AS position
-    FROM result r, pinned p WHERE r.member = subject AND r.score BETWEEN p.low AND p.high
+    FROM result r, pinned p WHERE r.score BETWEEN p.low AND p.high
   WINDOW chronological AS (PARTITION BY r.occasion ORDER BY r.assessed_at, r.attempt_seq)
  ), judged AS (
   SELECT a.occasion, min(a.score) FILTER (WHERE a.position = 1) AS score,
@@ -210,42 +227,63 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
  ), chosen AS (
   SELECT expected.occasion, CASE WHEN j.reason IS NULL THEN j.score END AS score,
          CASE WHEN j.occasion IS NOT NULL THEN j.reason
-              WHEN EXISTS (SELECT 1 FROM result r WHERE r.member = subject
-                           AND r.occasion = expected.occasion) THEN 'EX-INVALID-RANGE'
+              WHEN EXISTS (SELECT 1 FROM result r WHERE r.occasion = expected.occasion) THEN 'EX-INVALID-RANGE'
               ELSE expected.missing END AS reason
     FROM (VALUES ('pre','EX-MISSING-PRE'),('post','EX-MISSING-POST')) expected(occasion,missing)
     LEFT JOIN judged j ON j.occasion = expected.occasion
  )
  SELECT coalesce(p.engine IN ('S1-BL-026/1','S1-BL-026/2','S1-BL-026/3') AND p.high > p.low
           AND (p.target = 'null' OR passport.exact_decimal(p.target,'.') IS NOT NULL)
-          AND NOT EXISTS (SELECT 1 FROM result r WHERE r.member = subject
-             AND (r.score IS NULL OR r.assessed_at IS NULL OR r.value_kind IS NOT NULL)),false),
+          AND NOT EXISTS (SELECT 1 FROM result r WHERE r.score IS NULL
+             OR r.assessed_at IS NULL OR r.attempt_seq IS NULL OR r.value_kind IS NOT NULL),false),
         a.score, a.reason, b.score, b.reason, p.low, p.high, passport.exact_decimal(p.target,'.'),
         CASE WHEN p.target = 'null' THEN 'NO_APPROVED_TARGET'
              WHEN p.applies IS NULL AND NOT p.universal THEN 'EX-APPLICABILITY-MISSING'
              WHEN p.applies <> 'true' THEN 'EX-APPLICABILITY-INVALID' END,
-        (SELECT max(coalesce(r.assessed_at,'infinity')) FROM result r WHERE r.member = subject)
+        (SELECT max(coalesce(r.assessed_at,'infinity')) FROM result r),
+        (SELECT jsonb_agg(jsonb_build_array(r.occasion,r.attempt_seq,trim_scale(r.score),r.assessed_at))
+           FROM result r)
    FROM pinned p, chosen a, chosen b WHERE a.occasion = 'pre' AND b.occasion = 'post'
 $$;
 REVOKE ALL ON FUNCTION passport.member_evidence(text,text) FROM PUBLIC;
 
--- W04-02 section 16: seven separate rows for each trainee and measured skill version.
+-- W04-02 section 16 (a view or a function computed on request): seven separate rows for each
+-- skill version that a run measured for one trainee. The trainee is a parameter, so no other
+-- person's result is ever evaluated.
+--
 -- Supersession (W04-06 section 6.1) uses what a run records. A run pins one committed batch, and
 -- the batch pins the scope and version set, so the runs of a batch are one lineage and its last
--- run is the only one that counts. Different batches are independent evidence: finishing later
--- gives no priority. Each dimension takes the lineage that has a result for this person, then
--- the most recently assessed one. A stale or failed last run keeps its place and shows no value.
--- needs_re_review stays set once a recomputation changed the exact result (section 6.3): no
--- record of a completed Passport re-review exists that could clear it.
+-- run is the only one that counts. Different batches are independent evidence.
+--
+-- Engineering decisions, pending an attributed owner decision:
+--  D1 Between lineages, one that has a result for this person comes before one that has none, and
+--     only then does the later assessment time decide. Recency first would let an import that
+--     holds nothing for this person erase valid evidence. Finishing later gives no priority.
+--  D2 A lineage keeps the best place it ever held. When a recomputation loses or changes its
+--     result, the changed result is shown, and an older batch does not take over.
+--  D3 A stale or failed last run keeps its place and shows no value.
+--
+-- needs_re_review (BR-072, W04-06 section 6.3) is set while the shown run is stale, and stays set
+-- once a recomputation changed the exact result: no record of a completed re-review exists.
+-- GAP BR-072: main records no correction lineage between batches (reimport_of marks only a
+-- discarded duplicate). A correction that arrives as a new import is therefore never linked.
+-- It is detected only when both imports name the same occurrence, person and attempt but differ
+-- in score or time; the affected dimensions are then flagged. A correction under a new
+-- occurrence id cannot be told from new evidence and is not flagged.
+--
 -- The roster and batch rows are visible only through the exact-transaction read context.
-CREATE VIEW passport.passport_dimension_v AS
+CREATE FUNCTION passport.passport_dimension_v(owner_tenant uuid, owner_program uuid, subject uuid)
+RETURNS TABLE (skill_version_id uuid, ordinal integer, dimension text, status text, value jsonb,
+  reason_code text, source_run_id uuid, needs_re_review boolean)
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
 WITH run AS (
- SELECT r.tenant_id, r.program_id, member.trainee_id, r.batch_id, r.id, r.finished_at,
+ SELECT r.tenant_id, r.program_id, r.batch_id, r.id, r.finished_at,
+        batch.destination->'validation'->'occurrences' AS occurrences,
         r.snapshot_payload, r.snapshot_payload::jsonb AS m,
         encode(sha256(convert_to(r.snapshot_payload,'UTF8')),'hex') = r.input_manifest_sha256 AS intact,
         EXISTS (SELECT 1 FROM measure.result_status_event e
                  WHERE (e.tenant_id,e.run_id) = (r.tenant_id,r.id)) AS stale,
-        row_number() OVER (PARTITION BY r.tenant_id,r.program_id,member.trainee_id,r.batch_id
+        row_number() OVER (PARTITION BY r.batch_id
                            ORDER BY r.finished_at DESC,r.id DESC) = 1 AS is_last
    FROM measure.calculation_run r
    JOIN core.roster_version roster ON (roster.tenant_id,roster.program_id,roster.id)
@@ -254,10 +292,11 @@ WITH run AS (
         = (r.tenant_id,r.program_id,r.roster_version_id) AND member.eligible
    JOIN "import".import_batch batch ON (batch.tenant_id,batch.id) = (r.tenant_id,r.batch_id)
         AND batch.state = 'committed'
+  WHERE r.tenant_id = owner_tenant AND r.program_id = owner_program AND member.trainee_id = subject
 ), judged AS (
  SELECT run.*, skill.id AS skill_id, e.pre, e.pre_reason, e.post, e.post_reason, e.low, e.high,
-        e.target, e.target_reason, e.seen_at, run.intact AND e.supported AS usable,
-        passport.manifest_field(run.m,'eligible')->1 ? run.trainee_id::text AS eligible
+        e.target, e.target_reason, e.seen_at, e.attempts, run.intact AND e.supported AS usable,
+        passport.manifest_field(run.m,'eligible')->1 ? subject::text AS eligible
    FROM run
    CROSS JOIN LATERAL (SELECT passport.manifest_field(passport.manifest_field(
         passport.manifest_field(run.m,'versions'),'definitions'),'skills') AS reference) pinned
@@ -265,7 +304,7 @@ WITH run AS (
         AND skill.kind = 'skills' AND skill.status IN ('approved','retired')
         AND skill.id::text = passport.manifest_field(pinned.reference,'id') #>> '{}'
         AND skill.content_sha256 = passport.manifest_field(pinned.reference,'sha256') #>> '{}'
-   CROSS JOIN LATERAL passport.member_evidence(run.snapshot_payload,run.trainee_id::text) e
+   CROSS JOIN LATERAL passport.member_evidence(run.snapshot_payload,subject::text) e
 ), measured AS (
  -- grade 1 has a result, 2 partial evidence, 3 none. A failed run ranks as the result it hides.
  SELECT j.*, d.*
@@ -300,43 +339,55 @@ WITH run AS (
           WHEN j.post IS NOT NULL OR j.pre IS NOT NULL THEN 2 ELSE 3 END)
    ) d(position,dimension,status,value,reason_code,grade)
 ), compared AS (
- SELECT c.tenant_id, c.batch_id, c.trainee_id, c.skill_id, c.position,
-        bool_or(c.previous IS NOT NULL AND c.previous <> c.result) AS changed
-   FROM (SELECT v.*, lag(v.result) OVER (PARTITION BY v.tenant_id,v.program_id,v.trainee_id,
-                 v.batch_id,v.skill_id,v.position ORDER BY v.finished_at,v.id) AS previous
+ SELECT c.batch_id, c.skill_id, c.position, bool_or(c.previous <> c.result) AS changed
+   FROM (SELECT v.*, lag(v.result) OVER (PARTITION BY v.batch_id,v.skill_id,v.position
+                                         ORDER BY v.finished_at,v.id) AS previous
            FROM (SELECT e.*, jsonb_build_array(e.status,e.value,e.reason_code) AS result
                    FROM measured e WHERE e.usable) v) c
-  GROUP BY c.tenant_id, c.program_id, c.trainee_id, c.batch_id, c.skill_id, c.position
+  GROUP BY c.batch_id, c.skill_id, c.position
+), placed AS (
+ SELECT e.batch_id, e.skill_id, e.position, min(e.grade) AS grade, max(e.seen_at) AS seen_at
+   FROM measured e WHERE e.usable OR e.is_last GROUP BY e.batch_id, e.skill_id, e.position
+), attempt AS (
+ SELECT j.batch_id, j.skill_id, a->>0 AS occasion, a->1 AS seq, a AS evidence,
+        j.occurrences->>(a->>0) AS occurrence
+   FROM judged j CROSS JOIN LATERAL jsonb_array_elements(j.attempts) a WHERE j.is_last
+), rescored AS (
+ SELECT a.batch_id, a.skill_id, bool_or(a.occasion = 'post') AS post
+   FROM attempt a JOIN attempt b ON (b.skill_id,b.occurrence,b.occasion,b.seq)
+        = (a.skill_id,a.occurrence,a.occasion,a.seq)
+        AND b.batch_id <> a.batch_id AND b.evidence <> a.evidence
+  GROUP BY a.batch_id, a.skill_id
 ), chosen AS (
- SELECT DISTINCT ON (e.tenant_id,e.program_id,e.trainee_id,e.skill_id,e.position)
-        e.*, coalesce(c.changed,false) AS changed
-   FROM measured e LEFT JOIN compared c
-     ON (c.tenant_id,c.batch_id,c.trainee_id,c.skill_id,c.position)
-      = (e.tenant_id,e.batch_id,e.trainee_id,e.skill_id,e.position)
+ SELECT DISTINCT ON (e.skill_id,e.position) e.*,
+        coalesce(c.changed,false) OR (r.batch_id IS NOT NULL AND (r.post OR e.position <> 4)) AS unreviewed
+   FROM measured e
+   JOIN placed p ON (p.batch_id,p.skill_id,p.position) = (e.batch_id,e.skill_id,e.position)
+   LEFT JOIN compared c ON (c.batch_id,c.skill_id,c.position) = (e.batch_id,e.skill_id,e.position)
+   LEFT JOIN rescored r ON (r.batch_id,r.skill_id) = (e.batch_id,e.skill_id)
   WHERE e.is_last
-  ORDER BY e.tenant_id,e.program_id,e.trainee_id,e.skill_id,e.position,
-           e.grade,e.seen_at DESC NULLS LAST,e.finished_at DESC,e.id DESC
+  ORDER BY e.skill_id,e.position,p.grade,p.seen_at DESC NULLS LAST,e.finished_at DESC,e.id DESC
 )
-SELECT c.tenant_id, c.program_id, c.trainee_id AS trainee_in_program_id, c.skill_id AS skill_version_id,
-       c.position, c.dimension,
+SELECT c.skill_id, c.position, c.dimension,
        CASE WHEN NOT c.stale THEN c.status WHEN c.position = 5 THEN 'insufficient' ELSE 'unavailable' END AS status,
        CASE WHEN NOT c.stale THEN c.value END AS value,
        CASE WHEN c.stale THEN 'stale' ELSE c.reason_code END AS reason_code,
-       c.id AS source_run_id, c.stale OR c.changed AS needs_re_review
+       c.id AS source_run_id, c.stale OR c.unreviewed AS needs_re_review
   FROM chosen c
 UNION ALL
-SELECT c.tenant_id, c.program_id, c.trainee_id, c.skill_id, f.position, f.dimension, f.status,
+SELECT c.skill_id, f.position, f.dimension, f.status,
        NULL, f.reason_code, NULL, false
   FROM chosen c CROSS JOIN (VALUES
    (1,'attendance','unassessed','NO_APPROVED_SOURCE'),
    (2,'completion','unassessed','NO_APPROVED_SOURCE'),
    (6,'reviewed_practical_competency','unassessed',NULL),
    (7,'institutional_certification','external_not_recorded',NULL)) f(position,dimension,status,reason_code)
- WHERE c.position = 3;
-REVOKE ALL ON passport.passport_dimension_v FROM PUBLIC, qisha_app;
+ WHERE c.position = 3
+$$;
+REVOKE ALL ON FUNCTION passport.passport_dimension_v(uuid,uuid,uuid) FROM PUBLIC;
 
--- API-PP-01, R20 read in own scope: W04-04 section 5 gives a Trainee R:O and projection P-OWN
--- (the full permitted record in their own program), and W04-03 step P9 applies M11 suppression
+-- API-PP-01, R20 read in own scope: W04-04 section 4 gives a Trainee R:O, and section 4.2 the
+-- projection P-OWN (the full permitted record in their own program), and W04-03 step P9 applies M11 suppression
 -- to aggregate outputs. This answer holds one person's record and no aggregate.
 -- The trainee and program come only from the account binding. Own scope is identity with that
 -- trainee (W04-04 E6), so a cohort or group role inside the bound program is enough.
@@ -352,8 +403,15 @@ BEGIN
  ELSE
   SELECT * INTO own FROM core.trainee_account a
    WHERE a.tenant_id = actor.tenant_id AND a.user_id = actor.user_id;
-  IF NOT FOUND OR NOT EXISTS (SELECT 1 FROM int001_private.session_scope(
-      actor.tenant_id,actor.session_id,own.program_id,actor.cohort_id,actor.group_id)) THEN
+  -- Own scope is identity with the bound trainee, so any current Trainee assignment of this
+  -- session in the program is enough. The actor row describes only one of the assignments that
+  -- the session holds, so its cohort and group must not decide.
+  IF NOT FOUND OR NOT EXISTS (
+     SELECT 1 FROM core.session_role_binding b JOIN gov.role_assignment r
+       ON (r.tenant_id,r.id,r.user_id) = (b.tenant_id,b.role_assignment_id,b.user_id)
+      WHERE (b.tenant_id,b.session_id) = (actor.tenant_id,actor.session_id)
+        AND r.role = 'Trainee' AND r.revoked_at IS NULL AND r.validity @> clock_timestamp()
+        AND (r.program_id IS NULL OR r.program_id = own.program_id)) THEN
    refusal := 'scope_denied';
   END IF;
  END IF;
@@ -365,8 +423,8 @@ BEGIN
   RETURN jsonb_build_object('code','forbidden');
  END IF;
 
- -- A run committed after its batch was listed would be hidden from the view, so the statement
- -- that reads the view also proves that the list was complete. Otherwise the list is rebuilt.
+ -- A run committed after its batch was listed would be hidden from the derivation, so the statement
+ -- that derives the record also proves that the list was complete. Otherwise the list is rebuilt.
  FOR attempt IN 1..5 LOOP
  DELETE FROM measure.aggregate_read_context c
   WHERE c.backend = pg_backend_pid() AND c.transaction_id = txid_current();
@@ -391,10 +449,8 @@ BEGIN
       'dimensions',v.dimensions) ORDER BY s.namespace COLLATE "C",s.code COLLATE "C",s.def_version COLLATE "C",s.id)
     FROM (SELECT d.skill_version_id, jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
             'dimension',d.dimension,'status',d.status,'value',d.value,'source_ref',d.source_run_id,
-            'needs_re_review',d.needs_re_review,'reason_code',d.reason_code)) ORDER BY d.position) AS dimensions
-            FROM passport.passport_dimension_v d
-           WHERE d.tenant_id = own.tenant_id AND d.program_id = own.program_id
-             AND d.trainee_in_program_id = own.trainee_in_program_id
+            'needs_re_review',d.needs_re_review,'reason_code',d.reason_code)) ORDER BY d.ordinal) AS dimensions
+            FROM passport.passport_dimension_v(own.tenant_id,own.program_id,own.trainee_in_program_id) d
            GROUP BY d.skill_version_id) v
     JOIN defs.skill_version s ON s.tenant_id = own.tenant_id AND s.id = v.skill_version_id),'[]'::jsonb)),
    NOT EXISTS (SELECT 1 FROM measure.calculation_run r

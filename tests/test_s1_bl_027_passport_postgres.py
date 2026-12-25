@@ -44,10 +44,10 @@ class PassportFixture:
         with self.fixture.connect() as db:
             return db.execute(statement, values).rowcount
 
-    def session(self, role, *, user=None, tenant=None, program=None, cohort=None):
+    def session(self, role, *, user=None, tenant=None, program=None, cohort=None, assignment=None):
         """Sign a user in directly; account and role issue have no route on main."""
         tenant = tenant or self.tenant
-        assignment, proof, csrf = uuid4(), str(uuid4()), str(uuid4())
+        assignment, proof, csrf = assignment or uuid4(), str(uuid4()), str(uuid4())
         with self.fixture.connect() as db:
             if user is None:
                 user = uuid4()
@@ -231,8 +231,16 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
         self.assertEqual(self.denials(elsewhere), [("R", "scope_denied")])
         self.assertEqual(self.read(SimpleNamespace(proof="unknown")), {"code": "unauthenticated"})
         # Own scope is identity with the bound trainee, so a narrower role in the same program reads it.
-        in_cohort = self.session("Trainee", user=user, program=self.program, cohort=self.fixture.cohort)
-        self.assertEqual(self.read(in_cohort)["trainee_pseudo_id"], pseudo)
+        # A session binds every current assignment of its role; which one sorts first decides nothing.
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                trainee, pseudo = self.enroll()
+                user = UUID(self.create(admin, trainee)["user"]["id"])
+                first, second = sorted((uuid4(), uuid4()), reverse=reverse)
+                self.session("Trainee", user=user, program=other, assignment=first)
+                in_cohort = self.session("Trainee", user=user, program=self.program,
+                                         cohort=self.fixture.cohort, assignment=second)
+                self.assertEqual(self.read(in_cohort).get("trainee_pseudo_id"), pseudo)
 
     def test_an_empty_record_belongs_to_the_bound_program_and_ends_with_the_account(self):
         admin, (trainee, pseudo) = self.session("OrgAdmin"), self.enroll()
