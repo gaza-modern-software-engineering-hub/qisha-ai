@@ -228,11 +228,13 @@ class ComposeStack(Stack):
         return subprocess.run(["sudo", "cat", str(self.runtime / "keys" / path.rsplit("/", 1)[1])], capture_output=True, text=True, check=True).stdout.strip()
 
     def admin(self, *args, service="setup", check=True):
+        self.write_env()  # one-off containers read the settings from .env, so it must be current
         return self.compose("run", "--rm", "-T", "--no-deps", service, "python", "pipeline/l2/service/svc_admin.py", *args, check=check)
 
     def restart(self, workers=1):
         self.write_env()
-        self.compose("up", "-d", "--force-recreate", *(["--scale", "worker=%d" % workers, "api", "worker"] if workers else ["api"]))
+        # without a worker only the API is recreated: the one-off setup must not decide whether a deliberately broken API configuration starts
+        self.compose("up", "-d", "--force-recreate", *(["--scale", "worker=%d" % workers, "api", "worker"] if workers else ["--no-deps", "api"]))
         if not workers:
             self.compose("stop", "worker")
         wait_http(self.base_url + "/health")

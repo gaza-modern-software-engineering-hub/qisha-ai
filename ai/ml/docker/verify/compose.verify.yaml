@@ -4,6 +4,9 @@ services:
     command: ["postgres", "-c", "ssl=${VERIFY_DB_SSL:-off}", "-c", "ssl_cert_file=/run/certs/db.crt", "-c", "ssl_key_file=/run/certs/db.key"]
     volumes: ["./verify/runtime/certs:/run/certs:ro"]
   setup:
+    environment:
+      ML_ADMIN_DATABASE_URL: "postgresql://postgres@db:5432/qisha_ml${VERIFY_DB_QUERY:-}"
+      ML_DATABASE_URL: "postgresql://qisha_api_login@db:5432/qisha_ml${VERIFY_DB_QUERY:-}"
     volumes: ["./verify/runtime/keys:/run/keys", "./verify/runtime/ledger:/var/lib/qisha/ledger", "./verify/runtime/certs:/run/certs:ro"]
   api:
     environment:
