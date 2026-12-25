@@ -381,6 +381,32 @@ class DispatchTests(unittest.TestCase):
         self.f.command(batch, "validate", 4, key="again")
         self.assertEqual(self.request("/api/v1/jobs/" + job)[1]["outcome_code"], "validation_failed")
 
+    def test_composed_application_and_worker_serve_the_job(self):
+        from types import SimpleNamespace
+        from qisha.composition import create_app, run_import_worker
+        from qisha.modules.m05.http import application
+        batch, job = self.requested()
+        policy = SimpleNamespace(allowed_origins=frozenset())
+        app = create_app(sessions=SimpleNamespace(policy=policy), import_app=application(
+            lambda env, action, target: self.f.store, lambda *args: self.f.scope, None))
+
+        def status():
+            seen = []
+            body = b"".join(app({"REQUEST_METHOD": "GET", "PATH_INFO": "/api/v1/jobs/" + job},
+                                lambda line, headers: seen.append(line)))
+            self.assertEqual(seen, ["200 OK"])
+            return loads(body)["state"]
+        self.assertEqual(status(), "ready")
+        stop, seen = Event(), []
+
+        def run_worker(db, proof, target, current):
+            seen.append((target, current(db)))
+            self.perform(db, proof, target)
+            stop.set()
+        run_import_worker(open_dispatcher=lambda: self.open(DISPATCHER), open_worker=lambda: self.open(pg.WORKER),
+                          run_worker=run_worker, worker_current=lambda db: "bound", stop=stop)
+        self.assertEqual((seen, status(), self.state(batch)), ([(job, "bound")], "succeeded", "validated"))
+
     def test_dispatch_migration_types_active_jobs(self):
         batch, job = self.requested()
         self.f.reapply("055_m00_job_dispatch.sql", """

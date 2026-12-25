@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Callable
 
+from qisha.modules.m00.ports import run_job_worker
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
@@ -81,6 +82,16 @@ def create_postgres_roster_profile(*, application_dsn, resolve_db_proof, open_ap
 def create_postgres_import_profile(**bindings):
     """Compose S1-BL-025 secure import (store, HTTP app, worker runner)."""
     return create_import_profile(**bindings)
+
+
+def run_import_worker(*, open_dispatcher, open_worker, run_worker, worker_current, **options):
+    """Process accepted imports until SIGINT or SIGTERM; the leased job finishes first.
+
+    ``run_worker`` is the third value of ``create_postgres_import_profile``. Both
+    connection factories return autocommit connections on their own login.
+    """
+    run_job_worker(open_dispatcher, open_worker,
+                   lambda db, proof, job: run_worker(db, proof, job, worker_current), **options)
 
 
 def create_postgres_definitions_profile(*, application_dsn, open_application, session_policy, **options):
@@ -229,7 +240,7 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 return audit_app(env, start_response)
             if import_app is not None and (
                     path in ("/api/v1/import-batches", "/api/v1/quarantine-cases")
-                    or path.startswith(("/api/v1/import-batches/", "/api/v1/quarantine-cases/"))
+                    or path.startswith(("/api/v1/import-batches/", "/api/v1/quarantine-cases/", "/api/v1/jobs/"))
                     or (path.startswith("/api/v1/programs/") and path.endswith("/trainees"))):
                 return import_app(env, start_response)
             return error(404, "not_found")

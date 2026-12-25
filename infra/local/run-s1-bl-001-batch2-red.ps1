@@ -307,7 +307,7 @@ try {
         if ($Imports -and ($Full -or -not $Triage)) {
             $expectedCounts['test_s1_bl_003_statuses'] = 5
             $expectedCounts['test_s1_bl_025_postgres'] = 33
-            $expectedCounts['test_s1_bl_025_dispatch_postgres'] = 17
+            $expectedCounts['test_s1_bl_025_dispatch_postgres'] = 18
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
