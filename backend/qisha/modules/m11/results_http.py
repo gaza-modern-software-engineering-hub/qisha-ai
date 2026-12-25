@@ -16,6 +16,7 @@ _STATUS = {200: "200 OK", 201: "201 Created", 400: "400 Bad Request", 401: "401 
            403: "403 Forbidden", 404: "404 Not Found", 405: "405 Method Not Allowed",
            409: "409 Conflict", 413: "413 Content Too Large", 415: "415 Unsupported Media Type",
            422: "422 Unprocessable Entity",
+           429: "429 Too Many Requests",
            503: "503 Service Unavailable"}
 _TITLES = {
     "malformed_request": ("Malformed request", "طلب غير صالح"),
@@ -30,14 +31,15 @@ _TITLES = {
     "not_found": ("Not found", "\u063a\u064a\u0631 \u0645\u0648\u062c\u0648\u062f"),
     "method_not_allowed": ("Method not allowed", "\u0627\u0644\u0637\u0631\u064a\u0642\u0629 \u063a\u064a\u0631 \u0645\u0633\u0645\u0648\u062d\u0629"),
     "validation_failed": ("Validation failed", "\u0641\u0634\u0644 \u0627\u0644\u062a\u062d\u0642\u0642"),
+    "rate_limited": ("Too many requests", "طلبات كثيرة جدًا"),
     "unavailable": ("Service unavailable", "\u0627\u0644\u062e\u062f\u0645\u0629 \u063a\u064a\u0631 \u0645\u062a\u0627\u062d\u0629"),
 }
 
 
 class _Refused(Exception):
-    def __init__(self, status, code):
+    def __init__(self, status, code, headers=()):
         super().__init__(code)
-        self.status, self.code = status, code
+        self.status, self.code, self.headers = status, code, headers
 
 
 def _language(environ):
@@ -109,7 +111,7 @@ def problem_app(dispatch, fault_event):
             status, payload, extra = dispatch(environ)
             failed = False
         except _Refused as refused:
-            status, payload = refused.status, {"code": refused.code}
+            status, payload, extra = refused.status, {"code": refused.code}, refused.headers
         except PermissionError as error:
             status, code = ((401, "unauthenticated")
                             if str(error) == "result_unauthenticated" else (404, "not_found"))

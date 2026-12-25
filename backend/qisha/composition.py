@@ -449,10 +449,11 @@ def create_postgres_reports_app(*,open_application,session_policy):
     return create_reports_app(open_application=open_application,session_policy=session_policy)
 
 
-def create_postgres_exports_app(*,open_application,session_policy):
+def create_postgres_exports_app(*,open_application,session_policy,retry_after=None):
     """CSV exports of stored reports, and their history; both need a replayable release."""
     from qisha.modules.m11.ports import create_exports_app
-    return create_exports_app(open_application=open_application,session_policy=session_policy)
+    return create_exports_app(open_application=open_application,session_policy=session_policy,
+                              retry_after=retry_after)
 
 
 def create_postgres_retention_app(*, open_application, session_policy):

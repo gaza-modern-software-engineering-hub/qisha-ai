@@ -30,6 +30,7 @@ class ReportExportPostgresTests(unittest.TestCase):
     # Borrowed by attribute: a module-level name would run that suite again here.
     _admin, _count = snapshots.ReportPostgresTests._admin, snapshots.ReportPostgresTests._count
     _stale, _raise_k = snapshots.ReportPostgresTests._stale, snapshots.ReportPostgresTests._raise_k
+    _source_events = snapshots.ReportPostgresTests._source_events
     body = staticmethod(snapshots.ReportPostgresTests.body)
 
     def _with_app(self, check, evidence=None):
@@ -39,7 +40,8 @@ class ReportExportPostgresTests(unittest.TestCase):
             bindings = dict(open_application=application, session_policy=client.session_policy)
             app = create_app(sessions=SimpleNamespace(policy=client.session_policy),
                              reports_app=create_postgres_reports_app(**bindings),
-                             exports_app=create_postgres_exports_app(**bindings),
+                             exports_app=create_postgres_exports_app(
+                                 **bindings, retry_after=lambda env, route, handle: self.limit(route)),
                              allowed_origins=client.session_policy.allowed_origins)
             origin = next(iter(client.session_policy.allowed_origins))
 
@@ -64,6 +66,7 @@ class ReportExportPostgresTests(unittest.TestCase):
                 text = captured["headers"].get("content-type", "").startswith("text/csv")
                 return captured["status"], captured["headers"], answer if text else json.loads(answer or b"null")
 
+            self.limit = lambda route: None
             self.client, self.application, self.proof, self.call = client, application, me, call
             fixture = client.fixture
             self.org_admin = SimpleNamespace(**dict(zip(
@@ -143,33 +146,36 @@ class ReportExportPostgresTests(unittest.TestCase):
     def test_export_is_the_report_and_its_digest_is_audited(self):
         def check(requests):
             report, grant = self._ready(requests)
-            withheld = {"ar": "محجوب لحماية الخصوصية", "en": "Suppressed for privacy"}
             for number, language in enumerate(("ar", "en"), 1):
                 status, headers, content = self._export(report, grant, HTTP_ACCEPT_LANGUAGE=language)
                 self.assertEqual(status, 200, content)
                 self.assertEqual({name: headers.get(name) for name in (
-                    "content-type", "content-disposition", "cache-control", "etag", "idempotent-replayed")}, {
+                    "content-type", "content-disposition", "cache-control", "x-content-type-options",
+                    "etag", "idempotent-replayed")}, {
                         "content-type": "text/csv; charset=utf-8", "cache-control": "no-store",
                         "content-disposition": 'attachment; filename="qisha_aggregate_SYNTHETIC.csv"',
-                        "etag": None, "idempotent-replayed": None})
-                rows = list(csv.reader(io.StringIO(content.decode("utf-8"))))
-                self.assertEqual(rows[0], ["data_label", "SYNTHETIC L2"])
-                shown = {row[1]: row[2:] for row in rows if row[0] == "indicators"}
+                        "x-content-type-options": "nosniff", "etag": None, "idempotent-replayed": None})
                 table = report["rows"][0]
-                self.assertEqual(set(shown), {*table["denominators"], *table["metrics"]})
-                self.assertEqual(table["denominators"]["A"], {"state": "withheld"})
-                for name, cell in {**table["denominators"], **table["metrics"]}.items():
-                    if cell["state"] == "withheld":
-                        self.assertEqual(shown[name], ["withheld", "", "", "", withheld[language]])
-                    else:
-                        self.assertEqual(shown[name][:4], ["available", str(cell.get("n", cell.get("exact"))),
-                                                           cell.get("display", ""), cell.get("unit", "")])
+                cells = {**table["denominators"], **table["metrics"]}
+                self.assertEqual((cells["A"], cells["attainment_pct"]), ({"state": "withheld"},) * 2)
+
+                def value(name):
+                    cell = cells.get(name)
+                    if cell is None or cell["state"] == "withheld":
+                        return "" if cell is None else "withheld"
+                    return str(cell["n"]) if "n" in cell else cell["display"]
+
+                columns = ["E", "K", "V", "A", "pair_coverage_pct", "improvement_pp",
+                           "evidence_coverage_pct", "attainment_pct"]
+                self.assertEqual(list(csv.reader(io.StringIO(content.decode("utf-8")))), [
+                    ["data_label", "SYNTHETIC L2"], ["group", "state", *columns],
+                    ["indicators", "available", *map(value, columns)]])
                 digest = hashlib.sha256(content).hexdigest()
                 self.assertNotIn(digest, json.dumps(headers))
                 self.assertEqual(self._admin(
                     "SELECT actor_role,resource_type,action,outcome,resource_id,justification_ref::text "
                     "FROM audit.audit_event WHERE event_type='export.executed' AND reference=%s", digest),
-                    [("MEOfficer", "R23", "X", "succeeded", report["id"], grant)])
+                    [("MEOfficer", "R23", "X", "succeeded", report["id"], grant)] * number)
                 self.assertEqual(self._exports(), number)
             # The file is streamed, never stored, and its digest stays in the audit.
             self.assertEqual({row[0] for row in self._admin(
@@ -443,10 +449,16 @@ class ReportExportPostgresTests(unittest.TestCase):
 
     def test_formula_labels_are_neutralized_in_the_committed_file(self):
         def check(requests):
+            from qisha.modules.m11 import export_postgres
             report, grant = self._ready(requests)
+            real = export_postgres.read_in_transaction
             for language, label in (("ar", "=مجموع(أ١)"), ("en", "@SUM(A1)")):
-                with mock.patch("qisha.modules.m11.export_csv.status_labels",
-                                return_value={"withheld": label, "pct": label, "pp": label}):
+                def labelled(*arguments, **options):
+                    outcome = real(*arguments, **options)
+                    outcome.payload["rows"][0]["section_ref"] = label
+                    return outcome
+
+                with mock.patch.object(export_postgres, "read_in_transaction", side_effect=labelled):
                     status, _, content = self._export(report, grant, HTTP_ACCEPT_LANGUAGE=language)
                 self.assertEqual(status, 200)
                 cells = [cell for row in csv.reader(io.StringIO(content.decode("utf-8"))) for cell in row]
@@ -455,7 +467,90 @@ class ReportExportPostgresTests(unittest.TestCase):
                 self.assertEqual(self._count("audit.audit_event", "reference='%s'" % hashlib.sha256(
                     content).hexdigest()), 1)
 
-        self._with_app(check, evidence={1: SMALL_CELL})
+        self._with_app(check)
+
+    def test_a_limited_session_is_refused_and_audited(self):
+        def check(requests):
+            report, grant = self._ready(requests)
+            routes = []
+            self.limit = lambda route: routes.append(route) or 7
+            with mock.patch(RENDER) as render:
+                refused = self._export(report, grant)
+            render.assert_not_called()
+            self._refused(refused, 429, "rate_limited", "rate_limited")
+            self.assertEqual(refused[1]["retry-after"], "7")
+            self._refused(self._history(), 429, "rate_limited")
+            self.assertEqual(self._denied("rate_limited", "R"), 1)
+            self.assertEqual(routes, [("POST", "/api/v1/reports/{id}/exports"), ("GET", "/api/v1/export-requests")])
+            unknown = SimpleNamespace(identifier=self.proof.identifier[::-1], csrf_token="x")
+            self._refused(self._export(report, grant, session=unknown), 401, "unauthenticated")
+            self.limit = lambda route: 0
+            self._refused(self._export(report, grant), 503, "unavailable")
+            self.assertEqual(self._exports(), 0)
+            self.limit = lambda route: None
+            self.assertEqual(self._export(report, grant)[0], 200)
+
+        self._with_app(check)
+
+    def _two_reports(self, requests):
+        """One export of each report, in the order of the history."""
+        reports = [self._report(request) for request in requests]
+        for report in reports:
+            self.assertEqual(self._export(report, self._grant(report["scope"]))[0], 200)
+        rows = self._history()[2]["data"]
+        by_id = {report["id"]: report for report in reports}
+        return rows, [by_id[row["report_id"]] for row in rows]
+
+    def test_history_leaves_out_a_report_that_its_read_withholds(self):
+        def check(requests):
+            from qisha.modules.m11 import release_postgres
+            rows, reports = self._two_reports(requests)
+            broken, real = reports[0]["context"]["run_ref"], release_postgres.member_evidence
+
+            def evidence(request, row):
+                if request["run_id"] == broken:
+                    raise ValueError("release_evidence_mismatch")
+                return real(request, row)
+
+            with mock.patch.object(release_postgres, "member_evidence", side_effect=evidence):
+                self.assertEqual(self.call("GET", "/reports/" + reports[0]["id"])[2], {"state": "withheld"})
+                for session in (self.proof, self.org_admin):
+                    self.assertEqual(self._history(session=session)[2], {**EMPTY, "data": rows[1:]})
+                    first = self._history(session=session, query="limit=1")[2]
+                    self.assertEqual((first["data"], first["page"]["has_more"]), ([], True))
+                    cursor = first["page"]["next_cursor"]
+                    # A position between the two rows that names neither.
+                    self.assertTrue(rows[0]["id"] < cursor < rows[1]["id"])
+                    self.assertEqual(self._history(session=session, query="limit=1&cursor=" + cursor)[2],
+                                     {**EMPTY, "data": rows[1:]})
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_history_replays_each_report_once_and_a_bounded_number_of_them(self):
+        def check(requests):
+            rows, reports = self._two_reports(requests)
+            grant = self._grant(reports[0]["scope"])
+            for _ in range(3):
+                self.assertEqual(self._export(reports[0], grant)[0], 200)
+            accesses = self._source_events()[0]
+            rows = self._history()[2]["data"]
+            self.assertEqual((len(rows), rows), (5, sorted(rows, key=lambda row: row["id"])))
+            self.assertEqual(self._source_events()[0], accesses + 2)
+            first = rows[0]["report_id"]
+            cut = next(index for index, row in enumerate(rows) if row["report_id"] != first)
+            with mock.patch("qisha.modules.m11.export_postgres._MAX_EXAMINED", 1):
+                page = self._history(query="limit=200")[2]
+            self.assertEqual(page, {"data": rows[:cut], "page": {
+                "has_more": True, "next_cursor": rows[cut - 1]["id"]}})
+            self.assertEqual(self._source_events()[0], accesses + 3)
+            seen, query = [], "limit=2"
+            while query:
+                page = self._history(query=query)[2]
+                seen += page["data"]
+                query = page["page"]["has_more"] and "limit=2&cursor=" + page["page"]["next_cursor"]
+            self.assertEqual(seen, rows)
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
 
     def test_history_shows_own_metadata_and_only_reports_still_shown(self):
         def check(requests):

@@ -301,7 +301,7 @@ try {
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
-            $expectedCounts['test_s1_bl_027_report_export_postgres'] = 17
+            $expectedCounts['test_s1_bl_027_report_export_postgres'] = 20
             $expectedCounts['test_s1_bl_027_report_snapshot_postgres'] = 22
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
         }

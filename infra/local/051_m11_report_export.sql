@@ -111,11 +111,14 @@ GRANT EXECUTE ON FUNCTION app.m11_authorize_export(text,text,uuid,uuid,boolean) 
 -- The only writer of exports. Everything is decided again here, after the file was rendered.
 -- The projection must be the exact text whose digest the report stored; a caller whose replay
 -- did not match passes none. The digest of the file is computed from the bytes themselves.
+-- Trust limit: the database proves which projection was exported and which bytes were recorded,
+-- not that the bytes render that projection. Only the label row is checked; the rendering is
+-- trusted to the application, whose role alone may call this function.
 CREATE FUNCTION app.m11_commit_export(proof text, csrf text, p_report uuid, p_grant uuid,
   projection text, content bytea) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; export gov.export_request; reason text;
-DECLARE label bytea := convert_to(E'data_label,SYNTHETIC L2\n','UTF8');
+DECLARE label bytea := convert_to(E'"data_label","SYNTHETIC L2"\n','UTF8');
 BEGIN
  reason := app.m11_authorize_export(proof,csrf,p_report,p_grant,true);
  IF reason IS NOT NULL THEN RETURN jsonb_build_object('refusal',reason); END IF;
@@ -145,11 +148,16 @@ REVOKE ALL ON FUNCTION app.m11_commit_export(text,text,uuid,uuid,text,bytea) FRO
 GRANT EXECUTE ON FUNCTION app.m11_commit_export(text,text,uuid,uuid,text,bytea) TO qisha_app;
 
 -- Metadata only: an M&E officer sees the exports they made in groups they still hold, an
--- institution administrator those of the institution. Reports no longer shown are left out
--- before the page is cut, so nothing hints at them. One row more than the page may be returned.
-CREATE FUNCTION app.m11_list_exports(proof text, after_export uuid, page_size integer) RETURNS jsonb
+-- institution administrator those of the institution. The ledger is not consulted here: the
+-- caller replays each distinct report first and then asks for the rows of those it may show.
+--   shown_reports NULL: the first page_size distinct reports by their first export, whether
+--     there are that many, and the last export before the final one of them begins.
+--   shown_reports given: up to page_size exports of these reports, before before_export.
+CREATE FUNCTION app.m11_list_exports(proof text, after_export uuid, before_export uuid,
+  page_size integer, shown_reports uuid[]) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE actor record; scope record; institution boolean; allowed jsonb := '[]'; refused boolean := false;
+DECLARE visible uuid[]; reports jsonb; boundary uuid;
 BEGIN
  IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'export unavailable' USING ERRCODE='42501'; END IF;
  SELECT * INTO actor FROM app.lock_int001_session(proof);
@@ -175,20 +183,44 @@ BEGIN
    PERFORM m11_private.refuse_export(actor.tenant_id,actor.user_id,actor.active_role,'R','export_unavailable');
   END IF;
  END IF;
+ -- Reports in scope that are not known to be stale.
+ visible := ARRAY(SELECT s.id FROM gov.report_snapshot s
+   JOIN measure.calculation_run r ON (r.tenant_id,r.id)=(s.tenant_id,s.run_id)
+  WHERE s.tenant_id=actor.tenant_id AND (shown_reports IS NULL OR s.id = ANY (shown_reports))
+    AND (institution OR EXISTS (
+      SELECT 1 FROM jsonb_to_recordset(allowed) a(program_id uuid,cohort_id uuid,group_id uuid)
+       WHERE (a.program_id,a.cohort_id,a.group_id)=(r.program_id,r.cohort_id,r.group_id)))
+    AND NOT EXISTS (SELECT 1 FROM measure.result_status_event e WHERE (e.tenant_id,e.run_id)=(r.tenant_id,r.id)));
+ IF shown_reports IS NULL THEN
+  SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.report_id,'first',f.id) ORDER BY f.id),'[]'::jsonb)
+    INTO reports FROM (SELECT d.report_id,d.id FROM (
+      SELECT DISTINCT ON (x.report_id) x.report_id,x.id FROM gov.export_request x
+       WHERE x.tenant_id=actor.tenant_id AND x.report_id = ANY (visible)
+         AND (institution OR x.actor_id=actor.user_id)
+         AND (after_export IS NULL OR x.id > after_export)
+       ORDER BY x.report_id,x.id) d
+     ORDER BY d.id LIMIT page_size) f;
+  IF jsonb_array_length(reports) = page_size THEN
+   boundary := (reports->(page_size-1)->>'first')::uuid;
+  END IF;
+  RETURN jsonb_build_object('reports',reports,'more',boundary IS NOT NULL,'last',(
+    SELECT x.id FROM gov.export_request x
+     WHERE x.tenant_id=actor.tenant_id AND x.report_id = ANY (visible)
+       AND (institution OR x.actor_id=actor.user_id)
+       AND (after_export IS NULL OR x.id > after_export) AND x.id < boundary
+     ORDER BY x.id DESC LIMIT 1));
+ END IF;
  RETURN jsonb_build_object('data',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,
     'report_id',p.report_id,'grant_id',p.grant_id,'at',
     to_char(p.requested_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
     'actor_role',p.actor_role) ORDER BY p.id),'[]'::jsonb)
   FROM (SELECT x.* FROM gov.export_request x
-    JOIN gov.report_snapshot s ON (s.tenant_id,s.id)=(x.tenant_id,x.report_id)
-    JOIN measure.calculation_run r ON (r.tenant_id,r.id)=(s.tenant_id,s.run_id)
-   WHERE x.tenant_id=actor.tenant_id AND (after_export IS NULL OR x.id > after_export)
-     AND (institution OR (x.actor_id=actor.user_id AND EXISTS (
-       SELECT 1 FROM jsonb_to_recordset(allowed) a(program_id uuid,cohort_id uuid,group_id uuid)
-        WHERE (a.program_id,a.cohort_id,a.group_id)=(r.program_id,r.cohort_id,r.group_id))))
-     AND m11_private.report_is_shown(x.tenant_id,x.report_id)
-   ORDER BY x.id LIMIT page_size + 1) p));
+   WHERE x.tenant_id=actor.tenant_id AND x.report_id = ANY (visible)
+     AND (institution OR x.actor_id=actor.user_id)
+     AND (after_export IS NULL OR x.id > after_export)
+     AND (before_export IS NULL OR x.id < before_export)
+   ORDER BY x.id LIMIT page_size) p));
 END $$;
-REVOKE ALL ON FUNCTION app.m11_list_exports(text,uuid,integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.m11_list_exports(text,uuid,integer) TO qisha_app;
+REVOKE ALL ON FUNCTION app.m11_list_exports(text,uuid,uuid,integer,uuid[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.m11_list_exports(text,uuid,uuid,integer,uuid[]) TO qisha_app;
 RESET ROLE;

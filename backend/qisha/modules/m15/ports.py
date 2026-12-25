@@ -12,13 +12,6 @@ def render_aggregate_metric(locale, *, value=None, unit=None, denominator=None, 
     return format_available_metric(value, unit, locale, denominator=denominator)
 
 
-def status_labels(locale):
-    """Return the approved status, reason and unit labels of one language."""
-    from .catalogue import message_catalogue
-
-    return message_catalogue(locale)["status_dictionary"]
-
-
 def create_locale_app(**bindings):
     """Build the API-L-01 and API-S-09 transport from injected session bindings."""
     from .locale_http import create_locale_app as create
