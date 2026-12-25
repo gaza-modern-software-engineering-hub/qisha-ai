@@ -75,26 +75,38 @@ class ModuleMapTests(unittest.TestCase):
         self.assertIn("core.job", modules["m00"]["owned_logical_records"])
         self.assertIn("core.staff_assignment", modules["m03"]["owned_logical_records"])
 
-    def test_passport_storage_and_cross_module_sql_are_declared(self):
+    def test_passport_migration_touches_only_declared_objects(self):
         import re
-        owners = {record: name for name, module in self.map["modules"].items()
-                  for record in module["owned_logical_records"]}
-        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
-        owners |= {name: entry["owner"] for name, entry in storage.items()}
-        self.assertEqual((storage["core.trainee_account"]["owner"],
-                          storage["core.trainee_account"]["implements"]), ("m01", "core.user_account"))
-        exception, = [entry for entry in self.map["cross_module_sql_exceptions"] if entry["consumer"] == "m10"]
-        self.assertEqual(owners.get("passport.passport_dimension_v", "m10"), "m10")
-        sql = (Path(__file__).resolve().parents[1] / exception["migration"]).read_text(encoding="utf-8")
-        derived = sql[sql.index("CREATE VIEW passport.passport_dimension_v"):]
-        # A name followed by a parenthesis is a function call, except in INSERT INTO table(...).
-        used = set(re.findall(r'(?:(?:FROM|JOIN)\s+"?([a-z_0-9]+)"?\.([a-z_0-9]+)\b(?!\())', derived))
-        used |= set(re.findall(r'INSERT INTO\s+"?([a-z_0-9]+)"?\.([a-z_0-9]+)', derived))
-        foreign = {".".join(name) for name in used} - {"passport.passport_dimension_v"}
-        self.assertEqual({entry["identifier"] for entry in exception["objects"]}, foreign)
-        for entry in exception["objects"]:
-            self.assertRegex(entry["owner"], r"^m[01][0-9]$")
-            self.assertEqual(entry["owner"], owners.get(entry["identifier"], entry["owner"]))
+        name = "infra/local/050_m10_passport_derivation.sql"
+        modules = self.map["modules"]
+        owners = {record: module for module, entry in modules.items()
+                  for record in entry["owned_logical_records"]}
+        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]
+                   if entry["migration"] == name}
+        self.assertEqual(storage["core.trainee_account"]["owner"], "m01")
+        self.assertIn("not permitted", self.map["python_import_policy"]["unlisted_cross_module_sql"])
+
+        sql = (Path(__file__).resolve().parents[1] / name).read_text(encoding="utf-8")
+        sql = re.sub(r"'[^'\n]*'", "''", re.sub(r"--[^\n]*", "", sql))
+        schemas = "|".join(("app", "audit", "auth", "core", "decision", "defs", "gov", "import",
+                            "int001_private", "m11_private", "measure", "measurement", "passport"))
+        boundary = sql.index("CREATE FUNCTION passport.manifest_field")
+        for consumer, part in (("m01", sql[:boundary]), ("m10", sql[boundary:])):
+            with self.subTest(consumer=consumer):
+                # Every qualified name counts: reads, writes, DDL, references and calls.
+                used = {".".join(found) for found in re.findall(
+                    r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', part)}
+                own = {identifier for identifier in used if identifier.startswith("passport.") and consumer == "m10"
+                       or owners.get(identifier, storage.get(identifier, {}).get("owner")) == consumer}
+                exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
+                              if (entry["consumer"], entry["migration"]) == (consumer, name)]
+                self.assertEqual(exception["status"], "RECORDED_EXCEPTION_PENDING_ATTRIBUTED_DECISION")
+                listed = {entry["identifier"]: entry for entry in exception["objects"]}
+                self.assertEqual(set(listed), used - own)
+                for identifier, entry in listed.items():
+                    self.assertIn(entry["owner"], modules)
+                    self.assertEqual(entry["owner"], owners.get(identifier, entry["owner"]))
+                    self.assertTrue(entry["access"])
 
     def test_public_interface_policy_matches_checker(self):
         policy = self.map["python_import_policy"]

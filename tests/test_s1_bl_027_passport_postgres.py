@@ -187,7 +187,7 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
         self.create(admin, trainee)
         for statement in ("SELECT 1 FROM core.trainee_account",
                           "INSERT INTO core.trainee_account (tenant_id) VALUES (NULL)",
-                          "SELECT 1 FROM passport.passport_dimension_v"):
+                          "SELECT * FROM passport.passport_dimension_v(NULL,NULL,NULL)"):
             with self.subTest(statement), self.application(admin.proof) as db:
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     db.execute(statement)
@@ -302,20 +302,38 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
         self.assertEqual([item["dimension"] for item in skill["dimensions"]], list(DIMENSIONS))
         return {item.pop("dimension"): item for item in skill["dimensions"]}
 
-    def copy_batch(self, position):
-        """A second committed import for the same frozen roster."""
+    def copy_batch(self, position, *, same_assessment=False):
+        """A second committed import for the same frozen roster, by default of another assessment."""
         batch = uuid4()
         self.assertEqual(self.change("""INSERT INTO "import".import_batch
-            SELECT (jsonb_populate_record(b, jsonb_build_object('id',%s::text,'replay_key',%s::text))).*
+            SELECT (jsonb_populate_record(b, jsonb_build_object('id',%s::text,'replay_key',%s::text,
+              'destination',CASE WHEN %s THEN b.destination ELSE jsonb_set(b.destination,
+                '{validation,occurrences}',jsonb_build_object('pre',gen_random_uuid(),'post',gen_random_uuid()))
+              END))).*
               FROM "import".import_batch b JOIN measure.calculation_run r
                 ON (r.tenant_id,r.batch_id)=(b.tenant_id,b.id) WHERE r.id=%s""",
-                                     batch, str(uuid4()), self.requests[position]["run_id"]), 1)
+                                     batch, str(uuid4()), same_assessment,
+                                     self.requests[position]["run_id"]), 1)
         return str(batch)
 
     def seen(self, member, occasion, score, days):
         return {"source_record_id": str(uuid4()), "row_locator": 1, "member": str(member),
                 "occasion": occasion, "score": score, "separator": ".", "attempt_seq": 1,
                 "assessed_at": datetime.now(timezone.utc) + timedelta(days=days), "status": "accepted"}
+
+    def save_snapshot(self, position, edit, *, batch=None):
+        """Store a snapshot the producer would refuse, under its own correct digest."""
+        from qisha.modules.m06.provenance import _decode, _payload
+        run, source = str(uuid4()), self.requests[position]["run_id"]
+        snapshot = _decode(json.loads(self.query(
+            "SELECT snapshot_payload FROM measure.calculation_run WHERE id=%s", source)[0][0]))
+        edit(snapshot)
+        payload = _payload(snapshot)
+        self.change("""INSERT INTO measure.calculation_run
+            SELECT tenant_id,program_id,cohort_id,group_id,roster_version_id,%s,coalesce(%s,batch_id),%s,%s,
+              result_payload,clock_timestamp() FROM measure.calculation_run WHERE id=%s""",
+                    run, batch, sha256(payload.encode()).hexdigest(), payload, source)
+        return run
 
     def mark_stale(self, run):
         self.change("INSERT INTO measure.result_status_event(tenant_id,run_id,state) "
@@ -530,6 +548,89 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             self.assertEqual(shown["learning_improvement"], {
                 **before["learning_improvement"], "source_ref": again.id})
             self.assertNotEqual(again.id, original)
+        self.with_runs(check)
+
+    def test_an_older_batch_never_replaces_a_changed_recomputation(self):
+        def check(admin):
+            member = self.members(0)[0]
+            actor, batch = self.trainee(admin, member), self.copy_batch(0)
+            pair = [self.seen(member, "pre", "50", 3), self.seen(member, "post", "60", 5)]
+            self.replace_run(0, batch=batch, observations=pair)
+            self.assertEqual(self.dimensions(actor)["learning_improvement"]["value"]["exact"], "10")
+            # The recomputation loses the pre score, while the older batch still has a full pair.
+            changed, _ = self.replace_run(0, batch=batch, observations=pair[1:])
+            shown = self.dimensions(actor)
+            self.assertEqual(shown["learning_improvement"], {
+                "status": "unavailable", "reason_code": "EX-MISSING-PRE",
+                "source_ref": changed.id, "needs_re_review": True})
+            self.assertIs(shown["threshold_attainment"]["needs_re_review"], False)
+            # Then it loses everything, which must not restore the older result either.
+            empty, _ = self.replace_run(0, batch=batch, observations=[])
+            for name in DIMENSIONS[2:5]:
+                item = self.dimensions(actor)[name]
+                self.assertEqual((item["source_ref"], item["needs_re_review"]), (empty.id, True))
+        self.with_runs(check)
+
+    def test_a_second_import_that_rescores_the_same_attempt_is_flagged(self):
+        def check(admin):
+            member, peer = self.members(0)
+            actor, other = self.trainee(admin, member), self.trainee(admin, peer)
+            original = self.dimensions(other)
+
+            def rescore(occasion, score):
+                def edit(snapshot):
+                    for row in snapshot["observations"]:
+                        if row["member"] == str(member) and row["occasion"] == occasion:
+                            row["score"] = score
+                return edit
+            # No record links the imports, but both name the same occurrence, person and attempt.
+            self.save_snapshot(0, rescore("pre", "60"), batch=self.copy_batch(0, same_assessment=True))
+            shown = self.dimensions(actor)
+            self.assertEqual([shown[name]["needs_re_review"] for name in DIMENSIONS[2:5]], [True, False, True])
+            self.save_snapshot(0, rescore("post", "75"), batch=self.copy_batch(0, same_assessment=True))
+            shown = self.dimensions(actor)
+            self.assertEqual([shown[name]["needs_re_review"] for name in DIMENSIONS[2:5]], [True, True, True])
+            # An identical second import disagrees about nothing for the other trainee.
+            for name in DIMENSIONS[2:5]:
+                self.assertEqual({**self.dimensions(other)[name], "source_ref": None},
+                                 {**original[name], "source_ref": None})
+        self.with_runs(check)
+
+    def test_a_classmates_malformed_data_cannot_fail_the_read(self):
+        def check(admin):
+            member, peer = self.members(0)
+            actor = self.trainee(admin, member)
+            before = self.dimensions(actor)
+
+            def damage(snapshot):
+                for row in snapshot["observations"]:
+                    if row["member"] == str(peer):
+                        row.update(assessed_at=["datetime", "not-a-time"], attempt_seq="x", score={"x": 1})
+            run = self.save_snapshot(0, damage)
+            shown = self.dimensions(actor)
+            for name in DIMENSIONS[2:5]:
+                self.assertEqual(shown[name], {**before[name], "source_ref": run})
+            # The damaged person's own record fails closed instead of raising.
+            own = self.dimensions(self.trainee(admin, peer))
+            self.assertEqual({own[name]["reason_code"] for name in DIMENSIONS[2:5]}, {"CALCULATION_FAILED"})
+        self.with_runs(check)
+
+    def test_a_weighted_item_run_keeps_its_place_without_a_value(self):
+        def check(admin):
+            member = self.members(0)[0]
+            actor = self.trainee(admin, member)
+
+            def weighted(snapshot):
+                snapshot["engine_version"] = "S1-BL-026/4"
+                rows = [self.seen(member, "post", None, 5)]
+                for row in rows:
+                    del row["score"], row["separator"]
+                    row.update(item="item-1", ratio=1)
+                snapshot["observations"] = rows
+            run = self.save_snapshot(0, weighted, batch=self.copy_batch(0))
+            for name in DIMENSIONS[2:5]:
+                item = self.dimensions(actor)[name]
+                self.assertEqual((item["reason_code"], item["source_ref"]), ("CALCULATION_FAILED", run))
         self.with_runs(check)
 
     def test_older_evidence_never_stands_in_for_a_newer_stale_result(self):
