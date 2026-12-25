@@ -22,6 +22,8 @@ _TITLES = {
     "forbidden": ("Forbidden", "ممنوع"),
     "csrf_rejected": ("CSRF validation failed", "فشل التحقق من CSRF"),
     "idempotency_key_reused": ("Conflict", "تعارض"),
+    "state_conflict": ("Conflict", "تعارض"),
+    "reauth_required": ("Reauthentication required", "إعادة المصادقة مطلوبة"),
     "payload_too_large": ("Payload too large", "حجم الطلب كبير جدًا"),
     "unsupported_media_type": ("Unsupported media type", "نوع المحتوى غير مدعوم"),
     "unauthenticated": ("Unauthenticated", "\u063a\u064a\u0631 \u0645\u0635\u0627\u062f\u0642"),
@@ -94,10 +96,14 @@ def create_results_app(*, open_application, session_policy):
 
 
 def problem_app(dispatch, fault_event):
-    """WSGI shell shared by M11: dispatch returns (status, payload, headers) or refuses."""
+    """WSGI shell shared by M11: dispatch returns (status, payload, headers) or refuses.
+
+    A payload of bytes is a finished CSV file; anything else is sent as JSON.
+    """
     def app(environ, start_response):
         language = _language(environ)
         request_id = environ.get("qisha.request_id") or secrets.token_hex(16)
+        environ["qisha.request_id"] = request_id
         extra, failed = (), True
         try:
             status, payload, extra = dispatch(environ)
@@ -114,10 +120,13 @@ def problem_app(dispatch, fault_event):
         if failed:
             payload.update(type="about:blank", status=status, request_id=request_id,
                            title=_TITLES[payload["code"]][language == "ar"])
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        media = "application/problem+json" if failed else "application/json"
+        if isinstance(payload, bytes):
+            media, data = "text/csv", payload
+        else:
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         start_response(_STATUS[status], [
-            ("Content-Type", ("application/problem+json" if failed
-                              else "application/json") + "; charset=utf-8"),
+            ("Content-Type", media + "; charset=utf-8"),
             ("Cache-Control", "no-store"), ("Content-Language", language),
             ("Vary", "Accept-Language"), ("Content-Length", str(len(data))),
             ("X-Request-Id", request_id), *extra])
