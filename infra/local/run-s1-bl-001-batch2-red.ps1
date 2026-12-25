@@ -219,6 +219,7 @@ try {
         '-f', 'infra/local/046_m11_report_snapshot.sql',
         '-f', 'infra/local/047_m15_user_preference.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/050_m10_passport_derivation.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',
@@ -298,6 +299,7 @@ try {
             $expectedCounts['test_s1_bl_003_statuses'] = 5
             $expectedCounts['test_s1_bl_025_postgres'] = 19
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
+            $expectedCounts['test_s1_bl_027_passport_postgres'] = 14
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
             $expectedCounts['test_s1_bl_027_report_snapshot_postgres'] = 22
