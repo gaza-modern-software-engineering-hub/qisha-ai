@@ -51,6 +51,7 @@
       "objects": [
         {"identifier": "core.trainee_account", "owner": "m01", "access": "read"},
         {"identifier": "app.lock_int001_session", "owner": "m01", "access": "call"},
+        {"identifier": "app.current_tenant", "owner": "m01", "access": "call"},
         {"identifier": "core.session_role_binding", "owner": "m01", "access": "read"},
         {"identifier": "gov.role_assignment", "owner": "m02", "access": "read"},
         {"identifier": "core.program", "owner": "m03", "access": "read"},
@@ -58,7 +59,7 @@
         {"identifier": "core.roster_version", "owner": "m03", "access": "read"},
         {"identifier": "core.roster_membership", "owner": "m03", "access": "read"},
         {"identifier": "defs.skill_version", "owner": "m04", "access": "read"},
-        {"identifier": "import.import_batch", "owner": "m05", "access": "read"},
+        {"identifier": "import.import_batch", "owner": "m05", "access": "read, and a tenant-bound read policy for committed batches"},
         {"identifier": "measure.calculation_run", "owner": "m06", "access": "read"},
         {"identifier": "measure.result_status_event", "owner": "m06", "access": "read"},
         {"identifier": "measure.aggregate_read_context", "owner": "m06", "access": "read and write within the transaction"},

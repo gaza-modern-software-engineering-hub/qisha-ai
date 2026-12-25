@@ -266,7 +266,11 @@ REVOKE ALL ON FUNCTION passport.member_evidence(text,text) FROM PUBLIC;
 -- needs_re_review is also set while the last run is stale, and stays set once a recomputation
 -- changed the exact result: no record of a completed re-review exists.
 --
--- Roster rows are visible only through the exact-transaction read context.
+-- Roster rows are visible only through the exact-transaction read context. Committed batches need
+-- their own policy, because a possible correction counts before anything names it. Only definer
+-- functions run as this role. Without the policy no run is visible, so nothing is released.
+CREATE POLICY passport_batch_reader ON "import".import_batch FOR SELECT TO qisha_f05_03_owner
+ USING (session_user = 'qisha_app' AND state = 'committed' AND tenant_id = app.current_tenant());
 CREATE FUNCTION passport.passport_dimension_v(owner_tenant uuid, owner_program uuid, subject uuid)
 RETURNS TABLE (skill_version_id uuid, ordinal integer, dimension text, status text, value jsonb,
   reason_code text, source_run_id uuid, needs_re_review boolean)
