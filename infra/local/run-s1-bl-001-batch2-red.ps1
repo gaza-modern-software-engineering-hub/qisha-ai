@@ -219,7 +219,8 @@ try {
         '-f', 'infra/local/046_m11_report_snapshot.sql',
         '-f', 'infra/local/051_m11_report_export.sql',
         '-f', 'infra/local/047_m15_user_preference.sql') }
-    if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql',
+        '-f', 'infra/local/053_m10_competency.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',

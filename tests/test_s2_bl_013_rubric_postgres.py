@@ -1,0 +1,356 @@
+"""PR50 slices 1-2 on PostgreSQL: evaluator, rubric lifecycle, synthetic and activation gates."""
+
+from fractions import Fraction
+from io import BytesIO
+import json
+import os
+import unittest
+from uuid import uuid4
+
+import support_competency as fixtures
+
+POSTGRES = os.environ.get("QISHA_BL025_POSTGRES") == "1"
+if POSTGRES:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    import test_qisha_int001_authority as authority_tests
+    import test_s1_bl_004_skill_definitions_red as definitions
+
+BASE = "/api/v1/definitions/"
+
+
+def connect():
+    return authority_tests.AuthorityFoundationTests().connect()
+
+
+def _reason(code):
+    return {"reason": {"code": code}}
+
+
+@unittest.skipUnless(POSTGRES, "requires the guarded disposable PostgreSQL profile")
+class CompetencyEvaluatorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        authority_tests.AuthorityFoundationTests.setUpClass()
+
+    def evaluate(self, rubric, ratings):
+        with connect() as sql:
+            return sql.execute("SELECT competency.evaluate_v1(%s, %s)", (Jsonb(rubric), Jsonb(ratings))).fetchone()[0]
+
+    def assertOutcome(self, outcome, result, *reasons):
+        self.assertEqual((outcome["result"], outcome["reasons"]), (result, list(reasons)), outcome)
+
+    def percents(self, outcome):
+        return [Fraction(n) / Fraction(d) for n, d in (row["percent"].split("/") for row in outcome["assessors"])]
+
+    def test_fixture_a_weighted_scenarios(self):
+        rubric = fixtures.fixture_a()
+        outcome = self.evaluate(rubric, fixtures.code_ratings((4, 3, 3), (3, 3, 4)))
+        self.assertOutcome(outcome, "eligible_met")
+        self.assertEqual(self.percents(outcome), [Fraction(85), Fraction(325, 4)])
+        # Threshold 80 percent is met, but correctness is mandatory.
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings((2, 4, 4), (2, 4, 4))),
+                           "eligible_not_met", "mandatory_not_met")
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings((3, 2, 2), (3, 2, 2))),
+                           "eligible_not_met", "threshold_not_met")
+
+    def test_threshold_is_exact(self):
+        for threshold, result in (("81.25", "eligible_met"), ("81.2501", "eligible_not_met")):
+            rubric = fixtures.fixture_a()
+            rubric["aggregate"]["threshold_percent"] = threshold
+            self.assertEqual(self.evaluate(rubric, fixtures.code_ratings((3, 3, 4), (3, 3, 4)))["result"], result)
+
+    def test_disagreement_is_never_averaged(self):
+        rubric = fixtures.fixture_a()
+        pair = ((4, 3, 3), (4, 1, 3))
+        for third, expected in (
+                (None, ("blocked", "unresolved_disagreement")),
+                ((4, 3, 3), ("eligible_met",)),
+                ((4, 2, 3), ("blocked", "unresolved_disagreement")),
+                # Contradicts a mandatory pass the two originals agree on.
+                ((2, 3, 3), ("blocked", "unresolved_disagreement"))):
+            with self.subTest(third=third):
+                outcome = self.evaluate(rubric, fixtures.code_ratings(*pair, third=third))
+                self.assertOutcome(outcome, *expected)
+                self.assertEqual(outcome["disputed"], ["problem_solving"])
+        rubric["resolution"] = {"method": "none"}
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings(*pair, third=(4, 3, 3))),
+                           "blocked", "unresolved_disagreement")
+
+    def test_pass_and_overall_splits_are_disputes_within_tolerance(self):
+        rubric = fixtures.fixture_a()
+        mandatory = self.evaluate(rubric, fixtures.code_ratings((3, 4, 4), (2, 4, 4)))
+        self.assertOutcome(mandatory, "blocked", "unresolved_disagreement")
+        self.assertEqual(mandatory["disputed"], ["correctness"])
+        overall = ((4, 3, 3), (3, 2, 3))
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings(*overall)), "blocked", "unresolved_disagreement")
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings(*overall, third=(4, 3, 3))), "eligible_met")
+        self.assertOutcome(self.evaluate(rubric, fixtures.code_ratings(*overall, third=(3, 2, 3))),
+                           "eligible_not_met", "threshold_not_met")
+
+    def test_fixture_b_mandatory_scenarios(self):
+        rubric = fixtures.fixture_b()
+        ratings = fixtures.safety_ratings
+        outcome = self.evaluate(rubric, ratings({}, {}))
+        self.assertOutcome(outcome, "eligible_met")
+        self.assertEqual([row["percent"] for row in outcome["assessors"]], [None, None])
+        failed = {"hazard_identification": "1"}
+        self.assertOutcome(self.evaluate(rubric, ratings(failed, failed)), "eligible_not_met", "mandatory_not_met")
+        self.assertOutcome(self.evaluate(rubric, ratings({}, failed)), "blocked", "unresolved_disagreement")
+        self.assertOutcome(self.evaluate(rubric, ratings({}, failed, third=failed)),
+                           "eligible_not_met", "mandatory_not_met")
+        self.assertOutcome(self.evaluate(rubric, ratings({}, failed, third={})), "eligible_met")
+        self.assertOutcome(self.evaluate(rubric, ratings({}, failed, third={"hazard_identification": "0"})),
+                           "blocked", "unresolved_disagreement")
+        self.assertOutcome(self.evaluate(rubric, ratings({"emergency_procedure": None}, {})),
+                           "blocked", "missing_evidence")
+
+    def test_ordinal_scale_uses_level_order_and_steps(self):
+        rubric = fixtures.ordinal_document()
+        ratings = fixtures.safety_ratings
+        one_step = {"hazard_identification": "1"}
+        self.assertOutcome(self.evaluate(rubric, ratings({}, one_step)), "eligible_met")
+        two_steps = {"hazard_identification": "0"}
+        self.assertOutcome(self.evaluate(rubric, ratings({}, two_steps)), "blocked", "unresolved_disagreement")
+        self.assertOutcome(self.evaluate(rubric, ratings({}, two_steps, third=two_steps)),
+                           "eligible_not_met", "mandatory_not_met")
+        # A third rating is ignored when nothing is disputed.
+        self.assertOutcome(self.evaluate(rubric, ratings({}, {}, third=two_steps)), "eligible_met")
+
+    def test_optional_indicator_never_blocks_or_needs_resolution(self):
+        rubric = fixtures.fixture_b()
+        differing = self.evaluate(rubric, fixtures.safety_ratings({}, {"workplace_organization": "0"}))
+        self.assertOutcome(differing, "eligible_met")
+        self.assertEqual((differing["disputed"], differing["advisory"]), ([], ["workplace_organization"]))
+        absent = self.evaluate(rubric, fixtures.safety_ratings({"workplace_organization": None}, {}))
+        self.assertOutcome(absent, "eligible_met")
+
+    def test_counts_and_evidence_fail_closed(self):
+        rubric = fixtures.fixture_a()
+        good = fixtures.code_ratings((4, 3, 3), (4, 3, 3))
+        self.assertOutcome(self.evaluate(rubric, good[:1]), "blocked", "insufficient_assessors")
+        self.assertOutcome(self.evaluate(rubric, []), "blocked", "insufficient_assessors")
+        cases = {
+            "extra primary": fixtures.code_ratings((4, 3, 3), (4, 3, 3), (4, 3, 3)),
+            "two additional": good + [fixtures.code_ratings((4, 3, 3), third=(4, 3, 3))[-1],
+                                      {**good[0], "assessor": "a8", "additional": True}],
+            "same assessor twice": [good[0], good[0]],
+            "above scale": fixtures.code_ratings((5, 3, 3), (4, 3, 3)),
+            "off step": fixtures.code_ratings(("3.5", 3, 3), (4, 3, 3)),
+            "not a number": fixtures.code_ratings(("NaN", 3, 3), (4, 3, 3)),
+            "unknown indicator": [good[0], {**good[1], "values": {**good[1]["values"], "extra": "1"}}],
+        }
+        for name, ratings in cases.items():
+            with self.subTest(name):
+                self.assertOutcome(self.evaluate(rubric, ratings), "blocked", "invalid_evidence")
+
+    def test_one_and_three_assessor_plans(self):
+        documents = fixtures.valid_documents()
+        self.assertOutcome(self.evaluate(documents["single"], fixtures.code_ratings((4, 3, 3))), "eligible_met")
+        three = documents["three"]
+        self.assertOutcome(self.evaluate(three, fixtures.code_ratings((4, 3, 3), (4, 3, 3), (4, 4, 3))),
+                           "eligible_met")
+        self.assertOutcome(self.evaluate(three, fixtures.code_ratings((4, 3, 3), (4, 3, 3), (4, 1, 3))),
+                           "blocked", "unresolved_disagreement")
+
+    def test_sql_validator_agrees_with_the_application(self):
+        for name, document in fixtures.valid_documents().items():
+            with self.subTest(name), connect() as sql:
+                sql.execute("SELECT competency.check_rubric(%s)", (Jsonb(document),))
+        for name, document in fixtures.invalid_documents().items():
+            with self.subTest(name), connect() as sql:
+                with self.assertRaises(psycopg.errors.CheckViolation):
+                    sql.execute("SELECT competency.check_rubric(%s)", (Jsonb(document),))
+                sql.rollback()
+                self.assertOutcome(self.evaluate(document, []), "blocked", "invalid_configuration")
+
+    def test_application_role_cannot_evaluate_or_open_the_gates(self):
+        with connect() as sql:
+            row = sql.execute("""
+                SELECT has_function_privilege('qisha_app', 'competency.evaluate_v1(jsonb,jsonb)', 'EXECUTE'),
+                       has_function_privilege('qisha_app', 'competency.rubric_provenance(uuid,uuid)', 'EXECUTE'),
+                       has_table_privilege('qisha_app', 'defs.synthetic_tenant', 'SELECT,INSERT,UPDATE,DELETE'),
+                       has_table_privilege('qisha_app', 'defs.rubric_activation', 'SELECT,INSERT,UPDATE,DELETE'),
+                       (SELECT bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class
+                         WHERE oid IN ('defs.synthetic_tenant'::regclass, 'defs.rubric_activation'::regclass))
+            """).fetchone()
+        self.assertEqual(row, (False, False, False, False, True))
+
+
+@unittest.skipUnless(POSTGRES, "requires the guarded disposable PostgreSQL profile")
+class RubricLifecyclePostgresTests(unittest.TestCase):
+    """API-D through create_app on the canonical session, authority and audit."""
+
+    @classmethod
+    def setUpClass(cls):
+        definitions.PostgresSkillDefinitionHTTPContracts.setUpClass()
+
+    def setUp(self):
+        from qisha.composition import create_app, create_definitions_app
+
+        self.h = definitions.PostgresSkillDefinitionHTTPContracts()
+        self.addCleanup(self.h.doCleanups)
+        self.h.setUp()
+        self.trainer = self.h.trainer
+        self.reviewer = self.h.step_up(self.h.reviewer)
+        self.me = self.h.sign_in("me")
+        self.app = create_app(sessions=self.h.sessions,
+                              definitions_app=create_definitions_app(self.h.make_handler()))
+
+    def request(self, method, path, actor, *, body=None, etag=None):
+        raw = json.dumps(body).encode() if body is not None else b""
+        environ = {
+            "REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "", "CONTENT_LENGTH": str(len(raw)),
+            "wsgi.input": BytesIO(raw), "CONTENT_TYPE": "application/json", "HTTP_ACCEPT_LANGUAGE": "en",
+            "HTTP_COOKIE": f"__Host-qisha_session={actor.identifier}", "HTTP_ORIGIN": definitions.ORIGIN,
+            "HTTP_SEC_FETCH_SITE": "same-origin", "HTTP_X_CSRF_TOKEN": actor.csrf_token,
+            "HTTP_IDEMPOTENCY_KEY": str(uuid4()),
+        }
+        if etag:
+            environ["HTTP_IF_MATCH"] = etag
+        seen = {}
+        payload = b"".join(self.app(environ, lambda status, headers: seen.update(
+            status=int(status.split()[0]), headers={k.lower(): v for k, v in headers})))
+        return seen["status"], seen["headers"], json.loads(payload)
+
+    def draft(self, kind, code, content, actor=None):
+        status, headers, body = self.request("POST", BASE + kind, actor or self.trainer, body={
+            "code": code, "def_version": "v1", "content": content, "scope": self.h.scope})
+        self.assertEqual(status, 201, body)
+        return BASE + kind + "/" + body["id"], headers["etag"], body["id"]
+
+    def submit(self, path, etag, actor=None, prefix="definition"):
+        return self.request("POST", path + "/submit", actor or self.trainer, etag=etag,
+                            body=_reason(prefix + "_ready_for_review"))
+
+    def approve(self, path, etag, prefix="definition"):
+        return self.request("POST", path + "/approve", self.reviewer, etag=etag,
+                            body=_reason(prefix + "_meets_review_requirements"))
+
+    def approved(self, kind, code, content, actor=None):
+        prefix = "skill" if kind == "skills" else "definition"
+        path, etag, identifier = self.draft(kind, code, content, actor)
+        status, headers, body = self.submit(path, etag, actor, prefix)
+        self.assertEqual(status, 200, body)
+        status, _, body = self.approve(path, headers["etag"], prefix)
+        self.assertEqual(status, 200, body)
+        return identifier, path, body
+
+    def sources(self, suffix="1"):
+        skill = self.approved("skills", "SKILL-" + suffix, {
+            "title_ar": "مهارة", "title_en": "Skill", "outcome_ar": "ناتج", "outcome_en": "Outcome"})[0]
+        instrument = self.approved("instruments", "OBS-" + suffix, {
+            "measurement_type": "observed_performance", "scale_l": 0, "scale_u": 4,
+            "items": [{"item_version_id": str(uuid4()), "def_version": "v1"}]})[0]
+        return skill, instrument
+
+    def admin(self, statement, parameters=()):
+        with self.h.fixture.connect() as sql:
+            cursor = sql.execute(statement, parameters)
+            return cursor.fetchone() if cursor.description else None
+
+    def register_synthetic(self):
+        self.admin("INSERT INTO defs.synthetic_tenant (tenant_id, registered_reference) VALUES (%s, 'PR50-TEST')",
+                   (self.h.tenant_id,))
+
+    def provenance(self, rubric):
+        return self.admin("SELECT competency.rubric_provenance(%s, %s)", (self.h.tenant_id, rubric))[0]
+
+    def test_both_fixtures_are_approved_side_by_side_without_code_change(self):
+        self.register_synthetic()
+        first, second = self.sources("A"), self.sources("B")
+        a, path, body = self.approved("rubrics", "SYN-A", fixtures.fixture_a(*first))
+        b = self.approved("rubrics", "SYN-B", fixtures.fixture_b(*second))[0]
+        self.assertEqual(body["status"], "approved")
+        self.assertEqual((self.provenance(a), self.provenance(b)), ("synthetic", "synthetic"))
+        status, _, listed = self.request("GET", BASE + "rubrics", self.trainer)
+        self.assertEqual((status, {row["id"] for row in listed["data"]}), (200, {a, b}))
+        self.assertEqual(self.admin("""
+            SELECT array_agg(event_type ORDER BY occurred_at), bool_and(resource_type = 'R07')
+            FROM audit.audit_event WHERE tenant_id = %s AND resource_id = %s AND event_type LIKE 'definition.%%'
+        """, (self.h.tenant_id, a)), (["definition.drafted", "definition.submitted", "definition.approved"], True))
+
+    def test_occurrence_is_drafted_by_me_and_approved_by_the_expert(self):
+        self.register_synthetic()
+        skill, instrument = self.sources()
+        rubric = self.approved("rubrics", "SYN-A", fixtures.fixture_a(skill, instrument))[0]
+        identifier, _, body = self.approved("assessment-occurrences", "OCC-1", {
+            "instrument_version_id": instrument, "rubric_version_id": rubric, "occasion": "practical-1",
+            "opens_at": "2026-12-01T08:00:00Z", "closes_at": "2030-12-01T08:00:00Z"}, self.me)
+        self.assertEqual(body["status"], "approved")
+        self.assertEqual(self.admin(
+            "SELECT DISTINCT resource_type FROM audit.audit_event WHERE resource_id = %s "
+            "AND event_type = 'definition.approved'", (identifier,)), ("R08",))
+
+    def test_a_second_approved_rubric_for_the_same_pair_is_refused_until_retired(self):
+        self.register_synthetic()
+        sources = self.sources()
+        first, first_path, _ = self.approved("rubrics", "SYN-A", fixtures.fixture_a(*sources))
+        path, etag, second = self.draft("rubrics", "SYN-A2", fixtures.fixture_a(*sources))
+        etag = self.submit(path, etag)[1]["etag"]
+        self.assertEqual(self.approve(path, etag)[0], 409)
+        current = self.request("GET", first_path, self.trainer)[1]["etag"]
+        self.assertEqual(self.request("POST", first_path + "/retire", self.reviewer, etag=current,
+                                      body=_reason("definition_no_longer_in_use"))[0], 200)
+        self.assertEqual(self.approve(path, etag)[0], 200)
+        self.assertEqual((self.provenance(first), self.provenance(second)), (None, "synthetic"))
+
+    def test_database_refuses_content_that_skips_the_application(self):
+        content = fixtures.invalid_documents()["no effective criterion"]
+        with self.h.fixture.connect() as sql, self.assertRaises(psycopg.errors.CheckViolation):
+            sql.execute("SELECT defs.checked_definition_content('rubrics', %s)", (json.dumps(content),))
+
+    def test_synthetic_rubric_is_refused_in_an_unregistered_tenant(self):
+        sources = self.sources()
+        path, etag, identifier = self.draft("rubrics", "SYN-A", fixtures.fixture_a(*sources))
+        etag = self.submit(path, etag)[1]["etag"]
+        self.assertEqual(self.approve(path, etag)[0], 409)
+        self.assertIsNone(self.provenance(identifier))
+
+    def test_institutional_use_is_closed_until_activated_for_the_exact_content(self):
+        sources = self.sources()
+        document = fixtures.fixture_a(*sources)
+        document["provenance"] = "institutional"
+        identifier = self.approved("rubrics", "INST-A", document)[0]
+        self.assertIsNone(self.provenance(identifier))
+        digest = self.admin("SELECT content_sha256 FROM defs.skill_version WHERE id = %s", (identifier,))[0]
+        activate = """INSERT INTO defs.rubric_activation
+            (tenant_id, rubric_id, content_sha256, authority_reference) VALUES (%s, %s, %s, 'TEST-ONLY')"""
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin(activate, (self.h.tenant_id, identifier, "0" * 64))
+        self.admin(activate, (self.h.tenant_id, identifier, digest))
+        self.assertEqual(self.provenance(identifier), "institutional")
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.register_synthetic()
+
+    def test_synthetic_and_institutional_tenants_are_exclusive(self):
+        self.register_synthetic()
+        document = fixtures.fixture_a(*self.sources())
+        document["provenance"] = "institutional"
+        path, etag, identifier = self.draft("rubrics", "INST-A", document)
+        etag = self.submit(path, etag)[1]["etag"]
+        self.assertEqual(self.approve(path, etag)[0], 409)
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin("""INSERT INTO defs.rubric_activation
+                (tenant_id, rubric_id, content_sha256, authority_reference) VALUES (%s, %s, %s, 'TEST-ONLY')""",
+                       (self.h.tenant_id, identifier, "0" * 64))
+        for statement in ("UPDATE defs.synthetic_tenant SET registered_reference = 'x'",
+                          "DELETE FROM defs.synthetic_tenant"):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                self.admin(statement)
+
+    def test_author_cannot_approve_and_step_up_is_required(self):
+        self.register_synthetic()
+        path, etag, _ = self.draft("rubrics", "SYN-A", fixtures.fixture_a(*self.sources()))
+        etag = self.submit(path, etag)[1]["etag"]
+        self.assertIn(self.request("POST", path + "/approve", self.trainer, etag=etag,
+                                   body=_reason("definition_meets_review_requirements"))[0], (403, 404))
+        for actor in (self.h.sign_in("reviewer"), self.h.sign_in("other-reviewer")):
+            self.assertIn(self.request("POST", path + "/approve", actor, etag=etag,
+                                       body=_reason("definition_meets_review_requirements"))[0], (401, 403, 404))
+        self.assertEqual(self.request("GET", path, self.trainer)[2]["status"], "submitted")
+
+
+if __name__ == "__main__":
+    unittest.main()

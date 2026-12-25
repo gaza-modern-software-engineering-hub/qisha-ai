@@ -1025,8 +1025,9 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
             and (resource.resource_id, resource.program_id, resource.cohort_id,
                  resource.group_id) == (None, None, None, None)):
         return replace(cell, sensitive_config=False, purpose_code=purpose)
-    # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
-    if resource.resource_type == "R08" and purpose == "attempt-policies":
+    # D-02 assigns attempt policy drafting to ME; W04-03 section 6.2 does the same for
+    # assessment occurrences. Preserve R08 assigned scope.
+    if resource.resource_type == "R08" and purpose in ("attempt-policies", "assessment-occurrences"):
         if role is Role.ME_OFFICER and action is Action.CREATE:
             update = bundle.cell(role, "R08", Action.UPDATE)
             return replace(update, action=action, allowed_states=frozenset({"draft"})) if update else None

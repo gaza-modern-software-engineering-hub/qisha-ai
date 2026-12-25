@@ -214,6 +214,11 @@ class _PostgresDefinitionStore:
             raise _StoreUnavailable
         return row["allowed"]
 
+    def rubric_approvable(self, skill):
+        row = self._active().execute(
+            "SELECT app.m04_rubric_approvable(%s) AS allowed", (skill.id,)).fetchone()
+        return row is not None and row["allowed"] is True
+
     def rows(self, tenant_id, kind):
         rows = self._active().execute(
             "SELECT * FROM defs.skill_version WHERE tenant_id = %s AND kind = %s",
