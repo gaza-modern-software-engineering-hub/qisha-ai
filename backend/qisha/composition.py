@@ -154,7 +154,7 @@ def _valid_factor(data):
 
 
 def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, locale_app=None, retention_app=None,
-               reports_app=None,
+               reports_app=None, passport_app=None,
                allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
@@ -212,6 +212,8 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 mounted = reports_app
             elif path in ("/api/v1/i18n/catalog", "/api/v1/me/preferences"):
                 mounted = locale_app
+            elif path == "/api/v1/me/passport":
+                mounted = passport_app
             if mounted is not None:
                 extra = [("Vary", "Origin")] if allowed_origins else []
                 if origin in allowed_origins:
@@ -447,6 +449,12 @@ def create_postgres_retention_app(*, open_application, session_policy):
     """Retention schedule list and non-effective proposals; approval stays closed."""
     from qisha.modules.m14.ports import create_retention_app
     return create_retention_app(open_application=open_application, session_policy=session_policy)
+
+
+def create_postgres_passport_app(*, open_application, session_policy):
+    """The signed-in trainee's own Passport; no staff view, decision or download."""
+    from qisha.modules.m10.ports import create_passport_app
+    return create_passport_app(open_application=open_application, session_policy=session_policy)
 
 
 def create_postgres_locale_app(*, open_application, session_policy):

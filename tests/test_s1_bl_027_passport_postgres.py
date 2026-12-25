@@ -243,6 +243,29 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
         self.change("UPDATE core.user_account SET active=false WHERE id=%s", actor.user)
         self.assertEqual(self.read(again), {"code": "unauthenticated"})
 
+    def test_mounted_route_uses_the_current_session(self):
+        from qisha.composition import create_app, create_postgres_passport_app
+        from qisha.modules.m01.session import SessionPolicy
+        from test_f05_04_session import POLICY
+        policy = SessionPolicy(**POLICY)
+        trainee, pseudo = self.enroll()
+        actor, manager = self.trainee(self.session("OrgAdmin"), trainee), self.session("TrainingManager")
+        app = create_app(sessions=SimpleNamespace(policy=policy), passport_app=create_postgres_passport_app(
+            open_application=self.application, session_policy=policy))
+
+        def call(who):
+            captured = {}
+            data = b"".join(app({"REQUEST_METHOD": "GET", "PATH_INFO": "/api/v1/me/passport",
+                                 "HTTP_COOKIE": "__Host-qisha_session=" + who.proof},
+                                lambda status, headers: captured.update(status=int(status[:3]))))
+            return captured["status"], json.loads(data)
+
+        status, body = call(actor)
+        self.assertEqual((status, body["trainee_pseudo_id"], body["projection"]), (200, pseudo, "P-OWN"))
+        status, body = call(manager)
+        self.assertEqual((status, body["code"]), (403, "forbidden"))
+        self.assertEqual(self.denials(manager), [("R", "no_rule")])
+
 
 @unittest.skipUnless(ENABLED, "requires controlled Imports profile")
 class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):

@@ -123,6 +123,26 @@ class PassportRouteTests(unittest.TestCase):
                 self.assertEqual((status, body["code"]), (503, "unavailable"))
                 self.assertNotIn("synthetic internal detail", json.dumps(body) + "".join(logs.output))
 
+    def test_create_app_mounts_only_the_exact_optional_route(self):
+        from types import SimpleNamespace
+        from qisha.composition import create_app
+        policy = SessionPolicy(**POLICY)
+
+        def call(path, **apps):
+            captured = {}
+            create_app(sessions=SimpleNamespace(policy=policy), **apps)(
+                {"REQUEST_METHOD": "GET", "PATH_INFO": path},
+                lambda status, headers: captured.update(status=int(status[:3])))
+            return captured["status"]
+
+        def mounted(environ, start_response):
+            start_response("200 OK", [])
+            return [b""]
+        self.assertEqual(call(PATH, passport_app=mounted), 200)
+        self.assertEqual(call(PATH), 404)
+        for path in (PATH + "/download", "/api/v1/passports/" + str(uuid4()), "/api/v1/users"):
+            self.assertEqual(call(path, passport_app=mounted), 404)
+
 
 if __name__ == "__main__":
     unittest.main()
