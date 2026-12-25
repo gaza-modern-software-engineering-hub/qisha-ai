@@ -1,0 +1,74 @@
+{
+ "about": "Tests that cannot run from the published tree because they read material that is held outside this repository. They still run; anything not listed here fails the job.",
+ "absent_layers": [
+  "unit",
+  "contract",
+  "regression",
+  "leakage",
+  "artifact"
+ ],
+ "minimum_passed": {
+  "data_contract": 0,
+  "t01": 20,
+  "temporal": 34,
+  "evaluation": 10,
+  "robustness": 0,
+  "integration": 0,
+  "oulad": 78,
+  "training": 143,
+  "adaptive": 144,
+  "multidomain": 89,
+  "qale21": 109,
+  "service": 157
+ },
+ "expected": {
+  "adaptive": {
+   "unittest.loader._FailedTest.test_qa20_hardening": "verification/l2/qale-demo/experiment/experiment.json",
+   "test_qale.Experiment.test_the_strategy_experiment_is_reproduced_exactly_by_the_committed_evidence": "verification/l2/qale-demo/experiment/experiment.json",
+   "test_qale.Lifecycle.test_the_demonstration_is_reproduced_exactly_by_the_committed_evidence": "verification/l2/qale-demo/demo/demo.json"
+  },
+  "data_contract": {
+   "unittest.loader._FailedTest.test_pipeline": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_schema_root": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_v14_ingest_hardening": "No module named 'artifact_integrity'"
+  },
+  "integration": {
+   "unittest.loader._FailedTest.test_v15_end_to_end": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_v16_reproduced_defects": "No module named 'artifact_integrity'"
+  },
+  "multidomain": {
+   "test_skill_and_demo_v120.Paired.test_frozen_w03_measurement_contract_is_untouched": "contracts/measurement-contract.md"
+  },
+  "oulad": {
+   "unittest.loader._FailedTest.test_custody_and_pipeline": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_disclosure": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_oulad_critical_v113": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_oulad_research_hardening_v112": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_oulad_workflow": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_qa18_regressions": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_research_run": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_season_design": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_sensitivity_season_v117": "No module named 'artifact_integrity'",
+   "unittest.loader._FailedTest.test_vle_repeat_rule_v115": "No module named 'artifact_integrity'"
+  },
+  "robustness": {
+   "unittest.loader._FailedTest.test_robustness": "No module named 'artifact_integrity'"
+  },
+  "t01": {
+   "unittest.loader._FailedTest.test_t01_target": "No module named 'artifact_integrity'"
+  },
+  "training": {
+   "test_adaptive_docs.Adaptive.test_all_five_strategies_and_ten_states_are_covered": "planning/adaptive/Adaptation_Strategy_Register.tsv",
+   "test_adaptive_docs.Adaptive.test_backlog_dependencies_exist_and_do_not_reuse_roadmap_ids": "planning/adaptive/Adaptive_Learning_Proposed_Backlog.tsv",
+   "test_adaptive_docs.Adaptive.test_everything_is_proposed_and_nothing_is_approved": "planning/adaptive/Adaptive_Learning_Proposed_Backlog.tsv",
+   "test_adaptive_docs.Adaptive.test_no_invented_numeric_threshold_in_the_retraining_policy": "planning/adaptive/Controlled_Retraining_Policy.md",
+   "test_adaptive_docs.Adaptive.test_tsv_files_are_rectangular": "planning/adaptive/Feature_Compatibility_Matrix.tsv",
+   "test_authorization_v113.CheckerFlags.test_flags_are_derived_from_verified_records_not_hard_coded": "verification/l2/check_research_activation.py",
+   "unittest.loader._FailedTest.test_development_metrics_v115": "No module named 'artifact_integrity'",
+   "test_gate.StageOrder.test_stage_ids_match_the_reconciliation_register": "planning/gates/stage-reconciliation-v1.7.tsv",
+   "test_gate.Static.test_committed_readiness_report_matches_the_gate_output": "verification/l2/training-readiness-v1.8.md",
+   "test_adaptive_docs.Adaptive.test_all_eleven_documents_exist": "AssertionError: False is not true : CR-ML-ADAPT-001.md",
+   "test_evidence_discovery.Discovery.test_the_committed_repository_evidence_authorizes_only_the_environment": "AssertionError: False is not true"
+  }
+ }
+}

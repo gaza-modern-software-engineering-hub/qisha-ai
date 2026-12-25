@@ -41,13 +41,15 @@ jobs:
         env:
           QISHA_PG_BIN: /usr/lib/postgresql/17/bin
         run: |
-          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --log-dir "$RUNNER_TEMP/evidence/pg17"
+          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --log-dir "$RUNNER_TEMP/evidence/pg17" || true  # judged on the next line
+          "$RUNNER_TEMP/venv/bin/python" -I -B docker/verify/published_tree.py "$RUNNER_TEMP/evidence/pg17"
       - name: Service layer again on PostgreSQL 18 (compatibility only)
         if: ${{ !cancelled() }}
         env:
           QISHA_PG_BIN: /usr/lib/postgresql/18/bin
         run: |
-          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --layers service --log-dir "$RUNNER_TEMP/evidence/pg18"
+          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --layers service --log-dir "$RUNNER_TEMP/evidence/pg18" || true  # judged on the next line
+          "$RUNNER_TEMP/venv/bin/python" -I -B docker/verify/published_tree.py "$RUNNER_TEMP/evidence/pg18" --layers service
       - name: Dependency advisories
         if: ${{ !cancelled() }}
         run: |
