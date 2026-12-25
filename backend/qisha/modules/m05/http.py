@@ -92,6 +92,14 @@ def application(authenticate, resolve_scope, upload_context, resolve_destination
         escalate = fullmatch(_CASE_ESCALATION_PATH, env["PATH_INFO"])
         if escalate and method == "POST" and escalate_case is not None:
             return 200, escalate_case(env, identifier(escalate[1]))
+        job = fullmatch(r"/api/v1/jobs/([a-f0-9-]+)", env["PATH_INFO"])
+        if job and method == "GET":
+            store = authenticate(env, "job", job[1])
+            if store is None:
+                return 401, {}
+            if env.get("QUERY_STRING"):
+                return 400, {}
+            return 200, store.read_job(resolve_scope(env, job[1]), identifier(job[1]))
         if case or program:
             if method != "GET":
                 return 404, {}
