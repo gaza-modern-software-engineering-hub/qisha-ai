@@ -1,0 +1,108 @@
+name: QISHA ML Linux and Docker verification
+
+# Synthetic data and disposable credentials only. No repository secret is read, nothing is published or deployed.
+# Runs when the verification branch is pushed. ("Run workflow" in the web page appears only once this file is on the default branch.)
+on:
+  workflow_dispatch:
+  push:
+    branches: [verification/ml-v1.23-linux-docker]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qisha-ml-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-tests:
+    name: ML test layers on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: ai/ml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: PostgreSQL 17 and 18 from the PostgreSQL apt repository
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17 postgresql-18
+      - name: Locked, hash-checked dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --only-binary=:all: --require-hashes -r pipeline/l2/service/requirements.lock
+      - name: All test layers (PostgreSQL 17)
+        env:
+          QISHA_PG_BIN: /usr/lib/postgresql/17/bin
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --log-dir "$RUNNER_TEMP/evidence/pg17"
+      - name: Service layer again on PostgreSQL 18 (compatibility only)
+        if: ${{ !cancelled() }}
+        env:
+          QISHA_PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I -B tests/run_all.py --layers service --log-dir "$RUNNER_TEMP/evidence/pg18"
+      - name: Dependency advisories
+        if: ${{ !cancelled() }}
+        run: |
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/pip" install --only-binary=:all: pip-audit==2.10.1
+          mkdir -p "$RUNNER_TEMP/evidence"
+          "$RUNNER_TEMP/audit/bin/pip-audit" --disable-pip --require-hashes -r pipeline/l2/service/requirements.lock -f json -o "$RUNNER_TEMP/evidence/pip-audit.json"
+      - name: Remove credentials from the logs
+        if: ${{ always() }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I -B docker/verify/redact.py "$RUNNER_TEMP/evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: linux-test-evidence
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: warn
+
+  containers:
+    name: Docker build and runtime verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ai/ml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Tool versions
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          { uname -sr; nproc; free -g | head -2; docker version --format 'docker {{.Server.Version}}'; docker compose version; } | tee "$RUNNER_TEMP/evidence/runner.txt"
+      - name: Locked, hash-checked dependencies for the probes
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --only-binary=:all: --require-hashes -r pipeline/l2/service/requirements.lock
+      - name: Build, start and probe the containers
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -I -B docker/verify/verify.py --stack compose --out "$RUNNER_TEMP/evidence"
+      - name: Cleanup
+        if: ${{ always() }}
+        run: |
+          docker ps -aq --filter label=com.docker.compose.project=qisha-ml | xargs -r docker rm -f
+          docker volume ls -q --filter label=com.docker.compose.project=qisha-ml | xargs -r docker volume rm
+          rm -f docker/.env
+          sudo rm -rf docker/verify/runtime
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: container-evidence
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: warn
