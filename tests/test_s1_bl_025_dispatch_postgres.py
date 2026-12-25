@@ -51,7 +51,8 @@ class DispatchTests(unittest.TestCase):
         return (rows[0][0], proof) if rows else None
 
     def reap(self):
-        return self.call("SELECT job_id::text,outcome FROM app.reap_expired_job()")
+        return self.call("SELECT e.job_id::text,r.outcome FROM app.expired_jobs() e, "
+                         "LATERAL app.reap_expired_job(e.job_id) r")
 
     def due(self, job):
         self.db.rows(pg.ADMIN, f"UPDATE core.job SET run_after=clock_timestamp() WHERE id='{job}'")
@@ -158,10 +159,11 @@ class DispatchTests(unittest.TestCase):
                     WHERE n.nspname NOT IN ('pg_catalog','information_schema','public')
                       AND has_schema_privilege(r.oid,n.oid,'USAGE') AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
             FROM pg_roles r WHERE rolname='{DISPATCHER}'
-        """), ["f|0|0|claim_next_job,reap_expired_job"])
+        """), ["f|0|0|claim_next_job,expired_jobs,reap_expired_job"])
         for user in (pg.APP, pg.WORKER):
             self.denied(user, "SELECT * FROM app.claim_next_job(%s)", b"0" * 32)
-            self.denied(user, "SELECT * FROM app.reap_expired_job()")
+            self.denied(user, "SELECT * FROM app.expired_jobs()")
+            self.denied(user, "SELECT * FROM app.reap_expired_job(%s)", str(uuid4()))
         for function in ("app.heartbeat_job('x')", "app.report_job_failure('x','non_retryable')"):
             for user in (pg.APP, DISPATCHER):
                 self.denied(user, "SELECT " + function)
@@ -318,11 +320,11 @@ class DispatchTests(unittest.TestCase):
                     SET LOCAL SESSION AUTHORIZATION {DISPATCHER};
                 """)
                 if state is None:
-                    self.assertEqual(db.execute("SELECT outcome FROM app.reap_expired_job()").fetchone(), ("dead",))
+                    self.assertEqual(db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r").fetchone(), ("dead",))
                 else:
                     import psycopg
                     with self.assertRaises(psycopg.Error) as error:
-                        db.execute("SELECT outcome FROM app.reap_expired_job()")
+                        db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r")
                     self.assertEqual(error.exception.sqlstate, state)
 
     def test_reaper_yields_to_a_cancellation_in_progress(self):
@@ -333,7 +335,7 @@ class DispatchTests(unittest.TestCase):
         with self.f.connect() as db, db.transaction():
             self.f.authority(db, self.f.scope, "cancel")
             db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
-            self.denied(DISPATCHER, "SELECT * FROM app.reap_expired_job()", state="55P03")
+            self.denied(DISPATCHER, "SELECT * FROM app.reap_expired_job(%s)", job, state="55P03")
         self.f.command(batch, "cancel", 3, key="cancel")
         self.assertEqual((self.reap(), self.f.job(job)), ([], "cancelled|2|3|"))
 
@@ -368,18 +370,97 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.request("/api/v1/jobs/" + str(uuid4()))[0], 404)
         self.assertEqual(self.request("/api/v1/jobs/" + job.upper())[0], 404)
 
-    def test_job_status_explains_a_validation_that_failed(self):
-        batch, job = self.requested()
+    def test_validator_errors_follow_the_retry_rules(self):
+        self.short_lease()
+        for number, (error, expected) in enumerate(((ValueError, "failed|1|3|non_retryable"),
+                                                    (PermissionError, "failed|1|3|non_retryable"),
+                                                    (RuntimeError, "dead|3|3|lease_expired"))):
+            with self.subTest(error.__name__), self.assertLogs("qisha.modules.m00.dispatch", "WARNING"):
+                batch, job = self.requested(f"error-{number}", b"pseudo_id\nSYN-L2-92%d\n" % number)
 
-        def boom(db, batch, rows):
-            raise RuntimeError("synthetic validation failure")
-        self.validate = boom
-        self.process(lambda: self.state(batch) == "validation_failed")
+                def boom(db, batch, rows):
+                    raise error("SYN-L2-913")
+                self.validate = boom
+                self.process(lambda: self.state(batch) == "staged")
+                self.assertEqual(self.f.job(job), expected)
+                status = self.request("/api/v1/jobs/" + job)[1]
+                self.assertEqual([status["state"], status["outcome_code"]], expected.split("|")[::3])
+        self.assertEqual({row.split("|")[1] for row in self.f.failures()}, {"validation_unavailable"})
+        self.f.verify_chain()
+
+    def test_job_status_keeps_the_outcome_of_a_stale_commit(self):
+        batch, _ = self.requested()
+        self.process(lambda: self.state(batch) == "validated")
+        counts = self.f.store.read(self.f.scope, batch)["fate_counts"]
+        job = self.f.command(batch, "commit", 4, counts, "commit")
+        validate = self.validate
+        self.validate = lambda db, batch, rows: (validate(db, batch, rows)[0], {"synthetic": "changed"})
+        self.process(lambda: self.state(batch) == "commit_failed")
+        self.f.command(batch, "validate", 6, key="again")
         status = self.request("/api/v1/jobs/" + job)[1]
-        self.assertEqual((status["state"], status["outcome_code"]), ("succeeded", "validation_failed"))
-        # A later request does not change what this job is reported to have done.
-        self.f.command(batch, "validate", 4, key="again")
-        self.assertEqual(self.request("/api/v1/jobs/" + job)[1]["outcome_code"], "validation_failed")
+        self.assertEqual((status["state"], status["outcome_code"]), ("succeeded", "commit_failed"))
+
+    def test_user_can_cancel_after_the_worker_reports_a_failure(self):
+        for number, code in enumerate(("authorization_lost", "non_retryable")):
+            with self.subTest(code):
+                batch, job = self.requested(code, b"pseudo_id\nSYN-L2-93%d\n" % number)
+                _, proof = self.claim()
+                self.assertEqual(self.call("SELECT app.report_job_failure(%s,%s)", proof, code, user=pg.WORKER), [(True,)])
+                self.f.command(batch, "cancel", 3, key="cancel-" + code)
+                self.assertEqual((self.state(batch), self.f.job(job).split("|")[0], self.reap()),
+                                 ("discarded", "cancelled", []))
+        self.assertEqual(self.f.failures(), [])
+
+    def test_reaper_passes_a_locked_or_failing_job(self):
+        for number, locked in enumerate((True, False)):
+            with self.subTest(locked=locked):
+                stuck, first = self.requested(f"stuck-{number}", b"pseudo_id\nSYN-L2-94%d\n" % number)
+                self.claim()
+                _, second = self.requested(f"next-{number}", b"pseudo_id\nSYN-L2-95%d\n" % number)
+                self.claim()
+                self.db.rows(pg.ADMIN, f"UPDATE core.job SET attempts=2 WHERE id='{first}'")
+                self.f.crash(first)
+                self.f.crash(second)
+                with self.open(pg.ADMIN) as db, db.transaction(force_rollback=True):
+                    if locked:
+                        db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (stuck,))
+                    else:
+                        self.db.rows(pg.ADMIN, f"""
+                            CREATE FUNCTION f05_03_test.refuse() RETURNS trigger LANGUAGE plpgsql AS
+                                $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+                            CREATE TRIGGER aa_refuse AFTER UPDATE ON core.job FOR EACH ROW
+                                WHEN (NEW.id='{first}') EXECUTE FUNCTION f05_03_test.refuse()""")
+                        self.addCleanup(self.db.rows, pg.ADMIN, "DROP FUNCTION f05_03_test.refuse() CASCADE")
+                    self.process(lambda: self.f.job(second).startswith("ready|1"))
+                self.assertEqual(self.f.job(first), "leased|2|3|")
+                self.db.rows(pg.ADMIN, f"UPDATE core.job SET run_after='infinity' WHERE id='{second}'")
+
+    def test_heartbeat_cannot_renew_beyond_the_execution_limit(self):
+        _, job = self.requested()
+        _, proof = self.claim()
+        beat = "SELECT app.heartbeat_job(%s)"
+
+        def leased_since(interval):
+            self.db.rows(pg.ADMIN, "UPDATE core.job SET leased_at=clock_timestamp()-f05_03_private.execution_limit()"
+                                   f"+interval '{interval}' WHERE id='{job}'")
+        leased_since("5 seconds")
+        self.assertEqual(self.call(beat, proof, user=pg.WORKER), [(True,)])
+        self.assertEqual(self.db.rows(pg.ADMIN, "SELECT lease_expires_at=leased_at+f05_03_private.execution_limit() "
+                                                f"FROM core.job WHERE id='{job}'"), ["t"])
+        leased_since("0 seconds")
+        self.assertEqual(self.call(beat, proof, user=pg.WORKER), [(False,)])
+
+    def test_closing_under_a_savepoint_is_refused_not_skipped(self):
+        import psycopg
+        batch, job = self.requested()
+        self.claim()
+        self.db.rows(pg.ADMIN, f"UPDATE core.job SET attempts=2 WHERE id='{job}'")
+        self.f.crash(job)
+        with self.open(DISPATCHER) as db, db.transaction():
+            with self.assertRaises(psycopg.errors.FeatureNotSupported), db.transaction():
+                db.execute("SELECT * FROM app.reap_expired_job(%s)", (job,))
+        self.assertEqual((self.f.job(job), self.state(batch)), ("leased|2|3|", "validating"))
+        self.assertEqual(self.reap(), [(job, "dead")])
 
     def test_composed_application_and_worker_serve_the_job(self):
         from types import SimpleNamespace
@@ -407,15 +488,28 @@ class DispatchTests(unittest.TestCase):
                           run_worker=run_worker, worker_current=lambda db: "bound", stop=stop)
         self.assertEqual((seen, status(), self.state(batch)), ([(job, "bound")], "succeeded", "validated"))
 
-    def test_dispatch_migration_types_active_jobs(self):
-        batch, job = self.requested()
+    def test_dispatch_migration_types_derivable_jobs(self):
+        committed, old = self.requested()
+        self.process(lambda: self.state(committed) == "validated")
+        counts = self.f.store.read(self.f.scope, committed)["fate_counts"]
+        commit = self.f.command(committed, "commit", 4, counts, "commit")
+        self.process(lambda: self.state(committed) == "committed")
+        cancelled, stopped = self.requested("two", b"pseudo_id\nSYN-L2-914\n")
+        self.f.command(cancelled, "cancel", 3, key="cancel")
+        batch, first = self.requested("three", b"pseudo_id\nSYN-L2-915\n")
+        self.process(lambda: self.state(batch) == "validated")
+        job = self.f.command(batch, "validate", 4, key="again")
         self.f.reapply("055_m00_job_dispatch.sql", """
             ALTER POLICY enqueue_import ON core.job
                 WITH CHECK (tenant_id=app.current_tenant() AND app.import_actor() IS NOT NULL AND state='ready');
-            DROP FUNCTION app.claim_next_job(bytea), app.reap_expired_job(), app.heartbeat_job(text),
+            DROP FUNCTION app.claim_next_job(bytea), app.expired_jobs(), app.reap_expired_job(uuid),
+                app.heartbeat_job(text),
                 app.report_job_failure(text,text), app.import_job_status(uuid),
                 f05_03_private.lock_current_lease(text);
             ALTER TABLE core.job DROP COLUMN type;
         """)
-        self.assertEqual(self.db.rows(pg.ADMIN, f"SELECT type FROM core.job WHERE id='{job}'"), ["import.validate"])
+        types = dict(row.split("|") for row in self.db.rows(pg.ADMIN, "SELECT id,type FROM core.job"))
+        # Once a batch requested a commit, the type of its earlier jobs is ambiguous.
+        self.assertEqual([types[item] for item in (commit, stopped, first, job, old)],
+                         ["import.commit"] + ["import.validate"] * 3 + [""])
         self.process(lambda: self.state(batch) == "validated")

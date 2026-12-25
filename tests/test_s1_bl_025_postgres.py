@@ -308,7 +308,7 @@ class StorageTests(unittest.TestCase):
                                         "WHERE event_type='import.denied' AND outcome='denied'")
         self.assertTrue(denied == ["1"], denied)
 
-    def test_validation_failure_state_and_revalidate(self):
+    def test_validation_error_is_left_to_the_retry_rules(self):
         import psycopg
         from qisha.modules.m05.worker import perform
         from qisha.modules.m06.ports import ingest_committed
@@ -322,13 +322,14 @@ class StorageTests(unittest.TestCase):
             raise RuntimeError("synthetic validation failure")
         with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
                              user=pg.WORKER, autocommit=True) as db:
-            result = perform(db, proof, job, lambda *args: True, boom,
-                             ingest_committed, self.audit)
-        self.assertEqual(result, {"validation_failed": 1})
-        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'),
-                         ["validation_failed"])
-        job2 = self.command(batch, "validate", 4, key="again")
-        self.assertTrue(job2)
+            # The error reaches the worker process, which decides between retry and failure.
+            with self.assertRaisesRegex(RuntimeError, "synthetic validation failure"):
+                perform(db, proof, job, lambda *args: True, boom, ingest_committed, self.audit)
+        self.assertEqual(self.job(job), "leased|0|3|")
+        self.crash(job)
+        self.assertEqual(self.reap()[0], "ready")
+        self.work(job)
+        self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["validated"])
 
     def test_cancel_wins_during_validation(self):
         import psycopg
@@ -709,7 +710,7 @@ class StorageTests(unittest.TestCase):
 
     def reap(self):
         """Handle one expired lease as the dispatcher login; return its outcome and warnings."""
-        result = self.db.query("qisha_dispatcher", "SELECT outcome FROM app.reap_expired_job()")
+        result = self.db.query("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r")
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip(), result.stderr
 
@@ -791,7 +792,7 @@ class StorageTests(unittest.TestCase):
         with self.connect() as db, db.transaction():
             self.authority(db, self.scope, "cancel")
             db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
-            self.db.rejected("qisha_dispatcher", "SELECT outcome FROM app.reap_expired_job()", "55P03")
+            self.db.rejected("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r", "55P03")
         self.assertEqual(self.job(job), "leased|2|3|")
         self.command(batch, "cancel", 3, key="cancel")
         self.assertEqual(self.job(job), "cancelled|2|3|")
@@ -805,7 +806,8 @@ class StorageTests(unittest.TestCase):
             DROP TRIGGER job_closed ON core.job;
             DROP TRIGGER job_outcome ON "import".import_batch;
             DROP FUNCTION "import".close_failed_job(), "import".record_job_outcome(),
-                f05_03_private.expire_lease(uuid,uuid), f05_03_private.lease_duration();
+                f05_03_private.expire_lease(uuid,uuid), f05_03_private.execution_limit(),
+                f05_03_private.lease_duration();
             DROP POLICY closed_job_batch_read ON "import".import_batch;
             DROP POLICY closed_job_batch_update ON "import".import_batch;
             DROP POLICY closed_job_audit_head ON audit.audit_event;
@@ -813,7 +815,7 @@ class StorageTests(unittest.TestCase):
             DROP FUNCTION f05_03_private.job_closed_here(uuid,uuid);
             DROP INDEX core.job_ready_idx, core.job_lease_idx;
             ALTER TABLE core.job DROP COLUMN attempts, DROP COLUMN max_attempts, DROP COLUMN last_error_code,
-                DROP COLUMN run_after, DROP COLUMN heartbeat_at,
+                DROP COLUMN run_after, DROP COLUMN heartbeat_at, DROP COLUMN leased_at,
                 DROP CONSTRAINT job_state_check, DROP CONSTRAINT job_check;
             ALTER TABLE core.job ADD CONSTRAINT job_state_check
                 CHECK (state IN ('ready','leased','succeeded','cancelled')),

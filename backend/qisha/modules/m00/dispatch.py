@@ -93,16 +93,19 @@ def _execute(open_worker, perform, job, proof, interval):
 
 
 def _reap(db):
-    from psycopg.errors import LockNotAvailable
+    from psycopg import Error
 
-    while True:
+    for (job,) in db.execute("SELECT job_id::text FROM app.expired_jobs()").fetchall():
         try:
-            row = db.execute("SELECT job_id::text,outcome FROM app.reap_expired_job()").fetchone()
-        except LockNotAvailable:
-            return  # A cancellation holds the batch; the next pass sees its outcome.
-        if row is None:
-            return
-        _LOGGER.log(30 if row[1] == "ready" else 40, "qisha.job.%s job=%s", row[1], row[0])
+            row = db.execute("SELECT outcome FROM app.reap_expired_job(%s)", (job,)).fetchone()
+        except Error as error:
+            if db.closed:
+                raise
+            # A cancellation may hold the batch; the next pass sees its outcome.
+            _LOGGER.warning("qisha.job.reap_skipped job=%s error=%s", job, type(error).__name__)
+            continue
+        if row is not None:
+            _LOGGER.log(30 if row[0] == "ready" else 40, "qisha.job.%s job=%s", row[0], job)
 
 
 def _dispatch(db, open_worker, perform, stop, idle_seconds):

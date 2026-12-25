@@ -4,8 +4,8 @@ Business validation runs with no transaction or lock held, so cancelling an
 actively validating batch can win. Effects, audit and job completion still
 share one final transaction fenced by the lease: if the batch state or
 version moved while validation ran (cancel, re-request), the worker loses
-with Conflict and publishes nothing. A validation exception records the
-``validation_failed`` state instead of wedging the batch in ``validating``.
+with Conflict and publishes nothing. A validation exception reaches the job
+process, which retries it or fails the job (W04-05 section 10).
 """
 from dataclasses import asdict
 from hashlib import sha256
@@ -126,14 +126,15 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
             WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
         """, (tenant, batch))]
     # Business validation with no lock held; a cancel can win here.
-    failure = False
     try:
         if len(signature(validate).parameters) >= 4:
             findings, snapshot = validate(db, batch, rows, destination)
         else:
             findings, snapshot = validate(db, batch, rows)
-    except Exception:
-        findings, snapshot, failure = None, None, True
+    except PermissionError:
+        # The validator refuses its persisted input; the actor's authority is intact.
+        raise ValueError("validation input rejected") from None
+    failure = False
     with db.transaction():
         tenant, item = _load(db, proof, job)
         batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort, header_order = item
@@ -151,7 +152,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 verified = verify_destination(db, tenant, actor, destination)
             except PermissionError:
                 verified = None
-            failure = (failure or not _matches_destination(destination, digest, tenant, program, cohort)
+            failure = (not _matches_destination(destination, digest, tenant, program, cohort)
                        or verified != destination)
         if failure:
             prior_result = Result(**prior["result"]) if state == "commit_pending" and prior else None

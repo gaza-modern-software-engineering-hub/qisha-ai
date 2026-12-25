@@ -19,6 +19,7 @@ ALTER TABLE core.job
     ADD COLUMN last_error_code text CHECK (last_error_code ~ '^[a-z_]{1,64}$'),
     ADD COLUMN run_after timestamptz NOT NULL DEFAULT clock_timestamp(),
     ADD COLUMN heartbeat_at timestamptz,
+    ADD COLUMN leased_at timestamptz,
     ADD CONSTRAINT job_attempts_check CHECK (attempts >= 0 AND attempts <= max_attempts),
     DROP CONSTRAINT job_state_check,
     ADD CONSTRAINT job_state_check
@@ -46,6 +47,13 @@ AS $$ SELECT interval '12 seconds' $$;
 COMMENT ON FUNCTION f05_03_private.lease_duration() IS
     'Interpretation: W04-05 section 10 requires a periodic heartbeat and exponential backoff but gives no values. '
     'This one setting drives all three: the lease, a heartbeat every third of it, and a backoff that starts at it and doubles.';
+
+-- Without this limit the heartbeat of a stuck worker would hold a job for ever.
+CREATE FUNCTION f05_03_private.execution_limit() RETURNS interval
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $$ SELECT f05_03_private.lease_duration() * 50 $$;
+COMMENT ON FUNCTION f05_03_private.execution_limit() IS
+    'Interpretation: the contract gives no maximum execution time; one attempt may renew its lease for 50 lease periods.';
 
 -- One expired lease becomes ready, dead, failed or cancelled. NULL means none applied.
 CREATE FUNCTION f05_03_private.expire_lease(tenant uuid, job_id uuid) RETURNS text
@@ -102,7 +110,7 @@ BEGIN
     UPDATE core.job AS job
     SET state = 'leased', lease_owner = 'qisha_worker', lease_epoch = job.lease_epoch + 1,
         lease_digest = proof_digest, lease_expires_at = clock_timestamp() + f05_03_private.lease_duration(),
-        heartbeat_at = NULL, last_error_code = NULL
+        leased_at = clock_timestamp(), heartbeat_at = NULL, last_error_code = NULL
     WHERE (job.tenant_id, job.id) = (tenant, job_id);
     RETURN 'leased';
 END;
@@ -181,6 +189,10 @@ BEGIN
     IF session_user<>'qisha_dispatcher' THEN
         RAISE EXCEPTION 'Only the dispatcher closes a job' USING ERRCODE='42501';
     END IF;
+    -- A savepoint hides the job from the policies; closing nothing would strand the batch.
+    IF NOT f05_03_private.job_closed_here(NEW.tenant_id,NEW.id) THEN
+        RAISE EXCEPTION 'Close a job outside any savepoint' USING ERRCODE='0A000';
+    END IF;
     -- A cancel holds the batch before the job. NOWAIT lets it win without a
     -- deadlock: this pass rolls back and the next one sees the outcome.
     SELECT b.id,b.state,b.version,b.requested_by INTO batch FROM "import".import_batch b
@@ -218,7 +230,8 @@ REVOKE ALL ON FUNCTION "import".close_failed_job() FROM PUBLIC;
 -- A cancellation by the requester already moved its batch; it is not a failure.
 CREATE TRIGGER job_closed AFTER UPDATE ON core.job FOR EACH ROW
     WHEN (NEW.state IS DISTINCT FROM OLD.state AND (NEW.state IN ('failed','dead')
-          OR (NEW.state='cancelled' AND NEW.last_error_code='authorization_lost')))
+          OR (NEW.state='cancelled' AND NEW.last_error_code='authorization_lost'
+              AND session_user='qisha_dispatcher')))
     EXECUTE FUNCTION "import".close_failed_job();
 
 -- A job can succeed while its batch fails (stale preview, failed validation).

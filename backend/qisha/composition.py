@@ -88,7 +88,8 @@ def run_import_worker(*, open_dispatcher, open_worker, run_worker, worker_curren
     """Process accepted imports until SIGINT or SIGTERM; the leased job finishes first.
 
     ``run_worker`` is the third value of ``create_postgres_import_profile``. Both
-    connection factories return autocommit connections on their own login.
+    connection factories return autocommit connections on their own login. No
+    entry point in this repository calls this yet; a deployment binder must.
     """
     run_job_worker(open_dispatcher, open_worker,
                    lambda db, proof, job: run_worker(db, proof, job, worker_current), **options)
