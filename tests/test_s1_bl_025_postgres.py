@@ -692,7 +692,7 @@ class StorageTests(unittest.TestCase):
         self.assertIsNone(logs.records[0].exc_info)
 
     def lease(self, job):
-        """Claim once as the dispatcher; return the proof and any server warning."""
+        """Claim one named job; return the proof and any server warning."""
         proof = str(uuid4())
         result = self.db.query(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}', '{job}', "
                                          f"sha256(convert_to('{proof}', 'UTF8')))")
@@ -707,17 +707,23 @@ class StorageTests(unittest.TestCase):
         return self.db.rows(pg.ADMIN, f"SELECT state,attempts,max_attempts,last_error_code FROM core.job "
                                       f"WHERE id='{job}'")[0]
 
+    def reap(self):
+        """Handle one expired lease as the dispatcher login; return its outcome and warnings."""
+        result = self.db.query("qisha_dispatcher", "SELECT outcome FROM app.reap_expired_job()")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip(), result.stderr
+
     def exhaust(self, job):
         for attempts in range(3):
             proof, warning = self.lease(job)
             self.assertEqual((self.job(job), warning), (f"leased|{attempts}|3|", ""))
             self.crash(job)
-        dead, warning = self.lease(job)
+            outcome, warning = self.reap()
+            self.assertEqual(outcome, "ready" if attempts < 2 else "dead")
         self.assertEqual(self.job(job), "dead|3|3|lease_expired")
         self.assertIn("qisha.job.dead", warning)
         self.assertNotIn("SYN-L2", warning)
-        for stale in (proof, dead):
-            self.db.rejected(pg.WORKER, f"SELECT app.bind_worker_lease('{stale}')", "42501")
+        self.db.rejected(pg.WORKER, f"SELECT app.bind_worker_lease('{proof}')", "42501")
         self.db.rejected(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}','{job}',"
                                    "sha256('x'::bytea))", "42501")
 
@@ -770,7 +776,7 @@ class StorageTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.work(job)
             self.crash(job)
-        self.lease(job)
+            self.reap()
         self.assertEqual(self.job(job), "dead|3|3|lease_expired")
         self.assertEqual(self.db.rows(pg.ADMIN, 'SELECT state FROM "import".import_batch'), ["commit_failed"])
         self.assertEqual(self.effects, [])
@@ -785,8 +791,7 @@ class StorageTests(unittest.TestCase):
         with self.connect() as db, db.transaction():
             self.authority(db, self.scope, "cancel")
             db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
-            self.db.rejected(pg.ADMIN, f"SELECT f05_03_private.claim_job('{pg.TENANT_A}','{job}',"
-                                       "sha256('x'::bytea))", "55P03")
+            self.db.rejected("qisha_dispatcher", "SELECT outcome FROM app.reap_expired_job()", "55P03")
         self.assertEqual(self.job(job), "leased|2|3|")
         self.command(batch, "cancel", 3, key="cancel")
         self.assertEqual(self.job(job), "cancelled|2|3|")
@@ -797,13 +802,18 @@ class StorageTests(unittest.TestCase):
         job = self.command(batch, "commit", 4, counts, "commit")
         self.lease(job)
         self.reapply("054_m05_job_attempt_bound.sql", """
-            DROP TRIGGER job_dead ON core.job;
-            DROP FUNCTION "import".close_dead_job();
-            DROP POLICY dead_job_batch_read ON "import".import_batch;
-            DROP POLICY dead_job_batch_update ON "import".import_batch;
-            DROP POLICY dead_job_audit_head ON audit.audit_event;
-            DROP POLICY dead_job_audit ON audit.audit_event;
+            DROP TRIGGER job_closed ON core.job;
+            DROP TRIGGER job_outcome ON "import".import_batch;
+            DROP FUNCTION "import".close_failed_job(), "import".record_job_outcome(),
+                f05_03_private.expire_lease(uuid,uuid), f05_03_private.lease_duration();
+            DROP POLICY closed_job_batch_read ON "import".import_batch;
+            DROP POLICY closed_job_batch_update ON "import".import_batch;
+            DROP POLICY closed_job_audit_head ON audit.audit_event;
+            DROP POLICY closed_job_audit ON audit.audit_event;
+            DROP FUNCTION f05_03_private.job_closed_here(uuid,uuid);
+            DROP INDEX core.job_ready_idx, core.job_lease_idx;
             ALTER TABLE core.job DROP COLUMN attempts, DROP COLUMN max_attempts, DROP COLUMN last_error_code,
+                DROP COLUMN run_after, DROP COLUMN heartbeat_at,
                 DROP CONSTRAINT job_state_check, DROP CONSTRAINT job_check;
             ALTER TABLE core.job ADD CONSTRAINT job_state_check
                 CHECK (state IN ('ready','leased','succeeded','cancelled')),

@@ -375,8 +375,8 @@ class Store:
                 version = prior.version
             new = cancel(prior, version) if action == "cancel" else request(prior, action, version, counts)
             if new.job:
-                db.execute("INSERT INTO core.job(tenant_id,id,cohort_id) VALUES (%s,%s,%s)",
-                           (tenant, new.job, scope["cohort_id"]))
+                db.execute("INSERT INTO core.job(tenant_id,id,cohort_id,type) VALUES (%s,%s,%s,%s)",
+                           (tenant, new.job, scope["cohort_id"], "import." + action))
             changed = db.execute("""
                 UPDATE "import".import_batch SET state=%s,version=%s,job_id=%s,requested_by=%s
                 WHERE tenant_id=%s AND id=%s AND version=%s
@@ -459,6 +459,30 @@ class Store:
                             data.append(dict(id=rid, row_locator=locator, permitted_cells=cells, status=fate))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
+
+    def read_job(self, scope, job):
+        """API-M-10 for the job actor; an unknown and a foreign job look the same."""
+        try:
+            with self.connect() as db, db.transaction():
+                action = ("read", "job", job)
+                tenant, actor = self._bind(db, scope, action)
+                row = db.execute("""
+                    SELECT b.id::text,s.type,s.state,s.attempts,s.max_attempts,s.outcome_code
+                    FROM "import".command c
+                    JOIN "import".import_batch b ON (b.tenant_id,b.id)=(c.tenant_id,c.batch_id)
+                    CROSS JOIN LATERAL app.import_job_status(c.job_id) s
+                    WHERE c.tenant_id=%s AND c.actor=%s AND c.job_id=%s
+                      AND b.program_id=%s AND b.cohort_id=%s
+                """, (tenant, actor, job, scope["program_id"], scope["cohort_id"])).fetchone()
+                if not row or row[1] is None:
+                    raise _Denied((tenant, actor), action)
+                self._check(db, scope, action, (tenant, actor))
+                batch, kind, state, attempts, bound, outcome = row
+                return {"job_id": job, "type": kind, "state": state, "attempts": attempts,
+                        "max_attempts": bound, "outcome_code": outcome, "resource_id": batch}
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None
 
     def _cases(self, db, scope, tenant, *, batch=None, case=None,
                after=None, limit=201, status_only=False):

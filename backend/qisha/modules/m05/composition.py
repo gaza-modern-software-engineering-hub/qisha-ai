@@ -100,7 +100,7 @@ def authenticate_from_access(access_factory, store, resolve_scope):
         access = access_factory(env)
         scope = resolve_scope(env, batch)
         mapped = {"summary": "read", "records": "read",
-                  "diagnostics": "read", "file": "upload"}.get(action, action)
+                  "diagnostics": "read", "job": "read", "file": "upload"}.get(action, action)
         return store if access.permit(scope, mapped) else None
     return authenticate
 

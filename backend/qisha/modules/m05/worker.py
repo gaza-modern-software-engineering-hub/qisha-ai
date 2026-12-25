@@ -18,7 +18,10 @@ from .lifecycle import Batch, Conflict, Result, finish, reconcile
 def _load(db, proof, job):
     try:
         db.execute("SELECT app.bind_worker_lease(%s)", (proof,))
-    except Exception:
+    except Exception as error:
+        # A dropped connection is not lost authority; only a refusal is.
+        if getattr(error, "sqlstate", "42501") != "42501":
+            raise
         raise PermissionError("worker lease lost") from None
     target = db.execute(
         "SELECT tenant_id::text,job_id::text FROM app.current_worker_target()").fetchone()

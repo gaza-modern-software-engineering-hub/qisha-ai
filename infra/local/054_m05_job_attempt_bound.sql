@@ -1,7 +1,8 @@
 -- W04-05 section 10 (FR-107, NFR-026, NFR-027): bounded job attempts.
 -- Disposable L2 only. Requires 008_s1_bl_025_import.sql.
--- An expired lease is one failed attempt. At the bound the job is dead: a dead
--- validation returns the batch to staged, a dead commit leaves commit_failed.
+-- An expired lease is one failed attempt. The job returns to ready after an
+-- exponential backoff, or is dead at the bound. A validation that finally fails
+-- returns the batch to staged; a commit that finally fails leaves commit_failed.
 DO $$
 BEGIN
     IF current_database() <> 'qisha_f05_03_test'
@@ -16,82 +17,133 @@ ALTER TABLE core.job
     ADD COLUMN attempts integer NOT NULL DEFAULT 0,
     ADD COLUMN max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
     ADD COLUMN last_error_code text CHECK (last_error_code ~ '^[a-z_]{1,64}$'),
+    ADD COLUMN run_after timestamptz NOT NULL DEFAULT clock_timestamp(),
+    ADD COLUMN heartbeat_at timestamptz,
     ADD CONSTRAINT job_attempts_check CHECK (attempts >= 0 AND attempts <= max_attempts),
     DROP CONSTRAINT job_state_check,
     ADD CONSTRAINT job_state_check
-        CHECK (state IN ('ready', 'leased', 'succeeded', 'cancelled', 'dead')),
+        CHECK (state IN ('ready', 'leased', 'succeeded', 'failed', 'dead', 'cancelled')),
     DROP CONSTRAINT job_check,
     ADD CONSTRAINT job_check CHECK (
-        (state IN ('ready', 'cancelled', 'dead') AND lease_owner IS NULL AND lease_digest IS NULL
+        (state IN ('ready', 'failed', 'dead', 'cancelled') AND lease_owner IS NULL AND lease_digest IS NULL
             AND lease_expires_at IS NULL AND completed_xid IS NULL)
         OR (state IN ('leased', 'succeeded') AND lease_epoch > 0 AND lease_owner IS NOT NULL
             AND lease_digest IS NOT NULL AND lease_expires_at IS NOT NULL
             AND ((state = 'succeeded') = (completed_xid IS NOT NULL)))
     ),
-    ADD CONSTRAINT job_dead_check CHECK (
-        state <> 'dead' OR (attempts = max_attempts AND last_error_code IS NOT NULL));
+    ADD CONSTRAINT job_failure_check CHECK (state NOT IN ('failed', 'dead') OR last_error_code IS NOT NULL),
+    ADD CONSTRAINT job_bound_check CHECK (state <> 'dead' OR attempts = max_attempts);
+CREATE INDEX job_ready_idx ON core.job (run_after) WHERE state = 'ready';
+CREATE INDEX job_lease_idx ON core.job (lease_expires_at) WHERE state = 'leased';
 COMMENT ON COLUMN core.job.max_attempts IS
-    'Interpretation: W04-05 section 10 requires a bound but gives no value; 3 is the configured default.';
+    'Interpretation: W04-05 section 10 requires a bound but gives no value; 3 is the configured default. '
+    'The job is dead at the limit, as the W04-02 job row and its attempts <= max_attempts check require. '
+    'W04-05 section 10 and W04-09 section 10.4 instead say attempts > max_attempts, which that check forbids.';
 
--- The dispatcher claims ready work and expired leases. An exhausted job commits
--- as dead and grants no lease, so the supplied proof never binds.
-CREATE OR REPLACE FUNCTION f05_03_private.claim_job(tenant uuid, job_id uuid, proof_digest bytea) RETURNS void
+CREATE FUNCTION f05_03_private.lease_duration() RETURNS interval
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $$ SELECT interval '12 seconds' $$;
+COMMENT ON FUNCTION f05_03_private.lease_duration() IS
+    'Interpretation: W04-05 section 10 requires a periodic heartbeat and exponential backoff but gives no values. '
+    'This one setting drives all three: the lease, a heartbeat every third of it, and a backoff that starts at it and doubles.';
+
+-- One expired lease becomes ready, dead, failed or cancelled. NULL means none applied.
+CREATE FUNCTION f05_03_private.expire_lease(tenant uuid, job_id uuid) RETURNS text
 LANGUAGE plpgsql SET search_path = pg_catalog
 AS $$
 DECLARE
-    failed integer;
-    bound integer;
+    expired core.job%ROWTYPE;
+    outcome text;
 BEGIN
-    SELECT job.attempts + (job.state = 'leased')::integer, job.max_attempts INTO failed, bound
-    FROM core.job AS job
+    SELECT * INTO expired FROM core.job AS job
     WHERE (job.tenant_id, job.id) = (tenant, job_id)
-      AND (job.state = 'ready' OR (job.state = 'leased' AND job.lease_expires_at <= clock_timestamp()))
+      AND job.state = 'leased' AND job.lease_expires_at <= clock_timestamp()
+    FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    -- The worker may have reported why it stopped before it gave up the lease.
+    outcome := CASE
+        WHEN expired.last_error_code = 'authorization_lost' THEN 'cancelled'
+        WHEN expired.last_error_code = 'non_retryable' THEN 'failed'
+        WHEN expired.attempts + 1 >= expired.max_attempts THEN 'dead'
+        ELSE 'ready' END;
+    UPDATE core.job AS job
+    SET state = outcome, attempts = expired.attempts + 1,
+        last_error_code = coalesce(expired.last_error_code, 'lease_expired'),
+        lease_owner = NULL, lease_digest = NULL, lease_expires_at = NULL,
+        run_after = clock_timestamp() + f05_03_private.lease_duration() * power(2, least(expired.attempts, 10))
+    WHERE (job.tenant_id, job.id) = (tenant, job_id);
+    IF outcome = 'dead' THEN
+        RAISE WARNING 'qisha.job.dead job=% attempts=%', job_id, expired.max_attempts;
+    END IF;
+    RETURN outcome;
+END;
+$$;
+
+-- Lease one named job. The result is 'leased', or the final state of a job whose
+-- expired lease could not be retried; no lease is granted then.
+DROP FUNCTION f05_03_private.claim_job(uuid, uuid, bytea);
+CREATE FUNCTION f05_03_private.claim_job(tenant uuid, job_id uuid, proof_digest bytea) RETURNS text
+LANGUAGE plpgsql SET search_path = pg_catalog
+AS $$
+DECLARE
+    outcome text := f05_03_private.expire_lease(tenant, job_id);
+BEGIN
+    IF outcome <> 'ready' THEN
+        RETURN outcome;
+    END IF;
+    PERFORM 1 FROM core.job AS job
+    WHERE (job.tenant_id, job.id) = (tenant, job_id) AND job.state = 'ready'
     FOR UPDATE SKIP LOCKED;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Job is unavailable' USING ERRCODE = '42501';
     END IF;
-    IF failed >= bound THEN
-        UPDATE core.job AS job
-        SET state = 'dead', attempts = bound, last_error_code = 'lease_expired',
-            lease_owner = NULL, lease_digest = NULL, lease_expires_at = NULL
-        WHERE (job.tenant_id, job.id) = (tenant, job_id);
-        RAISE WARNING 'qisha.job.dead job=% attempts=%', job_id, bound;
-        RETURN;
-    END IF;
     UPDATE core.job AS job
-    SET state = 'leased', attempts = failed, lease_owner = 'qisha_worker', lease_epoch = job.lease_epoch + 1,
-        lease_digest = proof_digest, lease_expires_at = clock_timestamp() + interval '12 seconds'
+    SET state = 'leased', lease_owner = 'qisha_worker', lease_epoch = job.lease_epoch + 1,
+        lease_digest = proof_digest, lease_expires_at = clock_timestamp() + f05_03_private.lease_duration(),
+        heartbeat_at = NULL, last_error_code = NULL
     WHERE (job.tenant_id, job.id) = (tenant, job_id);
+    RETURN 'leased';
 END;
 $$;
 
--- These owner policies apply only inside a trigger of a dispatcher session.
-CREATE POLICY dead_job_batch_read ON "import".import_batch FOR SELECT TO qisha_f05_03_owner
-    USING (pg_trigger_depth() > 0
-        AND session_user NOT IN ('qisha_app', 'qisha_worker', 'qisha_int001_m01')
-        AND (tenant_id, job_id) IN (SELECT j.tenant_id, j.id FROM core.job j WHERE j.state = 'dead'));
-CREATE POLICY dead_job_batch_update ON "import".import_batch FOR UPDATE TO qisha_f05_03_owner
-    USING (pg_trigger_depth() > 0
-        AND session_user NOT IN ('qisha_app', 'qisha_worker', 'qisha_int001_m01')
-        AND (tenant_id, job_id) IN (SELECT j.tenant_id, j.id FROM core.job j WHERE j.state = 'dead'))
+-- True for a job that this transaction closed; for any job of the tenant when no
+-- job is named. The policies below use it only in a trigger of the dispatcher.
+CREATE FUNCTION f05_03_private.job_closed_here(tenant uuid, closed_job uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $$
+    SELECT EXISTS (
+        SELECT FROM core.job AS job
+        WHERE job.tenant_id = tenant AND (closed_job IS NULL OR job.id = closed_job)
+          AND job.state IN ('failed', 'dead', 'cancelled') AND job.xmin = pg_current_xact_id()::xid)
+$$;
+CREATE POLICY closed_job_batch_read ON "import".import_batch FOR SELECT TO qisha_f05_03_owner
+    USING (pg_trigger_depth() > 0 AND session_user = 'qisha_dispatcher'
+        AND job_id IS NOT NULL AND f05_03_private.job_closed_here(tenant_id, job_id));
+CREATE POLICY closed_job_batch_update ON "import".import_batch FOR UPDATE TO qisha_f05_03_owner
+    USING (pg_trigger_depth() > 0 AND session_user = 'qisha_dispatcher'
+        AND job_id IS NOT NULL AND f05_03_private.job_closed_here(tenant_id, job_id))
     WITH CHECK (state IN ('staged', 'commit_failed'));
-CREATE POLICY dead_job_audit_head ON audit.audit_event FOR SELECT TO qisha_f05_03_owner
-    USING (pg_trigger_depth() > 0
-        AND session_user NOT IN ('qisha_app', 'qisha_worker', 'qisha_int001_m01'));
-CREATE POLICY dead_job_audit ON audit.audit_event FOR INSERT TO qisha_f05_03_owner
-    WITH CHECK (pg_trigger_depth() > 0
-        AND session_user NOT IN ('qisha_app', 'qisha_worker', 'qisha_int001_m01')
+CREATE POLICY closed_job_audit_head ON audit.audit_event FOR SELECT TO qisha_f05_03_owner
+    USING (pg_trigger_depth() > 0 AND session_user = 'qisha_dispatcher'
+        AND f05_03_private.job_closed_here(tenant_id, NULL));
+-- The batch is visible here only through closed_job_batch_read.
+CREATE POLICY closed_job_audit ON audit.audit_event FOR INSERT TO qisha_f05_03_owner
+    WITH CHECK (pg_trigger_depth() > 0 AND session_user = 'qisha_dispatcher'
         AND resource_type = 'R10' AND outcome = 'failed'
-        AND event_type IN ('import.validation_failed', 'import.commit_failed'));
+        AND event_type IN ('import.validation_failed', 'import.commit_failed')
+        AND EXISTS (SELECT FROM "import".import_batch b
+            WHERE b.tenant_id = audit_event.tenant_id AND b.id::text = audit_event.resource_id));
 
 CREATE OR REPLACE FUNCTION "import".guard_change() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 BEGIN
-    -- A dispatcher session may only close the batch of a job that is dead.
-    IF session_user NOT IN ('qisha_app','qisha_worker') AND NEW.version=OLD.version+1
+    -- The dispatcher login may only close the batch of a job that finally failed.
+    IF session_user='qisha_dispatcher' AND NEW.version=OLD.version+1
        AND ((OLD.state='validating' AND NEW.state='staged')
             OR (OLD.state='commit_pending' AND NEW.state='commit_failed')) THEN
         PERFORM 1 FROM core.job j
-        WHERE (j.tenant_id,j.id)=(OLD.tenant_id,OLD.job_id) AND j.state='dead';
+        WHERE (j.tenant_id,j.id)=(OLD.tenant_id,OLD.job_id) AND j.state IN ('failed','dead','cancelled');
         IF FOUND THEN RETURN NEW; END IF;
     END IF;
     IF NEW.version<>OLD.version+1 OR NOT (
@@ -116,7 +168,7 @@ BEGIN
     RETURN NEW;
 END $$;
 
-CREATE FUNCTION "import".close_dead_job() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+CREATE FUNCTION "import".close_failed_job() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog AS $$
 DECLARE
     batch record;
@@ -126,8 +178,11 @@ DECLARE
     previous text;
     detail text;
 BEGIN
+    IF session_user<>'qisha_dispatcher' THEN
+        RAISE EXCEPTION 'Only the dispatcher closes a job' USING ERRCODE='42501';
+    END IF;
     -- A cancel holds the batch before the job. NOWAIT lets it win without a
-    -- deadlock: this claim rolls back and the next one sees the outcome.
+    -- deadlock: this pass rolls back and the next one sees the outcome.
     SELECT b.id,b.state,b.version,b.requested_by INTO batch FROM "import".import_batch b
     WHERE (b.tenant_id,b.job_id)=(NEW.tenant_id,NEW.id)
       AND b.state IN ('validating','commit_pending')
@@ -143,7 +198,7 @@ BEGIN
         UPDATE "import".import_batch b SET state='commit_failed',version=b.version+1
         WHERE (b.tenant_id,b.id)=(NEW.tenant_id,batch.id);
     END IF;
-    IF NOT FOUND THEN RAISE EXCEPTION 'Dead job was not closed'; END IF;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Failed job was not closed'; END IF;
     -- Same link and lock as the M12 import chain writer (import_chain_hash).
     PERFORM pg_advisory_xact_lock(hashtextextended(NEW.tenant_id::text || ':audit',12));
     SELECT e.event_hash INTO previous FROM audit.audit_event e
@@ -159,8 +214,23 @@ BEGIN
         encode(sha256(decode(previous,'hex') || convert_to(detail,'UTF8')),'hex'));
     RETURN NULL;
 END $$;
-REVOKE ALL ON FUNCTION "import".close_dead_job() FROM PUBLIC;
-CREATE TRIGGER job_dead AFTER UPDATE ON core.job FOR EACH ROW
-    WHEN (NEW.state='dead' AND OLD.state IS DISTINCT FROM 'dead')
-    EXECUTE FUNCTION "import".close_dead_job();
+REVOKE ALL ON FUNCTION "import".close_failed_job() FROM PUBLIC;
+-- A cancellation by the requester already moved its batch; it is not a failure.
+CREATE TRIGGER job_closed AFTER UPDATE ON core.job FOR EACH ROW
+    WHEN (NEW.state IS DISTINCT FROM OLD.state AND (NEW.state IN ('failed','dead')
+          OR (NEW.state='cancelled' AND NEW.last_error_code='authorization_lost')))
+    EXECUTE FUNCTION "import".close_failed_job();
+
+-- A job can succeed while its batch fails (stale preview, failed validation).
+-- Keep that outcome on the job, because the batch may move to a later job.
+CREATE FUNCTION "import".record_job_outcome() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog AS $$
+BEGIN
+    UPDATE core.job j SET last_error_code=NEW.state WHERE (j.tenant_id,j.id)=(NEW.tenant_id,NEW.job_id);
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION "import".record_job_outcome() FROM PUBLIC;
+CREATE TRIGGER job_outcome AFTER UPDATE ON "import".import_batch FOR EACH ROW
+    WHEN (session_user='qisha_worker' AND NEW.state IN ('validation_failed','commit_failed'))
+    EXECUTE FUNCTION "import".record_job_outcome();
 RESET ROLE;
