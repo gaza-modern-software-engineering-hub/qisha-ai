@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f2f3f8" />
+    <script>
+      /*appearance-boot*/ (function () {
+        try {
+          var p = null;
+          try {
+            p = localStorage.getItem('qisha-appearance');
+          } catch (e) {}
+          if (p !== 'light' && p !== 'dark') p = 'system';
+          var d =
+            p === 'dark' ||
+            (p === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var r = document.documentElement;
+          r.setAttribute('data-theme', d ? 'dark' : 'light');
+          r.setAttribute('data-appearance', p);
+          r.style.colorScheme = d ? 'dark' : 'light';
+        } catch (e) {}
+      })();
+    </script>
+    <title>QISHA</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

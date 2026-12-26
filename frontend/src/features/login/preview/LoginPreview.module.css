@@ -1,0 +1,33 @@
+.bar {
+  position: fixed;
+  inset-block-end: 0;
+  inset-inline: 0;
+  z-index: 50;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #17213d;
+  color: var(--color-frost-2);
+  font:
+    600 12px 'Plus Jakarta Sans Variable',
+    system-ui,
+    sans-serif;
+}
+
+.bar button {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-frost-2) 12%, transparent);
+  color: var(--color-frost-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.bar button[aria-pressed='true'] {
+  background: var(--color-accent);
+  color: var(--color-on-accent-ink);
+}

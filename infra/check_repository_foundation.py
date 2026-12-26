@@ -25,6 +25,21 @@ REVIEWED_SHOWCASE = {
     "assets/readme/qisha-workflow.png": (
         "e8496f4ca15fb2c20926a3b3579058cf3816895aa0519761966e9ca4030e96c1", 48128, "png",
     ),
+    "frontend/public/favicon.png": (
+        "894ba848d793db58acbb1a34e8befa5a9e6d3338bdbeb27fd362c9079d5b90c0", 2847, "png",
+    ),
+    "frontend/src/assets/brand/qisha-logo-dark.png": (
+        "5e03e6e9d0db728d4f539bdd42af91169c3180eb8fd5a364dd398feda9da93e0", 7324, "png",
+    ),
+    "frontend/src/assets/brand/qisha-logo-transparent-light.png": (
+        "5d83d634c7374f77a60452866c51bf60d43e2c5f8789d7aa35eedefbd8cb090c", 17401, "png",
+    ),
+    "frontend/src/assets/brand/qisha-logo.png": (
+        "15033dda3605b5f5bc118a718a1a92477ede7e76fcff4060e05c685e841b2c0e", 12366, "png",
+    ),
+    "frontend/src/assets/brand/qisha-symbol-dark.png": (
+        "390dba899e3479b1cef54a897a4dbdf94040a413e0c99c95bb02774d5a73b48b", 2182, "png",
+    ),
     "project-overview/QISHA_Concept_and_Problem.pdf": (
         "e65f0b198c335dc9b01645371f27f4efaa93c4106ab11e0892964041d341fb02", 127181, "pdf",
     ),

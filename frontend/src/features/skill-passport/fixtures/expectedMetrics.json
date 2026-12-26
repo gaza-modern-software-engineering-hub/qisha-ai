@@ -1,0 +1,203 @@
+{
+  "summary": {
+    "participants": 24,
+    "available": 11,
+    "partial": 10,
+    "unavailable": 3,
+    "recordedAssessments": 39
+  },
+  "participants": {
+    "P-1001": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-09-19"
+    },
+    "P-1002": {
+      "status": "available",
+      "pairs": 5,
+      "slots": 5,
+      "skills": 3,
+      "recorded": 4,
+      "latest": "2026-11-09"
+    },
+    "P-1003": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-09-15"
+    },
+    "P-1004": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-09-16"
+    },
+    "P-1005": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-09-17"
+    },
+    "P-1006": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-11-13"
+    },
+    "P-1007": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-09-19"
+    },
+    "P-1008": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-10-05"
+    },
+    "P-1009": {
+      "status": "partial",
+      "pairs": 3,
+      "slots": 6,
+      "skills": 5,
+      "recorded": 3,
+      "latest": "2026-10-06"
+    },
+    "P-1010": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-11-26"
+    },
+    "P-1011": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-11-27"
+    },
+    "P-1012": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 1,
+      "latest": "2026-10-09"
+    },
+    "P-1013": {
+      "status": "partial",
+      "pairs": 0,
+      "slots": 6,
+      "skills": 5,
+      "recorded": 2,
+      "latest": "2026-10-10"
+    },
+    "P-1014": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-11-30"
+    },
+    "P-1015": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-08-28"
+    },
+    "P-1016": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-08-27"
+    },
+    "P-1017": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-08-26"
+    },
+    "P-1018": {
+      "status": "available",
+      "pairs": 3,
+      "slots": 3,
+      "skills": 3,
+      "recorded": 2,
+      "latest": "2026-08-25"
+    },
+    "P-1019": {
+      "status": "available",
+      "pairs": 2,
+      "slots": 2,
+      "skills": 2,
+      "recorded": 2,
+      "latest": "2026-06-08"
+    },
+    "P-1020": {
+      "status": "partial",
+      "pairs": 2,
+      "slots": 5,
+      "skills": 5,
+      "recorded": 3,
+      "latest": "2026-10-05"
+    },
+    "P-1021": {
+      "status": "available",
+      "pairs": 2,
+      "slots": 2,
+      "skills": 2,
+      "recorded": 2,
+      "latest": "2026-06-06"
+    },
+    "P-1022": {
+      "status": "unavailable",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 0,
+      "recorded": 0,
+      "latest": null
+    },
+    "P-1023": {
+      "status": "unavailable",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 0,
+      "recorded": 0,
+      "latest": null
+    },
+    "P-1024": {
+      "status": "unavailable",
+      "pairs": 0,
+      "slots": 3,
+      "skills": 0,
+      "recorded": 0,
+      "latest": null
+    }
+  }
+}
