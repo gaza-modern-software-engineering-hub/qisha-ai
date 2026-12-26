@@ -1,6 +1,9 @@
 -- PR50 slices 3-4: assessor scores, evidence read, reviewed competency decision and its read.
 -- Disposable profile only. Requires 053_m10_competency.sql and 007_s1_bl_002_roster.sql.
 DO $$ BEGIN IF current_setting('cluster_name',true) IS DISTINCT FROM 'qisha_f05_03_disposable' THEN RAISE EXCEPTION 'disposable cluster required'; END IF; END $$;
+-- A score names one membership of one trainee, never another member of the same roster.
+ALTER TABLE core.roster_membership ADD CONSTRAINT competency_member_trainee
+    UNIQUE (tenant_id, roster_id, id, trainee_id);
 SET ROLE qisha_f05_03_owner;
 
 -- Rubric duty and review scope are cohort-wide: a program-wide rubric could never be approved.
@@ -55,7 +58,8 @@ CREATE TABLE competency.assessor_score (
     UNIQUE (tenant_id, person_id, trainee_id, rubric_id, occurrence_id, indicator_code),
     UNIQUE (tenant_id, id, trainee_id, rubric_id, occurrence_id, membership_id, synthetic),
     FOREIGN KEY (tenant_id, program_id, roster_id) REFERENCES core.roster_version (tenant_id, program_id, id),
-    FOREIGN KEY (tenant_id, roster_id, membership_id) REFERENCES core.roster_membership (tenant_id, roster_id, id),
+    FOREIGN KEY (tenant_id, roster_id, membership_id, trainee_id)
+        REFERENCES core.roster_membership (tenant_id, roster_id, id, trainee_id),
     FOREIGN KEY (tenant_id, program_id, trainee_id) REFERENCES core.trainee_in_program (tenant_id, program_id, id),
     FOREIGN KEY (tenant_id, rubric_id) REFERENCES defs.skill_version (tenant_id, id),
     FOREIGN KEY (tenant_id, skill_id) REFERENCES defs.skill_version (tenant_id, id),
@@ -181,6 +185,28 @@ CREATE TABLE competency.receipt (
     FOREIGN KEY (tenant_id, actor_id) REFERENCES core.user_account (tenant_id, id)
 );
 
+-- M15 decision reason catalogue. Global reference data: no tenant, no application access.
+CREATE TABLE competency.reason_code (
+    catalogue_id text NOT NULL,
+    catalogue_version text NOT NULL,
+    status text NOT NULL CHECK (status IN ('reviewed_met', 'reviewed_not_met')),
+    code text NOT NULL,
+    label_en text NOT NULL,
+    label_ar text NOT NULL,
+    decision_reference text NOT NULL,
+    active boolean NOT NULL,
+    PRIMARY KEY (catalogue_id, catalogue_version, status, code)
+);
+INSERT INTO competency.reason_code
+SELECT 'm15.competency_decision', '1.0.0', v.status, v.code, v.label_en, v.label_ar,
+       'PR50-controlled-amendment-A10', true
+FROM (VALUES
+    ('reviewed_met', 'competency_review_completed', 'Competency review completed', 'اكتملت مراجعة الكفاءة'),
+    ('reviewed_not_met', 'competency_review_completed', 'Competency review completed', 'اكتملت مراجعة الكفاءة'),
+    ('reviewed_not_met', 'competency_judgement_not_met', 'Reviewer judged the competency not met',
+        'حكم المراجع بعدم تحقق الكفاءة')
+) AS v(status, code, label_en, label_ar);
+
 CREATE FUNCTION competency.reject_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
@@ -303,6 +329,10 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT EXISTS (SELECT 1 FROM competency.read_context c
         WHERE c.backend = pg_backend_pid() AND c.transaction_id = txid_current() AND c.tenant_id = p_tenant);
 $$;
+ALTER TABLE competency.read_context ENABLE ROW LEVEL SECURITY;
+ALTER TABLE competency.read_context FORCE ROW LEVEL SECURITY;
+CREATE POLICY competency_tenant ON competency.read_context TO qisha_f05_03_owner
+    USING (tenant_id = app.current_tenant()) WITH CHECK (tenant_id = app.current_tenant());
 CREATE POLICY competency_reader ON core.roster_version FOR SELECT TO qisha_f05_03_owner
     USING (tenant_id = app.current_tenant() AND competency.reading(tenant_id));
 CREATE POLICY competency_reader ON core.roster_membership FOR SELECT TO qisha_f05_03_owner
@@ -337,6 +367,38 @@ CREATE TRIGGER competency_occurrence_order AFTER UPDATE ON defs.skill_version
         AND OLD.status IS DISTINCT FROM 'approved')
     EXECUTE FUNCTION competency.order_occurrence();
 
+CREATE FUNCTION competency.designee_assigned(p_tenant uuid, p_program uuid, p_cohort uuid, content jsonb)
+RETURNS boolean LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
+    SELECT NOT content ? 'additional_assessor_id' OR EXISTS (SELECT 1 FROM core.staff_assignment a
+        WHERE (a.tenant_id, a.program_id, a.cohort_id, a.duty) = (p_tenant, p_program, p_cohort, 'assessor')
+          AND a.user_id::text = content->>'additional_assessor_id'
+          AND a.revoked_at IS NULL AND a.validity @> clock_timestamp()
+          AND competency.person_of(a.tenant_id, a.user_id) IS NOT NULL);
+$$;
+CREATE FUNCTION competency.guard_designee() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF NOT competency.designee_assigned(NEW.tenant_id, NEW.program_id, NEW.cohort_id, NEW.content) THEN
+        RAISE EXCEPTION 'Designated assessor is not a bound, assigned assessor' USING ERRCODE = '23P01';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+-- Lets the definition command refuse with a state conflict before the trigger does.
+CREATE FUNCTION app.m04_occurrence_approvable(p_occurrence uuid) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'application role required' USING ERRCODE = '42501'; END IF;
+    RETURN EXISTS (SELECT 1 FROM defs.skill_version s
+        WHERE (s.tenant_id, s.id, s.kind) = (app.current_tenant(), p_occurrence, 'assessment-occurrences')
+          AND competency.designee_assigned(s.tenant_id, s.program_id, s.cohort_id, s.content));
+END;
+$$;
+CREATE TRIGGER competency_designee BEFORE UPDATE ON defs.skill_version
+    FOR EACH ROW WHEN (NEW.kind = 'assessment-occurrences' AND NEW.status = 'approved'
+        AND OLD.status IS DISTINCT FROM 'approved')
+    EXECUTE FUNCTION competency.guard_designee();
+
 -- Refusals are returned, never raised, so the audit event commits.
 CREATE FUNCTION competency.audit(
     p_tenant uuid, p_actor uuid, p_role text, p_event text, p_resource uuid, p_action text, p_outcome text,
@@ -349,10 +411,12 @@ CREATE FUNCTION competency.audit(
         CASE WHEN p_synthetic THEN ARRAY['synthetic'] ELSE '{}'::text[] END);
 $$;
 
-CREATE FUNCTION competency.refuse(p_tenant uuid, p_actor uuid, p_role text, p_action text, p_code text)
-RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+CREATE FUNCTION competency.refuse(
+    p_tenant uuid, p_actor uuid, p_role text, p_action text, p_code text, p_target uuid DEFAULT NULL
+) RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
-    PERFORM competency.audit(p_tenant, p_actor, p_role, 'access.decision', NULL, p_action, 'denied', p_code);
+    PERFORM competency.audit(p_tenant, p_actor, p_role, 'access.decision', p_target, p_action, 'denied', p_code,
+        EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = p_tenant));
     DELETE FROM competency.read_context WHERE backend = pg_backend_pid() AND transaction_id = txid_current();
     RETURN jsonb_build_object('refusal', p_code);
 END;
@@ -381,6 +445,17 @@ RETURNS boolean LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
           AND a.duty = 'trainer');
 $$;
 
+-- Separation of duties cannot be proven while any staff account around the trainee has no person.
+CREATE FUNCTION competency.unbound_staff(p_tenant uuid, p_program uuid, p_trainee uuid, p_duties text[])
+RETURNS boolean LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
+    SELECT EXISTS (SELECT 1 FROM core.roster_membership m
+        JOIN core.roster_version r ON (r.tenant_id, r.program_id, r.id) = (m.tenant_id, m.program_id, m.roster_id)
+        JOIN core.staff_assignment a
+            ON (a.tenant_id, a.program_id, a.cohort_id) = (r.tenant_id, r.program_id, r.cohort_id)
+        WHERE (m.tenant_id, m.program_id, m.trainee_id) = (p_tenant, p_program, p_trainee)
+          AND a.duty = ANY (p_duties) AND competency.person_of(p_tenant, a.user_id) IS NULL);
+$$;
+
 -- The approved rubric, only while its canonical bytes and its permission to be used still hold.
 CREATE FUNCTION competency.usable_rubric(p_tenant uuid, p_rubric uuid) RETURNS jsonb
 LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
@@ -399,17 +474,26 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
                     = (p_tenant, s.content->>'skill_version_id', 'skills', 'approved'));
 $$;
 
--- The latest occurrence, by immutable order, that holds a complete set for this rubric.
+-- The latest occurrence with anything recorded for the trainee and skill, by immutable order. It is
+-- current only while still approved and holding a complete set for this rubric; never an earlier one.
 CREATE FUNCTION competency.current_occurrence(p_tenant uuid, p_trainee uuid, p_rubric uuid, p_required integer)
 RETURNS uuid LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
-    SELECT o.occurrence_id FROM competency.occurrence_order o
-    JOIN competency.assessor_slot s ON (s.tenant_id, s.occurrence_id) = (o.tenant_id, o.occurrence_id)
-    WHERE (s.tenant_id, s.trainee_id, s.rubric_id) = (p_tenant, p_trainee, p_rubric) AND NOT s.additional
-    GROUP BY o.occurrence_id, o.opens_at, o.approval_seq HAVING count(*) >= p_required
-    ORDER BY o.opens_at DESC, o.approval_seq DESC LIMIT 1;
+    SELECT latest.occurrence_id FROM (
+        SELECT o.occurrence_id FROM competency.occurrence_order o
+        JOIN competency.assessor_score x ON (x.tenant_id, x.occurrence_id) = (o.tenant_id, o.occurrence_id)
+        JOIN defs.skill_version r ON (r.tenant_id, r.id) = (p_tenant, p_rubric)
+        WHERE (x.tenant_id, x.trainee_id, x.skill_id)
+            = (p_tenant, p_trainee, (r.content->>'skill_version_id')::uuid)
+        ORDER BY o.opens_at DESC, o.approval_seq DESC LIMIT 1) latest
+    WHERE (SELECT count(*) FROM competency.assessor_slot s
+            WHERE (s.tenant_id, s.trainee_id, s.rubric_id, s.occurrence_id)
+                = (p_tenant, p_trainee, p_rubric, latest.occurrence_id) AND NOT s.additional) >= p_required
+      AND EXISTS (SELECT 1 FROM defs.skill_version v
+            WHERE (v.tenant_id, v.id, v.status) = (p_tenant, latest.occurrence_id, 'approved'));
 $$;
 
--- A later complete set for the same skill, under any rubric, calls for re-review.
+-- Re-review: a later complete set for the same skill under any rubric, a rubric or occurrence that is
+-- no longer approved, or a later recorded mandatory failure against an approval.
 CREATE FUNCTION competency.needs_re_review(p_tenant uuid, p_decision uuid) RETURNS boolean
 LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
     SELECT EXISTS (
@@ -425,7 +509,25 @@ LANGUAGE sql VOLATILE SET search_path = pg_catalog AS $$
           AND (SELECT count(*) FROM competency.assessor_slot s
                WHERE (s.tenant_id, s.trainee_id, s.rubric_id, s.occurrence_id)
                    = (x.tenant_id, x.trainee_id, x.rubric_id, x.occurrence_id) AND NOT s.additional)
-              >= (r.content->'assessors'->>'required')::integer);
+              >= (r.content->'assessors'->>'required')::integer)
+    OR EXISTS (
+        SELECT 1 FROM competency.decision d
+        JOIN defs.skill_version v ON v.tenant_id = d.tenant_id AND v.id IN (d.rubric_id, d.occurrence_id)
+        WHERE (d.tenant_id, d.id) = (p_tenant, p_decision) AND v.status <> 'approved')
+    OR EXISTS (
+        SELECT 1 FROM competency.decision d
+        JOIN competency.occurrence_order was ON (was.tenant_id, was.occurrence_id) = (d.tenant_id, d.occurrence_id)
+        JOIN competency.assessor_score x
+            ON (x.tenant_id, x.trainee_id, x.skill_id) = (d.tenant_id, d.trainee_id, d.skill_id)
+        JOIN competency.occurrence_order later
+            ON (later.tenant_id, later.occurrence_id) = (x.tenant_id, x.occurrence_id)
+        JOIN defs.skill_version r ON (r.tenant_id, r.id) = (x.tenant_id, x.rubric_id)
+        JOIN jsonb_array_elements(r.content->'indicators') i ON i->>'code' = x.indicator_code AND i ? 'pass'
+        WHERE (d.tenant_id, d.id) = (p_tenant, p_decision) AND d.decision = 'reviewed_met'
+          AND (later.opens_at, later.approval_seq) > (was.opens_at, was.approval_seq)
+          AND NOT CASE WHEN i->'pass' ? 'at_least'
+                THEN x.value::numeric >= (i->'pass'->>'at_least')::numeric
+                ELSE i->'pass'->'one_of' ? x.value END);
 $$;
 
 CREATE FUNCTION competency.ratings(p_tenant uuid, p_trainee uuid, p_rubric uuid, p_occurrence uuid)
@@ -481,10 +583,10 @@ BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(proof, true, csrf);
     IF NOT FOUND THEN RETURN jsonb_build_object('refusal', 'unauthenticated'); END IF;
     IF NOT actor.csrf_valid THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'csrf_rejected');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'csrf_rejected', (request->>'membership_id')::uuid);
     END IF;
     IF actor.active_role <> 'Trainer' THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden', (request->>'membership_id')::uuid);
     END IF;
     INSERT INTO competency.read_context VALUES (pg_backend_pid(), txid_current(), actor.tenant_id)
         ON CONFLICT DO NOTHING;
@@ -494,7 +596,7 @@ BEGIN
         WHERE (s.tenant_id, s.id, s.kind) = (actor.tenant_id, (request->>'rubric_version_id')::uuid, 'rubrics')
         FOR SHARE;
     IF NOT FOUND THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found', (request->>'membership_id')::uuid);
     END IF;
     SELECT m.roster_id, m.id, m.trainee_id, r.group_id INTO member
         FROM core.roster_membership m
@@ -506,15 +608,20 @@ BEGIN
             member.group_id, 'assessor')
        OR NOT EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id, actor.session_id,
             rubric.program_id, rubric.cohort_id, member.group_id)) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden', (request->>'membership_id')::uuid);
     END IF;
     IF member.id IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found', (request->>'membership_id')::uuid);
     END IF;
     content := rubric.content;
     person := competency.person_of(actor.tenant_id, actor.user_id);
     IF person IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified', (request->>'membership_id')::uuid);
+    END IF;
+    IF (content->'assessors'->>'exclude_cohort_trainer')::boolean
+            AND competency.unbound_staff(actor.tenant_id, rubric.program_id, member.trainee_id, ARRAY['trainer']) THEN
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified',
+            (request->>'membership_id')::uuid);
     END IF;
     IF ((content->'assessors'->>'exclude_cohort_trainer')::boolean
             AND competency.has_trained(actor.tenant_id, actor.user_id, rubric.program_id, member.trainee_id))
@@ -529,7 +636,7 @@ BEGIN
             WHERE (x.tenant_id, x.person_id, x.trainee_id, x.rubric_id, x.occurrence_id)
                 = (actor.tenant_id, person, member.trainee_id, rubric.id, occurrence_key)
               AND x.assessor_id <> actor.user_id) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'separation_of_duties');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'separation_of_duties', (request->>'membership_id')::uuid);
     END IF;
 
     SELECT r.request_sha256, r.resource_id INTO previous FROM competency.receipt r
@@ -538,7 +645,7 @@ BEGIN
     IF FOUND THEN
         IF previous.request_sha256 <> digest THEN
             RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C',
-                'idempotency_key_reused');
+                'idempotency_key_reused', (request->>'membership_id')::uuid);
         END IF;
         DELETE FROM competency.read_context WHERE backend = pg_backend_pid() AND transaction_id = txid_current();
         RETURN jsonb_build_object('replayed', true,
@@ -556,13 +663,13 @@ BEGIN
        OR occurrence->>'instrument_version_id' IS DISTINCT FROM request->>'instrument_version_id'
        OR content->>'instrument_version_id' IS DISTINCT FROM request->>'instrument_version_id'
        OR now_at NOT BETWEEN (occurrence->>'opens_at')::timestamptz AND (occurrence->>'closes_at')::timestamptz THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', (request->>'membership_id')::uuid);
     END IF;
     SELECT s INTO scale FROM jsonb_array_elements(content->'indicators') i
         JOIN jsonb_array_elements(content->'scales') s ON s->>'code' = i->>'scale'
         WHERE i->>'code' = code;
     IF scale IS NULL OR NOT competency.permitted(scale, request->'value') THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid', (request->>'membership_id')::uuid);
     END IF;
     IF EXISTS (SELECT 1 FROM competency.assessor_score x
             WHERE (x.tenant_id, x.trainee_id, x.rubric_id, x.occurrence_id)
@@ -571,7 +678,7 @@ BEGIN
        OR EXISTS (SELECT 1 FROM competency.decision d
             WHERE (d.tenant_id, d.trainee_id, d.rubric_id, d.occurrence_id)
                 = (actor.tenant_id, member.trainee_id, rubric.id, occurrence_key)) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', (request->>'membership_id')::uuid);
     END IF;
 
     completes := NOT EXISTS (SELECT 1 FROM competency.assessor_slot s
@@ -592,9 +699,9 @@ BEGIN
                 = (actor.tenant_id, member.trainee_id, rubric.id, occurrence_key) AND NOT s.additional;
         -- The additional assessor is the one the approved occurrence designated before any rating
         -- existed, in that role only, so a refusal never reveals whether there is a dispute.
-        is_additional := designated IS NOT NULL AND competency.person_of(actor.tenant_id, designated) = person;
+        is_additional := coalesce(competency.person_of(actor.tenant_id, designated) = person, false);
         IF NOT is_additional AND primaries >= required THEN
-            RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+            RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', (request->>'membership_id')::uuid);
         END IF;
     END IF;
 
@@ -634,18 +741,22 @@ BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(proof, false, NULL);
     IF NOT FOUND THEN RETURN jsonb_build_object('refusal', 'unauthenticated'); END IF;
     IF actor.active_role <> 'ExpertApprover' THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden', p_trainee);
     END IF;
     INSERT INTO competency.read_context VALUES (pg_backend_pid(), txid_current(), actor.tenant_id)
         ON CONFLICT DO NOTHING;
     SELECT s.program_id, s.cohort_id, s.content INTO rubric FROM defs.skill_version s
         WHERE (s.tenant_id, s.id, s.kind) = (actor.tenant_id, p_rubric, 'rubrics') AND s.status <> 'draft';
     IF NOT FOUND THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found', p_trainee);
     END IF;
     person := competency.person_of(actor.tenant_id, actor.user_id);
     IF person IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'identity_unverified');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'identity_unverified', p_trainee);
+    END IF;
+    IF competency.unbound_staff(actor.tenant_id, rubric.program_id, p_trainee, ARRAY['trainer','assessor']) THEN
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'identity_unverified',
+            p_trainee);
     END IF;
     -- The grant must cover every group of this trainee in the cohort.
     IF EXISTS (SELECT 1 FROM core.staff_assignment a
@@ -662,14 +773,14 @@ BEGIN
                     WHERE (m.tenant_id, m.trainee_id, r.cohort_id)
                             = (actor.tenant_id, p_trainee, rubric.cohort_id)
                       AND r.group_id <> g.group_id))) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden', p_trainee);
     END IF;
     IF NOT EXISTS (SELECT 1 FROM core.roster_membership m JOIN core.roster_version r
             ON (r.tenant_id, r.program_id, r.id) = (m.tenant_id, m.program_id, m.roster_id)
             WHERE (m.tenant_id, m.program_id, m.trainee_id, r.cohort_id)
                 = (actor.tenant_id, rubric.program_id, p_trainee, rubric.cohort_id)
               AND r.frozen_at IS NOT NULL) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found', p_trainee);
     END IF;
     skill := (rubric.content->>'skill_version_id')::uuid;
 
@@ -754,13 +865,13 @@ BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(proof, true, csrf);
     IF NOT FOUND THEN RETURN jsonb_build_object('refusal', 'unauthenticated'); END IF;
     IF NOT actor.csrf_valid THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'csrf_rejected');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'csrf_rejected', trainee);
     END IF;
     IF actor.active_role <> 'ExpertApprover' THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden', trainee);
     END IF;
     IF NOT actor.fresh_step_up THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'step_up_required');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'step_up_required', trainee);
     END IF;
     INSERT INTO competency.read_context VALUES (pg_backend_pid(), txid_current(), actor.tenant_id)
         ON CONFLICT DO NOTHING;
@@ -768,31 +879,35 @@ BEGIN
         WHERE (s.tenant_id, s.id, s.kind) = (actor.tenant_id, (request->>'rubric_version_id')::uuid, 'rubrics')
         FOR SHARE;
     IF NOT FOUND THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found', trainee);
     END IF;
     IF NOT competency.holds_duty(actor.tenant_id, actor.user_id, rubric.program_id, rubric.cohort_id, NULL,
             'reviewer')
        OR NOT EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id, actor.session_id,
             rubric.program_id, rubric.cohort_id, NULL)) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'forbidden', trainee);
     END IF;
     IF NOT EXISTS (SELECT 1 FROM core.roster_membership m JOIN core.roster_version r
             ON (r.tenant_id, r.program_id, r.id) = (m.tenant_id, m.program_id, m.roster_id)
             WHERE (m.tenant_id, m.program_id, m.trainee_id, r.cohort_id)
                 = (actor.tenant_id, rubric.program_id, trainee, rubric.cohort_id)
               AND r.frozen_at IS NOT NULL AND m.eligible) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'not_found', trainee);
     END IF;
     skill := (rubric.content->>'skill_version_id')::uuid;
     person := competency.person_of(actor.tenant_id, actor.user_id);
     IF person IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified', trainee);
+    END IF;
+    IF competency.unbound_staff(actor.tenant_id, rubric.program_id, trainee, ARRAY['trainer','assessor']) THEN
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'identity_unverified',
+            trainee);
     END IF;
     IF competency.has_trained(actor.tenant_id, actor.user_id, rubric.program_id, trainee)
        OR EXISTS (SELECT 1 FROM competency.assessor_score x
             WHERE (x.tenant_id, x.trainee_id, x.skill_id) = (actor.tenant_id, trainee, skill)
               AND (x.person_id = person OR x.assessor_id = actor.user_id)) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'separation_of_duties');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'separation_of_duties', trainee);
     END IF;
 
     SELECT r.request_sha256, r.resource_id INTO previous FROM competency.receipt r
@@ -801,7 +916,7 @@ BEGIN
     IF FOUND THEN
         IF previous.request_sha256 <> digest THEN
             RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C',
-                'idempotency_key_reused');
+                'idempotency_key_reused', trainee);
         END IF;
         outcome := competency.decision_projection(actor.tenant_id, previous.resource_id);
         DELETE FROM competency.read_context WHERE backend = pg_backend_pid() AND transaction_id = txid_current();
@@ -809,14 +924,15 @@ BEGIN
     END IF;
 
     IF request->>'skill_version_id' IS DISTINCT FROM skill::text
-       OR reason NOT IN ('competency_review_completed', 'competency_judgement_not_met')
+       OR NOT EXISTS (SELECT 1 FROM competency.reason_code c
+            WHERE (c.status, c.code) = (verdict, reason) AND c.active)
        OR (note IS NOT NULL AND (char_length(note) NOT BETWEEN 1 AND 1000
             OR note !~ '[^[:space:]]' OR note ~ '[[:cntrl:]]')) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid', trainee);
     END IF;
     content := competency.usable_rubric(actor.tenant_id, rubric.id);
     IF content IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', trainee);
     END IF;
     occurrence := competency.current_occurrence(actor.tenant_id, trainee, rubric.id,
         (content->'assessors'->>'required')::integer);
@@ -826,22 +942,36 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM competency.decision n
                 WHERE (n.tenant_id, n.supersedes_id) = (d.tenant_id, d.id));
     IF occurrence IS NULL THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'missing_evidence');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'missing_evidence', trainee);
     END IF;
     IF (latest.id IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM competency.occurrence_order o
             WHERE (o.tenant_id, o.occurrence_id) = (actor.tenant_id, occurrence)
               AND (o.opens_at, o.approval_seq) > (latest.opens_at, latest.approval_seq))) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', trainee);
     END IF;
     ratings := competency.ratings(actor.tenant_id, trainee, rubric.id, occurrence);
     outcome := competency.evaluate_v1(content, ratings);
     IF outcome->>'result' = 'blocked' OR (verdict = 'reviewed_met' AND outcome->>'result' <> 'eligible_met') THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', outcome->>'state');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', outcome->>'state', trainee);
+    END IF;
+    -- A recorded mandatory failure outside the complete set blocks approval; nobody can hide it.
+    IF verdict = 'reviewed_met' AND EXISTS (SELECT 1 FROM competency.assessor_score x
+            JOIN jsonb_array_elements(content->'indicators') i ON i->>'code' = x.indicator_code AND i ? 'pass'
+            WHERE (x.tenant_id, x.trainee_id, x.rubric_id, x.occurrence_id)
+                    = (actor.tenant_id, trainee, rubric.id, occurrence)
+              AND NOT EXISTS (SELECT 1 FROM competency.assessor_slot s
+                    WHERE (s.tenant_id, s.trainee_id, s.rubric_id, s.occurrence_id, s.assessor_id)
+                        = (x.tenant_id, x.trainee_id, x.rubric_id, x.occurrence_id, x.assessor_id))
+              AND NOT CASE WHEN i->'pass' ? 'at_least'
+                    THEN x.value::numeric >= (i->'pass'->>'at_least')::numeric
+                    ELSE i->'pass'->'one_of' ? x.value END) THEN
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'demonstrated_failure',
+            trainee);
     END IF;
     IF (verdict = 'reviewed_not_met' AND outcome->>'result' = 'eligible_met')
             <> (reason = 'competency_judgement_not_met') THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'invalid', trainee);
     END IF;
     SELECT array_agg(DISTINCT v::uuid ORDER BY v::uuid) INTO requested
         FROM jsonb_array_elements_text(request->'assessor_score_ids') v;
@@ -854,7 +984,7 @@ BEGIN
             = (actor.tenant_id, trainee, rubric.id, occurrence);
     IF requested IS DISTINCT FROM held
        OR jsonb_array_length(request->'assessor_score_ids') <> cardinality(held) THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'C', 'conflict', trainee);
     END IF;
 
     INSERT INTO competency.decision VALUES (actor.tenant_id, decision_id, rubric.program_id, rubric.cohort_id,
@@ -900,12 +1030,12 @@ BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(proof, false, NULL);
     IF NOT FOUND THEN RETURN jsonb_build_object('refusal', 'unauthenticated'); END IF;
     IF actor.active_role NOT IN ('ExpertApprover', 'MEOfficer') THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden', p_decision);
     END IF;
-    SELECT d.program_id, d.cohort_id INTO found_decision FROM competency.decision d
+    SELECT d.program_id, d.cohort_id, d.trainee_id INTO found_decision FROM competency.decision d
         WHERE (d.tenant_id, d.id) = (actor.tenant_id, p_decision);
     IF NOT FOUND THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'not_found', p_decision);
     END IF;
     INSERT INTO competency.read_context VALUES (pg_backend_pid(), txid_current(), actor.tenant_id)
         ON CONFLICT DO NOTHING;
@@ -913,7 +1043,17 @@ BEGIN
         permitted := competency.holds_duty(actor.tenant_id, actor.user_id, found_decision.program_id,
                 found_decision.cohort_id, NULL, 'reviewer')
             AND EXISTS (SELECT 1 FROM int001_private.session_scope(actor.tenant_id, actor.session_id,
-                found_decision.program_id, found_decision.cohort_id, NULL));
+                found_decision.program_id, found_decision.cohort_id, NULL))
+            AND EXISTS (SELECT 1 FROM app.int001_current_grant(proof, NULL) g
+                WHERE g.grant_type = 'approval_review' AND g.purpose_code = 'REVIEW_DECISION'
+                  AND g.program_id = found_decision.program_id
+                  AND (g.cohort_id IS NULL OR g.cohort_id = found_decision.cohort_id)
+                  AND (g.group_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM core.roster_membership m JOIN core.roster_version r
+                            ON (r.tenant_id, r.program_id, r.id) = (m.tenant_id, m.program_id, m.roster_id)
+                        WHERE (m.tenant_id, m.trainee_id, r.cohort_id)
+                                = (actor.tenant_id, found_decision.trainee_id, found_decision.cohort_id)
+                          AND r.group_id <> g.group_id)));
     ELSE
         permitted := EXISTS (SELECT 1 FROM app.int001_current_grant(proof, NULL) g
             WHERE g.grant_type = 'individual_quality' AND g.purpose_code = 'QUALITY_ASSURANCE'
@@ -921,7 +1061,7 @@ BEGIN
               AND (g.cohort_id IS NULL OR g.cohort_id = found_decision.cohort_id));
     END IF;
     IF NOT permitted THEN
-        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden');
+        RETURN competency.refuse(actor.tenant_id, actor.user_id, actor.active_role, 'R', 'forbidden', p_decision);
     END IF;
     projection := competency.decision_projection(actor.tenant_id, p_decision);
     PERFORM competency.audit(actor.tenant_id, actor.user_id, actor.active_role, 'access.decision',
@@ -934,7 +1074,9 @@ $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA competency FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA competency FROM PUBLIC;
 REVOKE ALL ON FUNCTION app.m10_record_score(text, text, text, jsonb), app.m10_read_scores(text, uuid, uuid),
-    app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid) FROM PUBLIC;
+    app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid),
+    app.m04_occurrence_approvable(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION app.m10_record_score(text, text, text, jsonb), app.m10_read_scores(text, uuid, uuid),
-    app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid) TO qisha_app;
+    app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid),
+    app.m04_occurrence_approvable(uuid) TO qisha_app;
 RESET ROLE;

@@ -132,7 +132,16 @@ def _score(resource):
     return resource
 
 
+def _envelope(resource, request_id):
+    """The W04-03 single-resource and list envelope; the synthetic marker travels in meta."""
+    synthetic = resource.pop("synthetic")
+    return {**resource, "meta": {"privacy_level": "L2", "synthetic": synthetic, "request_id": request_id}}
+
+
 def create_competency_app(*, open_application, session_policy):
+    """open_application(proof) must only bind the tenant for one transaction. It must not take
+    app.lock_int001_session, not even shared: each command takes the exclusive authority lock first,
+    and upgrading from a shared lock deadlocks concurrent requests."""
     def call(proof, statement, *values):
         # The transaction commits before a refusal is raised, so its audit event persists.
         with open_application(proof) as sql:
@@ -143,7 +152,7 @@ def create_competency_app(*, open_application, session_policy):
             raise _Refused(_REFUSALS.get(outcome["refusal"], outcome["refusal"]))
         return outcome
 
-    def dispatch(environ):
+    def dispatch(environ, request_id):
         path, method = environ.get("PATH_INFO", ""), environ.get("REQUEST_METHOD")
         one = _ONE.match(path)
         _require(path in (SCORES, DECISIONS) or one is not None, "not_found")
@@ -153,7 +162,10 @@ def create_competency_app(*, open_application, session_policy):
                    for key, value in environ.items() if key.startswith("HTTP_")}
         normalized, proof, csrf, _ = postgres_request_context(headers, session_policy)
         _require(normalized is not None and bool(proof), "unauthenticated")
-        query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True, max_num_fields=4)
+        try:
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True, max_num_fields=4)
+        except ValueError:
+            raise _Refused("malformed_request") from None
         if method == "GET":
             if one:
                 _require(not query)
@@ -166,8 +178,9 @@ def create_competency_app(*, open_application, session_policy):
                              *(_uuid(query[name][0]) for name in names))
                 resource = found["resource"]
                 resource["data"] = [_score(row) for row in resource["data"]]
+                resource["page"] = {"next_cursor": None, "has_more": False}
             tag = hashlib.sha256(json.dumps(resource, sort_keys=True).encode()).hexdigest()
-            return 200, resource, [("ETag", f'"{tag}"')]
+            return 200, _envelope(resource, request_id), [("ETag", f'"{tag}"')]
         _require(not query)
         key = headers.get("idempotency-key", "")
         _require(1 <= len(key) <= 128 and key.isascii() and key.isprintable())
@@ -177,7 +190,7 @@ def create_competency_app(*, open_application, session_policy):
                      else "SELECT app.m10_decide(%s, %s, %s, %s::jsonb)")
         done = call(proof, statement, proof, csrf, key, json.dumps(request, sort_keys=True))
         resource = _score(done["resource"]) if scoring else done["resource"]
-        return 201, resource, [("Idempotent-Replayed", "true")] if done["replayed"] else []
+        return 201, _envelope(resource, request_id), [("Idempotent-Replayed", "true")] if done["replayed"] else []
 
     def app(environ, start_response):
         language = environ.get("HTTP_ACCEPT_LANGUAGE", "").split(",", 1)[0].split(";", 1)[0]
@@ -185,7 +198,7 @@ def create_competency_app(*, open_application, session_policy):
         request_id = environ.get("qisha.request_id") or secrets.token_hex(16)
         extra, media = [], "application/json"
         try:
-            status, payload, extra = dispatch(environ)
+            status, payload, extra = dispatch(environ, request_id)
         except Exception as error:
             if isinstance(error, _Refused):
                 code = error.code

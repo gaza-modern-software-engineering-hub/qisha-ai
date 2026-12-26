@@ -284,7 +284,10 @@ DECLARE
     third jsonb;
     primaries jsonb := '[]';
     results jsonb := '[]';
-    resolved jsonb;
+    resolved jsonb := '{}';
+    decided jsonb := '[]';
+    everyone jsonb;
+    winner jsonb;
     disputed text[] := '{}';
     advisory text[] := '{}';
     required integer;
@@ -398,8 +401,6 @@ BEGIN
     IF rubric->'resolution'->>'method' <> 'additional_assessor' OR third IS NULL
        OR EXISTS (SELECT 1 FROM jsonb_array_elements(rubric->'indicators') i
                   WHERE (i->'evidence_required')::boolean AND NOT third->'values' ? (i->>'code'))
-       OR EXISTS (SELECT 1 FROM unnest(disputed) d WHERE NOT EXISTS (
-                  SELECT 1 FROM jsonb_array_elements(primaries) r WHERE r->'values'->d = third->'values'->d))
        -- It may not contradict a mandatory pass both originals agree on.
        OR EXISTS (SELECT 1 FROM jsonb_array_elements(rubric->'indicators') i
                   WHERE i ? 'pass' AND NOT (i->>'code') = ANY (disputed)
@@ -413,22 +414,39 @@ BEGIN
             to_jsonb(disputed), to_jsonb(advisory));
     END IF;
 
-    results := '[]';
-    FOR rating IN SELECT value FROM jsonb_array_elements(primaries || jsonb_build_array(third)) LOOP
-        resolved := rating->'values';
-        FOREACH code IN ARRAY disputed LOOP
-            resolved := jsonb_set(resolved, ARRAY[code], third->'values'->code);
-        END LOOP;
-        results := results || jsonb_build_array(competency.assessor_result(rubric, resolved)
-            || jsonb_build_object('assessor', rating->'assessor', 'additional', rating->'additional'));
+    -- Each disputed indicator takes the value that more than half of all ratings hold, originals and
+    -- additional together; a tie or a plurality stays open. No stored rating changes.
+    everyone := primaries || jsonb_build_array(third);
+    FOREACH code IN ARRAY disputed LOOP
+        SELECT c->>'type' INTO kind FROM jsonb_array_elements(rubric->'indicators') i
+            JOIN jsonb_array_elements(rubric->'scales') c ON c->>'code' = i->>'scale'
+            WHERE i->>'code' = code;
+        SELECT (array_agg(r.value->'values'->code ORDER BY r.n))[1] INTO winner
+            FROM jsonb_array_elements(everyone) WITH ORDINALITY r(value, n)
+            GROUP BY CASE WHEN kind = 'numeric'
+                THEN trim_scale((r.value->'values'->>code)::numeric)::text ELSE r.value->'values'->>code END
+            HAVING count(*) * 2 > jsonb_array_length(everyone);
+        IF NOT FOUND THEN
+            RETURN competency.outcome('blocked', '["unresolved_disagreement"]', results,
+                to_jsonb(disputed), to_jsonb(advisory));
+        END IF;
+        resolved := resolved || jsonb_build_object(code, winner);
+    END LOOP;
+
+    -- 'assessors' reports what each assessor rated; 'decided' applies the resolved values.
+    results := results || jsonb_build_array(competency.assessor_result(rubric, third->'values')
+        || jsonb_build_object('assessor', third->'assessor', 'additional', true));
+    FOR rating IN SELECT value FROM jsonb_array_elements(everyone) LOOP
+        decided := decided || jsonb_build_array(competency.assessor_result(rubric, (rating->'values') || resolved)
+            || jsonb_build_object('additional', rating->'additional'));
     END LOOP;
     -- If the resolved originals agree that is the result, otherwise the majority including the
     -- additional assessor. A tie stays unresolved.
     SELECT count(*) FILTER (WHERE (r->'met')::boolean), count(*) INTO met, votes
-        FROM jsonb_array_elements(results) r;
-    IF (SELECT count(DISTINCT r->'met') FROM jsonb_array_elements(results) r
+        FROM jsonb_array_elements(decided) r;
+    IF (SELECT count(DISTINCT r->'met') FROM jsonb_array_elements(decided) r
             WHERE NOT (r->'additional')::boolean) = 1 THEN
-        split := (results->0->'met')::boolean;
+        split := (decided->0->'met')::boolean;
     ELSIF met * 2 = votes THEN
         RETURN competency.outcome('blocked', '["unresolved_disagreement"]', results,
             to_jsonb(disputed), to_jsonb(advisory));
@@ -436,10 +454,11 @@ BEGIN
         split := met * 2 > votes;
     END IF;
     SELECT coalesce(jsonb_agg(DISTINCT f ORDER BY f), '[]') INTO reasons
-        FROM jsonb_array_elements(results) r, jsonb_array_elements(r->'failed') f
+        FROM jsonb_array_elements(decided) r, jsonb_array_elements(r->'failed') f
         WHERE NOT split;
     RETURN competency.outcome(CASE WHEN split THEN 'eligible_met' ELSE 'eligible_not_met' END,
-        reasons, results, to_jsonb(disputed), to_jsonb(advisory));
+        reasons, results, to_jsonb(disputed), to_jsonb(advisory))
+        || jsonb_build_object('resolved', resolved);
 END;
 $$;
 
@@ -708,6 +727,7 @@ BEGIN
             AND NOT EXISTS (SELECT 1 FROM defs.skill_version s WHERE s.tenant_id = NEW.tenant_id
                 AND s.kind = 'rubrics' AND s.status = 'approved' AND s.content->>'provenance' = 'institutional'));
     ELSE
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended('competency.verification_environment', 4));
         PERFORM competency.require(
             NOT EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = NEW.tenant_id)
             AND NOT competency.engineering_verification()
@@ -741,6 +761,7 @@ BEGIN
     IF TG_OP <> 'INSERT' OR NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
         RAISE EXCEPTION 'Verification environment authorization is closed' USING ERRCODE = '42501';
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('competency.verification_environment', 4));
     -- An isolated verification database never holds institutional activations.
     PERFORM competency.require(NOT EXISTS (SELECT 1 FROM defs.rubric_activation));
     RETURN NEW;
@@ -772,14 +793,16 @@ CREATE TRIGGER competency_rubric_approval BEFORE UPDATE ON defs.skill_version
 
 -- Lets the definition command refuse with a state conflict before the trigger does.
 CREATE FUNCTION app.m04_rubric_approvable(p_rubric uuid) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
-    SELECT EXISTS (
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF session_user <> 'qisha_app' THEN RAISE EXCEPTION 'application role required' USING ERRCODE = '42501'; END IF;
+    RETURN EXISTS (
         SELECT 1 FROM defs.skill_version s
         WHERE (s.tenant_id, s.id, s.kind) = (app.current_tenant(), p_rubric, 'rubrics')
           AND (s.content->>'provenance' = 'synthetic')
               = EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = s.tenant_id)
-          AND (s.content->>'provenance' <> 'synthetic' OR competency.engineering_verification())
-    );
+          AND (s.content->>'provenance' <> 'synthetic' OR competency.engineering_verification()));
+END;
 $$;
 
 -- 'synthetic', 'institutional', or NULL: the rubric may not be used.

@@ -80,20 +80,23 @@ class ModuleMapTests(unittest.TestCase):
         name = "infra/local/053_m10_competency.sql"
         modules = self.map["modules"]
         records = {record: module for module, info in modules.items() for record in info["owned_logical_records"]}
+        records.update({entry["identifier"]: entry["owner"] for entry in self.map["non_record_ownership"]})
         storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
         for identifier, entry in storage.items():
             self.assertNotIn(identifier, records)
             self.assertEqual(entry["owner"], records[entry["implements"]], identifier)
         known = records | {identifier: entry["owner"] for identifier, entry in storage.items()}
-        schemas = "app|audit|competency|core|defs|gov|int001_private"
+        schemas = "app|audit|competency|core|defs|gov|int001_private|passport"
         root = Path(__file__).resolve().parents[1]
         for name, consumer in (("infra/local/053_m10_competency.sql", "m10"),
-                               ("infra/local/053_m10_competency_decisions.sql", "m10")):
+                               ("infra/local/053_m10_competency_decisions.sql", "m10"),
+                               ("infra/local/059_m10_passport_competency.sql", "m10")):
             sql = (root / name).read_text(encoding="utf-8")
             sql = re.sub(r"'[^'\n]*'", "''", re.sub(r"--[^\n]*", "", sql))
             used = {".".join(found) for found in re.findall(
                 r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', sql)}
-            own = {item for item in used if item.startswith("competency.") or known.get(item) == consumer}
+            own = {item for item in used
+                   if item.startswith(("competency.", "passport.")) or known.get(item) == consumer}
             exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
                           if (entry["consumer"], entry["migration"]) == (consumer, name)]
             self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-002")

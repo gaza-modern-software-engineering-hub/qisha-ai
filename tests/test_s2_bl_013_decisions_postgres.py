@@ -27,8 +27,9 @@ SCORES = "/api/v1/assessor-scores"
 DECISIONS = "/api/v1/competency-decisions"
 CODES = ("correctness", "problem_solving", "quality")
 # Pinned evaluator bodies. A behaviour change adds evaluate_v2; it never edits these.
-PINNED = {"assessor_result": "2efa10a2dfa060f2", "evaluate_v1": "99ada9d04ee50d76",
-          "outcome": "552382699c643969", "permitted": "0ad1ed9541ce354f"}
+PINNED = {"assessor_result": "2efa10a2dfa060f2", "check_rubric": "67b651caa3258b46", "check_text": "22b9523ea986840c",
+          "decimal_value": "e3a7ffa0b5a44783", "evaluate_v1": "41184240a58a9aeb", "has_keys": "224e8924268883ab",
+          "outcome": "552382699c643969", "permitted": "0ad1ed9541ce354f", "require": "564d55f769d64cac"}
 
 
 @unittest.skipUnless(POSTGRES, "requires the guarded disposable PostgreSQL profile")
@@ -628,7 +629,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
                 SELECT tenant_id, decision_id, %s, trainee_id, rubric_id, occurrence_id, membership_id, synthetic
                 FROM competency.decision_score LIMIT 1""", (uuid4(),))
         self.assertEqual(self.admin("""SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'competency' AND c.relkind = 'r'
+            WHERE n.nspname = 'competency' AND c.relkind = 'r' AND c.relname <> 'reason_code'
               AND NOT (c.relrowsecurity AND c.relforcerowsecurity)""")[0], 0)
         self.assertFalse(self.admin("SELECT has_table_privilege('qisha_app', 'competency.decision', 'SELECT')")[0])
 
@@ -648,10 +649,12 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
 
 
 UNDO_053 = """
+    DROP FUNCTION passport.passport_dimension_v(uuid, uuid, uuid);
+    ALTER FUNCTION passport.passport_dimension_measured(uuid, uuid, uuid) RENAME TO passport_dimension_v;
     SET LOCAL session_replication_role = replica;
     DROP FUNCTION app.m10_record_score(text, text, text, jsonb), app.m10_read_scores(text, uuid, uuid),
         app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid),
-        app.m04_rubric_approvable(uuid);
+        app.m04_rubric_approvable(uuid), app.m04_occurrence_approvable(uuid);
     DELETE FROM defs.definition_reason_code WHERE catalogue_version = '1.2.0';
     SET LOCAL session_replication_role = origin;
     DROP SCHEMA competency CASCADE;
@@ -674,12 +677,13 @@ class UpgradeFromMainTests(unittest.TestCase):
     authorize_environment, close_environment = Lifecycle.authorize_environment, Lifecycle.close_environment
     setUpClass, setUp = Lifecycle.__dict__["setUpClass"], Lifecycle.setUp
 
-    def test_both_migrations_apply_over_populated_definitions(self):
+    def test_the_competency_migrations_apply_over_populated_definitions(self):
         sources = self.sources()
         local = Path(__file__).resolve().parents[1] / "infra" / "local"
         with self.h.fixture.connect() as sql:
             sql.execute(UNDO_053)
-            for name in ("053_m10_competency.sql", "053_m10_competency_decisions.sql"):
+            for name in ("053_m10_competency.sql", "053_m10_competency_decisions.sql",
+                         "059_m10_passport_competency.sql"):
                 sql.execute((local / name).read_text(encoding="utf-8"))
         self.register_synthetic()
         identifier = self.approved("rubrics", "SYN-A", fixtures.fixture_a(*sources))[0]

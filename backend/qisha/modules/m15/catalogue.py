@@ -30,6 +30,10 @@ _TERMS = {
     "INSUFFICIENT_COVERAGE": _INSUFFICIENT,
     "NO_APPROVED_MAPPING": _INSUFFICIENT,
     "ATTEMPT_POLICY_UNRESOLVED": _INSUFFICIENT,
+    "competency_review_completed": ("Competency review completed", "اكتملت مراجعة الكفاءة"),
+    "competency_judgement_not_met": ("Reviewer judged the competency not met", "حكم المراجع بعدم تحقق الكفاءة"),
+    "SYNTHETIC_VERIFICATION": ("Synthetic verification data, not institutional competency",
+                               "بيانات تحقق اصطناعية وليست كفاءة مؤسسية"),
     "UNSUPPORTED_MEASUREMENT_TYPE": ("Unsupported measurement type", "القياس غير مدعوم"),
     # Percentages and points use the exact suffixes of the server's display text.
     **{unit: tuple(_UNIT_SUFFIX[locale][unit].strip() for locale in ("en", "ar")) for unit in ("pct", "pp")},

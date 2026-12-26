@@ -131,6 +131,9 @@ class _MemoryDefinitionStore:
     def rubric_approvable(self, skill):
         return False  # no synthetic registry or activation in memory: rubrics stay closed
 
+    def occurrence_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
+
     def rows(self, tenant, kind):
         return [s for s in self.skills.values() if s.tenant_id == tenant and s.kind == kind]
 
@@ -746,7 +749,9 @@ class _DefinitionsHandler:
                 if subpath == "approve" and (
                         (skill.kind in ("targets", "rubrics")
                          and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind)))
-                        or (skill.kind == "rubrics" and not self._store.rubric_approvable(skill))):
+                        or (skill.kind == "rubrics" and not self._store.rubric_approvable(skill))
+                        or (skill.kind == "assessment-occurrences"
+                            and not self._store.occurrence_approvable(skill))):
                     return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,

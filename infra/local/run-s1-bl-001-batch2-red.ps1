@@ -224,6 +224,7 @@ try {
         '-f', 'infra/local/055_m00_job_dispatch.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/050_m10_passport_derivation.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/053_m10_competency.sql', '-f', 'infra/local/053_m10_competency_decisions.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/059_m10_passport_competency.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',

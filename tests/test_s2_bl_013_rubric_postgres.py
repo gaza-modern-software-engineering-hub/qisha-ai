@@ -65,8 +65,9 @@ class CompetencyEvaluatorTests(unittest.TestCase):
         self.assertEqual(self.evaluate(rubric, failed)["state"], "demonstrated_failure")
         split = three[:2] + [rate("a3", "0", "1")]
         self.assertEqual(self.evaluate(rubric, split)["state"], "unresolved_disagreement")
+        # Two against two with the additional rating stays open: it never overrides two originals.
         outcome = self.evaluate(rubric, split + [rate("a4", "0", "1", additional=True)])
-        self.assertEqual(outcome["state"], "demonstrated_failure", outcome)
+        self.assertEqual(outcome["state"], "unresolved_disagreement", outcome)
         outcome = self.evaluate(rubric, split + [rate("a4", "1", "1", additional=True)])
         self.assertEqual(outcome["state"], "met", outcome)
         rubric["resolution"] = {"method": "none"}
