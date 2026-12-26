@@ -252,16 +252,23 @@ REVOKE ALL ON FUNCTION passport.member_evidence(text,text) FROM PUBLIC;
 --
 -- FAIL-CLOSED CONDITION (BR-072). Main records no lineage between batches (reimport_of marks only
 -- a discarded duplicate), so a second import may be a correction: it can change a score, drop an
--- attempt or a row, renumber an attempt, or name a new occurrence. Nothing recorded tells which.
--- A value is therefore shown only when exactly one committed batch can bear on this trainee and
--- skill. A batch can bear on them when both are true, whether or not it has a run:
---  1. its roster holds the trainee, eligible or not, or it names no known roster; and
---  2. it pins any version of the same skill (namespace and code), or names no known skill. A
---     raw-unit batch names no skill by design and does not count.
--- When another batch qualifies, the three measured dimensions stay, without value or source, as
--- stale and needs_re_review. A withdrawn result can then never appear as current, but independent
--- later evidence for the same skill is withheld as well.
--- This may be relaxed only when recorded lineage separates or orders every qualifying batch.
+-- attempt or a row, renumber an attempt, name a new occurrence or skill, or change to raw units.
+-- Nothing recorded tells which. A value is therefore shown only when no other committed batch,
+-- calculated or not, can bear on this trainee and result. A batch is excluded only when the
+-- records prove one of these:
+--  1. it names a known roster, and that roster does not hold the trainee, eligible or not; or
+--  2. it names another skill (namespace and code) or raw units, AND another instrument (namespace
+--     and code), AND no occurrence of the shown batch. Whatever it does not name is not proof.
+-- Otherwise the three measured dimensions stay, without value or source, as stale and
+-- needs_re_review. Independent later evidence for the same skill or instrument is withheld too.
+--
+-- REMAINING GAP, owner PR51: a correction that changes the skill (or uses raw units), the
+-- instrument and every occurrence together has the same records as an unrelated assessment, so it
+-- is not detected. The missing record is a link from the correcting batch, or observation, to the
+-- one it corrects. The rule above may be relaxed only when such recorded lineage separates or
+-- orders every batch that it does not exclude.
+-- Also owner PR51: no production code calls mark_run_stale, so today a stale marker is written
+-- only by tests. This rule does not depend on it.
 --
 -- needs_re_review is also set while the last run is stale, and stays set once a recomputation
 -- changed the exact result: no record of a completed re-review exists.
@@ -338,13 +345,18 @@ WITH run AS (
                    FROM measured e WHERE e.usable) v) c
   GROUP BY c.batch_id, c.skill_id, c.position
 ), bearing AS (
- SELECT batch.id, skill.namespace, skill.code
+ SELECT batch.id, skill.namespace, skill.code, tool.namespace AS tool_namespace, tool.code AS tool_code,
+        batch.destination->>'measurement_mode' IS NOT DISTINCT FROM 'raw_units' AS raw,
+        nullif(array_remove(ARRAY[batch.destination#>>'{validation,occurrences,pre}',
+          batch.destination#>>'{validation,occurrences,post}'],NULL),'{}') AS occurrences
    FROM "import".import_batch batch
    LEFT JOIN defs.skill_version skill ON skill.tenant_id = batch.tenant_id
         AND skill.program_id = batch.program_id AND skill.kind = 'skills'
         AND skill.id::text = batch.destination#>>'{versions,skills,id}'
+   LEFT JOIN defs.skill_version tool ON tool.tenant_id = batch.tenant_id
+        AND tool.program_id = batch.program_id AND tool.kind = 'instruments'
+        AND tool.id::text = batch.destination#>>'{versions,instruments,id}'
   WHERE batch.tenant_id = owner_tenant AND batch.program_id = owner_program AND batch.state = 'committed'
-    AND batch.destination->>'measurement_mode' IS DISTINCT FROM 'raw_units'
     -- Only a known roster without this trainee proves that the batch is about other people.
     AND NOT EXISTS (
      SELECT 1 FROM core.roster_version roster
@@ -355,8 +367,12 @@ WITH run AS (
              = (roster.tenant_id,roster.program_id,roster.id) AND member.trainee_id = subject))
 ), chosen AS (
  SELECT DISTINCT ON (e.skill_id,e.position) e.*, coalesce(c.changed,false) AS changed,
-        EXISTS (SELECT 1 FROM bearing b WHERE b.id <> e.batch_id
-                   AND (b.code IS NULL OR (b.namespace,b.code) = (e.namespace,e.code))) AS contested
+        -- An unknown skill, instrument or occurrence makes the comparison null, which is no proof.
+        EXISTS (SELECT 1 FROM bearing b LEFT JOIN bearing own ON own.id = e.batch_id
+                 WHERE b.id <> e.batch_id AND (
+                  (b.raw OR (b.namespace,b.code) <> (e.namespace,e.code))
+                  AND (b.tool_namespace,b.tool_code) <> (own.tool_namespace,own.tool_code)
+                  AND NOT b.occurrences && own.occurrences) IS NOT TRUE) AS contested
    FROM measured e
    LEFT JOIN compared c ON (c.batch_id,c.skill_id,c.position) = (e.batch_id,e.skill_id,e.position)
   WHERE e.is_last
