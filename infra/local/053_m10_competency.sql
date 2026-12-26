@@ -127,7 +127,7 @@ BEGIN
         PERFORM competency.require(method IN ('weighted','unweighted')
             AND competency.has_keys(rubric->'aggregate', ARRAY['method','indicators','threshold_percent'])
             AND jsonb_typeof(rubric->'aggregate'->'indicators') = 'array');
-        PERFORM competency.require(jsonb_array_length(rubric->'aggregate'->'indicators') > 0
+        PERFORM competency.require(jsonb_array_length(rubric->'aggregate'->'indicators') BETWEEN 1 AND 100
             AND competency.decimal_value(rubric->'aggregate'->'threshold_percent') > 0
             AND competency.decimal_value(rubric->'aggregate'->'threshold_percent') <= 100);
         SELECT array_agg(value) INTO members FROM jsonb_array_elements_text(rubric->'aggregate'->'indicators');
@@ -192,6 +192,8 @@ BEGIN
         AND (rubric->'assessors'->>'required') ~ '^[1-5]$'
         AND jsonb_typeof(rubric->'assessors'->'exclude_cohort_trainer') = 'boolean');
     required := (rubric->'assessors'->>'required')::integer;
+    -- A sole assessor may not be the cohort trainer (SOD-05, SOD-11).
+    PERFORM competency.require(required > 1 OR (rubric->'assessors'->>'exclude_cohort_trainer')::boolean);
     IF required = 1 THEN
         PERFORM competency.require(rubric->'agreement' = '{"method":"single_rating"}'::jsonb);
     ELSE
@@ -214,7 +216,7 @@ BEGIN
         END LOOP;
     END IF;
     PERFORM competency.require(rubric->'resolution' = '{"method":"none"}'::jsonb
-        OR (required = 2 AND rubric->'resolution' = '{"method":"additional_assessor"}'::jsonb));
+        OR (required >= 2 AND rubric->'resolution' = '{"method":"additional_assessor"}'::jsonb));
 END;
 $$;
 
@@ -260,6 +262,14 @@ CREATE FUNCTION competency.outcome(
     result text, reasons jsonb, assessors jsonb DEFAULT '[]', disputed jsonb DEFAULT '[]', advisory jsonb DEFAULT '[]'
 ) RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     SELECT jsonb_build_object('evaluator', 'competency.evaluate_v1', 'result', result, 'reasons', reasons,
+        -- Four distinct findings: missing, invalid, demonstrated failure, unresolved disagreement.
+        'state', CASE
+            WHEN result = 'eligible_met' THEN 'met'
+            WHEN result = 'eligible_not_met' THEN 'demonstrated_failure'
+            WHEN reasons ?| ARRAY['missing_evidence', 'insufficient_assessors'] THEN 'missing_evidence'
+            WHEN reasons ? 'invalid_configuration' THEN 'invalid_configuration'
+            WHEN reasons ? 'invalid_evidence' THEN 'invalid_evidence'
+            ELSE 'unresolved_disagreement' END,
         'assessors', assessors, 'disputed', disputed, 'advisory', advisory);
 $$;
 
@@ -412,11 +422,16 @@ BEGIN
         results := results || jsonb_build_array(competency.assessor_result(rubric, resolved)
             || jsonb_build_object('assessor', rating->'assessor', 'additional', rating->'additional'));
     END LOOP;
-    -- If the resolved originals agree that is the result, otherwise the majority of the three.
+    -- If the resolved originals agree that is the result, otherwise the majority including the
+    -- additional assessor. A tie stays unresolved.
     SELECT count(*) FILTER (WHERE (r->'met')::boolean), count(*) INTO met, votes
         FROM jsonb_array_elements(results) r;
-    IF results->0->'met' = results->1->'met' THEN
+    IF (SELECT count(DISTINCT r->'met') FROM jsonb_array_elements(results) r
+            WHERE NOT (r->'additional')::boolean) = 1 THEN
         split := (results->0->'met')::boolean;
+    ELSIF met * 2 = votes THEN
+        RETURN competency.outcome('blocked', '["unresolved_disagreement"]', results,
+            to_jsonb(disputed), to_jsonb(advisory));
     ELSE
         split := met * 2 > votes;
     END IF;
@@ -695,6 +710,7 @@ BEGIN
     ELSE
         PERFORM competency.require(
             NOT EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = NEW.tenant_id)
+            AND NOT competency.engineering_verification()
             AND EXISTS (SELECT 1 FROM defs.skill_version s
                 WHERE (s.tenant_id, s.id, s.kind, s.status, s.content_sha256)
                     = (NEW.tenant_id, NEW.rubric_id, 'rubrics', 'approved', NEW.content_sha256)
@@ -710,11 +726,41 @@ CREATE TRIGGER rubric_activation_guard BEFORE INSERT OR UPDATE OR DELETE ON defs
 
 -- A synthetic rubric is approved only in a synthetic tenant, and only synthetic rubrics are approved there.
 -- exclusion_violation is what the definition command already reports as a state conflict.
+-- The isolated engineering-verification environment. No row, no synthetic competency: a tenant
+-- marker alone enables nothing. The row is bound to the server's own cluster and database name.
+CREATE TABLE defs.verification_environment (
+    cluster_name text NOT NULL CHECK (cluster_name <> ''),
+    database_name text NOT NULL CHECK (database_name <> ''),
+    authority_reference text NOT NULL CHECK (authority_reference ~ '[^[:space:]]'),
+    authorized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (cluster_name, database_name)
+);
+CREATE FUNCTION competency.guard_environment() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' OR NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+        RAISE EXCEPTION 'Verification environment authorization is closed' USING ERRCODE = '42501';
+    END IF;
+    -- An isolated verification database never holds institutional activations.
+    PERFORM competency.require(NOT EXISTS (SELECT 1 FROM defs.rubric_activation));
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER verification_environment_guard BEFORE INSERT OR UPDATE OR DELETE ON defs.verification_environment
+    FOR EACH ROW EXECUTE FUNCTION competency.guard_environment();
+
+CREATE FUNCTION competency.engineering_verification() RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT EXISTS (SELECT 1 FROM defs.verification_environment e
+        WHERE e.cluster_name = current_setting('cluster_name', true) AND e.database_name = current_database());
+$$;
+
 CREATE FUNCTION competency.guard_rubric_approval() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF (NEW.content->>'provenance' = 'synthetic')
-        IS DISTINCT FROM EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = NEW.tenant_id) THEN
+        IS DISTINCT FROM EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = NEW.tenant_id)
+       OR (NEW.content->>'provenance' = 'synthetic' AND NOT competency.engineering_verification()) THEN
         RAISE EXCEPTION 'Rubric provenance does not match the tenant' USING ERRCODE = '23P01';
     END IF;
     RETURN NEW;
@@ -732,6 +778,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
         WHERE (s.tenant_id, s.id, s.kind) = (app.current_tenant(), p_rubric, 'rubrics')
           AND (s.content->>'provenance' = 'synthetic')
               = EXISTS (SELECT 1 FROM defs.synthetic_tenant t WHERE t.tenant_id = s.tenant_id)
+          AND (s.content->>'provenance' <> 'synthetic' OR competency.engineering_verification())
     );
 $$;
 
@@ -739,7 +786,8 @@ $$;
 CREATE FUNCTION competency.rubric_provenance(p_tenant uuid, p_rubric uuid) RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT CASE
-        WHEN s.content->>'provenance' = 'synthetic' AND t.tenant_id IS NOT NULL THEN 'synthetic'
+        WHEN s.content->>'provenance' = 'synthetic' AND t.tenant_id IS NOT NULL
+            AND competency.engineering_verification() THEN 'synthetic'
         WHEN s.content->>'provenance' = 'institutional' AND t.tenant_id IS NULL AND a.rubric_id IS NOT NULL
             THEN 'institutional'
     END
@@ -758,7 +806,7 @@ CREATE POLICY synthetic_tenant_read ON defs.synthetic_tenant FOR SELECT TO qisha
     USING (tenant_id = app.current_tenant());
 CREATE POLICY rubric_activation_read ON defs.rubric_activation FOR SELECT TO qisha_f05_03_owner
     USING (tenant_id = app.current_tenant());
-REVOKE ALL ON defs.synthetic_tenant, defs.rubric_activation FROM PUBLIC;
+REVOKE ALL ON defs.synthetic_tenant, defs.rubric_activation, defs.verification_environment FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA competency FROM PUBLIC;
 REVOKE ALL ON FUNCTION defs.checked_definition_content(text, text),
     defs.batch2_links_current(defs.skill_version), app.m04_rubric_approvable(uuid) FROM PUBLIC;

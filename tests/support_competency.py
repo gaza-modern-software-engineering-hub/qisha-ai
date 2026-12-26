@@ -62,6 +62,35 @@ def fixture_b(skill=None, instrument=None):
     )
 
 
+def fixture_c(skill=None, instrument=None):
+    """Independently configured binary checklist, three assessors."""
+    levels = [_labelled("no") | {"code": 0}, _labelled("yes") | {"code": 1}]
+    return _document(
+        skill, instrument,
+        scales=[{"code": "yn", "type": "binary", "levels": levels}],
+        indicators=[_labelled(code, scale="yn", mandatory=True, evidence_required=True,
+                              **{"pass": {"one_of": ["1"]}}) for code in ("isolated", "verified")],
+        aggregate={"method": "none"},
+        assessors={"required": 3, "exclude_cohort_trainer": True},
+        agreement={"method": "per_scale", "binary": "exact"},
+        resolution={"method": "additional_assessor"},
+    )
+
+
+def fixture_offset(skill=None, instrument=None):
+    """Numeric scale that does not start at zero, unweighted."""
+    return _document(
+        skill, instrument,
+        scales=[{"code": "n15", "type": "numeric", "min": "1", "max": "5", "step": "0.5"}],
+        indicators=[_labelled(code, scale="n15", mandatory=False, evidence_required=True)
+                    for code in ("accuracy", "pace", "care")],
+        aggregate={"method": "unweighted", "indicators": ["accuracy", "pace", "care"], "threshold_percent": "62.5"},
+        assessors={"required": 1, "exclude_cohort_trainer": True},
+        agreement={"method": "single_rating"},
+        resolution={"method": "none"},
+    )
+
+
 def changed(document, change):
     result = deepcopy(document)
     change(result)
@@ -126,6 +155,11 @@ def valid_documents():
     }
 
 
+def _sole_trainer(document):
+    document.update(assessors={"required": 1, "exclude_cohort_trainer": False},
+                    agreement={"method": "single_rating"}, resolution={"method": "none"})
+
+
 def invalid_documents():
     a, b = fixture_a(), fixture_b()
     cases = {
@@ -134,6 +168,7 @@ def invalid_documents():
         "schema": (a, _set("schema", value="qisha.rubric/2")),
         "provenance": (a, _set("provenance", value="approved")),
         "no effective criterion": (b, _no_criterion),
+        "cohort trainer as sole assessor": (a, _sole_trainer),
         "zero threshold": (a, _set("aggregate", "threshold_percent", value="0")),
         "threshold above 100": (a, _set("aggregate", "threshold_percent", value="100.5")),
         "threshold number": (a, _set("aggregate", "threshold_percent", value=80)),
@@ -166,7 +201,7 @@ def invalid_documents():
         "no assessors": (a, _set("assessors", "required", value=0)),
         "six assessors": (a, _set("assessors", "required", value=6)),
         "boolean count": (a, _set("assessors", "required", value=True)),
-        "resolution for three": (changed(a, _three), _set("resolution", "method", value="additional_assessor")),
+        "resolution for one": (changed(a, _single), _set("resolution", "method", value="additional_assessor")),
         "tolerance for one": (changed(a, _single), _set("agreement", value={"method": "per_scale", "numeric": "1"})),
         "no plan for one": (changed(a, _single), _drop("agreement")),
     }

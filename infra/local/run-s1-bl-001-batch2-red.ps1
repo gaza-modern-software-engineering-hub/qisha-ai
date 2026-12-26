@@ -222,7 +222,7 @@ try {
     if ($Imports) { $schema += @('-f', 'infra/local/048_m14_retention_schedule.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/049_m05_import_diagnostics.sql', '-f', 'infra/local/054_m05_job_attempt_bound.sql',
         '-f', 'infra/local/055_m00_job_dispatch.sql') }
-    if ($Imports) { $schema += @('-f', 'infra/local/053_m10_competency.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/053_m10_competency.sql', '-f', 'infra/local/053_m10_competency_decisions.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',

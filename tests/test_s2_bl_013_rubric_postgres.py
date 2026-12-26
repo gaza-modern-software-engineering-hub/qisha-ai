@@ -44,6 +44,34 @@ class CompetencyEvaluatorTests(unittest.TestCase):
     def percents(self, outcome):
         return [Fraction(n) / Fraction(d) for n, d in (row["percent"].split("/") for row in outcome["assessors"])]
 
+    def test_offset_minimum_normalizes_exactly(self):
+        rubric = fixtures.fixture_offset()
+        ratings = lambda *values: [fixtures.rating("a1", zip(("accuracy", "pace", "care"), values))]
+        outcome = self.evaluate(rubric, ratings("3.5", "3.5", "3.5"))
+        self.assertEqual((outcome["state"], self.percents(outcome)), ("met", [Fraction(125, 2)]))
+        outcome = self.evaluate(rubric, ratings("3.5", "3.5", "3"))
+        self.assertEqual((outcome["state"], self.percents(outcome)), ("demonstrated_failure", [Fraction(175, 3)]))
+        self.assertEqual(self.evaluate(rubric, ratings("0.5", "3", "3"))["state"], "invalid_evidence")
+
+    def test_binary_three_assessors_and_the_four_findings(self):
+        rubric = fixtures.fixture_c()
+        rate = lambda name, a, b, **extra: fixtures.rating(name, {"isolated": a, "verified": b}, **extra)
+        three = [rate("a1", "1", "1"), rate("a2", "1", "1"), rate("a3", "1", "1")]
+        self.assertEqual(self.evaluate(rubric, three)["state"], "met")
+        self.assertEqual(self.evaluate(rubric, three[:2])["state"], "missing_evidence")
+        self.assertEqual(self.evaluate(rubric, three[:2] + [rate("a3", "1", "2")])["state"], "invalid_evidence")
+        failed = [rate(name, "0", "1") for name in ("a1", "a2", "a3")]
+        self.assertEqual(self.evaluate(rubric, failed)["state"], "demonstrated_failure")
+        split = three[:2] + [rate("a3", "0", "1")]
+        self.assertEqual(self.evaluate(rubric, split)["state"], "unresolved_disagreement")
+        outcome = self.evaluate(rubric, split + [rate("a4", "0", "1", additional=True)])
+        self.assertEqual(outcome["state"], "demonstrated_failure", outcome)
+        outcome = self.evaluate(rubric, split + [rate("a4", "1", "1", additional=True)])
+        self.assertEqual(outcome["state"], "met", outcome)
+        rubric["resolution"] = {"method": "none"}
+        self.assertEqual(self.evaluate(rubric, split + [rate("a4", "1", "1", additional=True)])["state"],
+                         "unresolved_disagreement")
+
     def test_fixture_a_weighted_scenarios(self):
         rubric = fixtures.fixture_a()
         outcome = self.evaluate(rubric, fixtures.code_ratings((4, 3, 3), (3, 3, 4)))
@@ -192,6 +220,7 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
         self.h = definitions.PostgresSkillDefinitionHTTPContracts()
         self.addCleanup(self.h.doCleanups)
         self.h.setUp()
+        self.close_environment()
         self.trainer = self.h.trainer
         self.reviewer = self.h.step_up(self.h.reviewer)
         self.me = self.h.sign_in("me")
@@ -250,7 +279,16 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
             cursor = sql.execute(statement, parameters)
             return cursor.fetchone() if cursor.description else None
 
+    def authorize_environment(self):
+        self.admin("""INSERT INTO defs.verification_environment (cluster_name, database_name, authority_reference)
+            SELECT current_setting('cluster_name'), current_database(), 'PR50-TEST'
+            ON CONFLICT DO NOTHING""")
+
+    def close_environment(self):
+        self.admin("TRUNCATE defs.verification_environment")
+
     def register_synthetic(self):
+        self.authorize_environment()
         self.admin("INSERT INTO defs.synthetic_tenant (tenant_id, registered_reference) VALUES (%s, 'PR50-TEST')",
                    (self.h.tenant_id,))
 
@@ -270,6 +308,42 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
             SELECT array_agg(event_type ORDER BY occurred_at), bool_and(resource_type = 'R07')
             FROM audit.audit_event WHERE tenant_id = %s AND resource_id = %s AND event_type LIKE 'definition.%%'
         """, (self.h.tenant_id, a)), (["definition.drafted", "definition.submitted", "definition.approved"], True))
+
+    def test_a_synthetic_tenant_alone_never_enables_a_synthetic_rubric(self):
+        sources = self.sources()
+        self.admin("INSERT INTO defs.synthetic_tenant (tenant_id, registered_reference) VALUES (%s, 'PR50-TEST')",
+                   (self.h.tenant_id,))
+        path, etag, identifier = self.draft("rubrics", "SYN-A", fixtures.fixture_a(*sources))
+        etag = self.submit(path, etag)[1]["etag"]
+        # Production configuration: no authorized verification environment.
+        self.assertEqual(self.approve(path, etag)[0], 409)
+        # A row naming another server authorizes nothing here.
+        self.admin("""INSERT INTO defs.verification_environment (cluster_name, database_name, authority_reference)
+            VALUES ('some-other-cluster', current_database(), 'PR50-TEST')""")
+        self.assertEqual(self.approve(path, etag)[0], 409)
+        self.authorize_environment()
+        self.assertEqual(self.approve(path, etag)[0], 200)
+        self.assertEqual(self.provenance(identifier), "synthetic")
+        self.close_environment()
+        self.assertIsNone(self.provenance(identifier))
+
+    def test_institutional_activation_is_refused_in_a_verification_environment(self):
+        sources = self.sources()
+        document = fixtures.fixture_a(*sources)
+        document["provenance"] = "institutional"
+        identifier = self.approved("rubrics", "INST-A", document)[0]
+        self.authorize_environment()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.admin("""INSERT INTO defs.rubric_activation (tenant_id, rubric_id, content_sha256,
+                    authority_reference) SELECT tenant_id, id, content_sha256, 'TEST-ONLY'
+                    FROM defs.skill_version WHERE id = %s""", (identifier,))
+
+    def test_binary_and_offset_scale_rubrics_are_approved(self):
+        self.register_synthetic()
+        first, second = self.sources("C"), self.sources("D")
+        a = self.approved("rubrics", "SYN-C", fixtures.fixture_c(*first))[0]
+        b = self.approved("rubrics", "SYN-D", fixtures.fixture_offset(*second))[0]
+        self.assertEqual((self.provenance(a), self.provenance(b)), ("synthetic", "synthetic"))
 
     def test_occurrence_is_drafted_by_me_and_approved_by_the_expert(self):
         self.register_synthetic()

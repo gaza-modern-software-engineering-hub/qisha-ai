@@ -95,7 +95,7 @@ def check_links(row, get):
     if row.kind == "instruments":
         return
     if row.kind in ("rubrics", "assessment-occurrences"):
-        require(row.scope[2] is None)
+        require(row.scope[1] is not None and row.scope[2] is None)
     instrument = approved("instrument_version_id", "instruments")
     if row.kind == "attempt-policies":
         return

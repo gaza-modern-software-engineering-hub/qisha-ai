@@ -110,7 +110,7 @@ def validate_rubric(content):
         require(method in ("weighted", "unweighted"))
         _object(aggregate, ("method", "indicators", "threshold_percent"))
         members = aggregate["indicators"]
-        require(type(members) is list and members and all(type(code) is str for code in members))
+        require(type(members) is list and 0 < len(members) <= 100 and all(type(code) is str for code in members))
         require(len(set(members)) == len(members) and set(members) <= indicators.keys())
         require(0 < _decimal(aggregate["threshold_percent"]) <= 100)
 
@@ -146,6 +146,7 @@ def validate_rubric(content):
     _object(assessors, ("required", "exclude_cohort_trainer"))
     count = assessors["required"]
     require(type(count) is int and 1 <= count <= 5 and type(assessors["exclude_cohort_trainer"]) is bool)
+    require(count > 1 or assessors["exclude_cohort_trainer"])
     agreement = content["agreement"]
     if count == 1:
         require(agreement == {"method": "single_rating"})
@@ -166,7 +167,7 @@ def validate_rubric(content):
                 require(rule == "exact")
     resolution = content["resolution"]
     require(resolution == {"method": "none"}
-            or (count == 2 and resolution == {"method": "additional_assessor"}))
+            or (count >= 2 and resolution == {"method": "additional_assessor"}))
 
 
 def validate_occurrence(content):

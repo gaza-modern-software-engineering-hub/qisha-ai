@@ -138,6 +138,11 @@ class DefinitionMountingTests(unittest.TestCase):
             self.assertEqual(status.split()[0], expected)
         self.assertEqual(self.calls, [])
 
+    def test_non_finite_numbers_never_reach_the_handler(self):
+        for body in (b'{"a": NaN}', b'{"a": Infinity}', b'{"a": -Infinity}'):
+            self.assertEqual(self.call("POST", "/api/v1/definitions/rubrics", body)[0].split()[0], "400")
+        self.assertEqual(self.calls, [])
+
     def test_preflight_allows_the_contracted_write_headers(self):
         _, headers, _ = self.call("OPTIONS", "/api/v1/definitions/rubrics", HTTP_ORIGIN=self.ORIGIN)
         for name in ("Idempotency-Key", "If-Match"):
