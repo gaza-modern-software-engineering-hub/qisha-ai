@@ -21,7 +21,7 @@ from .skill_definition import (
 )
 
 
-_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies)"
+_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies|rubrics|assessment-occurrences)"
           r"(?:/([^/]+)(?:/(submit|approve|reject|retire|new-version|versions))?)?")
 
 
@@ -127,6 +127,12 @@ class _MemoryDefinitionStore:
     @contextmanager
     def request(self, actor):
         yield
+
+    def rubric_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
+
+    def occurrence_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
 
     def rows(self, tenant, kind):
         return [s for s in self.skills.values() if s.tenant_id == tenant and s.kind == kind]
@@ -591,7 +597,7 @@ class _DefinitionsHandler:
         decision = method == "POST" and subpath in ("approve", "reject", "retire")
         # Skill D-06 preserves the D-03 visibility check under its shared legacy grant.
         decision_visibility = decision and (
-            kind in ("instruments", "attempt-policies")
+            kind in ("instruments", "attempt-policies", "assessment-occurrences")
             or (skill.scope[2] is not None and (kind != "skills" or subpath != "approve"))
         )
         visibility_operation = subpath if decision_visibility or not decision else "detail"
@@ -740,8 +746,12 @@ class _DefinitionsHandler:
                 except Rejected as error:
                     return self._deny(error.code, actor, now, action, headers, request_id,
                                       skill=skill, errors=error.errors)
-                if (subpath == "approve" and skill.kind == "targets"
-                        and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind))):
+                if subpath == "approve" and (
+                        (skill.kind in ("targets", "rubrics")
+                         and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind)))
+                        or (skill.kind == "rubrics" and not self._store.rubric_approvable(skill))
+                        or (skill.kind == "assessment-occurrences"
+                            and not self._store.occurrence_approvable(skill))):
                     return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,

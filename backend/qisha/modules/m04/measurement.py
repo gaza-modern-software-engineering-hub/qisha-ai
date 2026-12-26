@@ -4,6 +4,7 @@ from decimal import Decimal
 from json import loads
 from re import fullmatch
 
+from .rubric import validate_occurrence, validate_rubric
 from .skill_definition import Rejected, canonical, fingerprint, identifier, token
 
 
@@ -50,12 +51,16 @@ def validate(kind, content):
     elif kind == "attempt-policies":
         require(keys == {"instrument_version_id", "selection_rule"})
         require(content["selection_rule"] == "first_valid")
+    elif kind == "rubrics":
+        validate_rubric(content)
+    elif kind == "assessment-occurrences":
+        validate_occurrence(content)
     else:
         require(False)
     for key in keys:
         if key.endswith("_id"):
             require(identifier(content[key]))
-    if "items" in keys:
+    if "items" in keys and kind not in ("rubrics", "assessment-occurrences"):
         items = content["items"]
         require(type(items) is list and 1 <= len(items) <= 500)
         seen = set()
@@ -89,8 +94,19 @@ def check_links(row, get):
 
     if row.kind == "instruments":
         return
+    if row.kind in ("rubrics", "assessment-occurrences"):
+        require(row.scope[1] is not None and row.scope[2] is None)
     instrument = approved("instrument_version_id", "instruments")
     if row.kind == "attempt-policies":
+        return
+    if row.kind == "assessment-occurrences":
+        rubric = approved("rubric_version_id", "rubrics")
+        require(rubric["instrument_version_id"] == content["instrument_version_id"])
+        return
+    if row.kind == "rubrics":
+        approved("skill_version_id", "skills")
+        require(instrument["measurement_type"] == "observed_performance")
+        require(row.code.startswith("SYN-") == (content["provenance"] == "synthetic"))
         return
     approved("skill_version_id", "skills")
     require(instrument["measurement_type"] in ("knowledge", "observed_performance"))
@@ -104,14 +120,18 @@ def check_links(row, get):
 
 
 def overlaps(row, rows):
-    if row.kind != "targets":
+    if row.kind not in ("targets", "rubrics"):
         return False
     target = loads(row.content)
     for other in rows:
         if other.status != "approved" or other.scope != row.scope or other.id == row.id:
             continue
         previous = loads(other.content)
-        if (previous["skill_version_id"] == target["skill_version_id"]
+        if row.kind == "rubrics":
+            # One approved rubric per evidence pair and scope.
+            if all(previous[k] == target[k] for k in ("skill_version_id", "instrument_version_id")):
+                return True
+        elif (previous["skill_version_id"] == target["skill_version_id"]
                 and previous["valid_from"] < target["valid_until"]
                 and target["valid_from"] < previous["valid_until"]):
             return True

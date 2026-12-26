@@ -27,7 +27,31 @@
     {"identifier": "int001_private.lock_session", "owner": "m01", "kind": "function", "implements": "core.session", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Checks and locks the session proof."},
     {"identifier": "core.session_role_binding", "owner": "m01", "kind": "table", "implements": "core.session", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Role assignments that a session holds."},
     {"identifier": "app.lock_int001_session", "owner": "m01", "kind": "function", "implements": "core.session", "migration": "infra/local/007_qisha_int001_authority.sql", "note": "Checks and locks the session proof."},
-    {"identifier": "int001_private.session_scope", "owner": "m02", "kind": "function", "implements": "gov.role_assignment", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Checks the scope of a session."}
+    {"identifier": "int001_private.session_scope", "owner": "m02", "kind": "function", "implements": "gov.role_assignment", "migration": "infra/local/009_qisha_int001_session_commands.sql", "note": "Checks the scope of a session."},
+    {"identifier": "competency", "owner": "m10", "kind": "schema", "implements": "passport.competency_decision", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.synthetic_tenant", "owner": "m04", "kind": "table", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.rubric_activation", "owner": "m04", "kind": "table", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.verification_environment", "owner": "m04", "kind": "table", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "app.int001_csrf_valid", "owner": "m01", "kind": "function", "implements": "core.session", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "app.int001_current_grant", "owner": "m02", "kind": "function", "implements": "gov.scoped_grant", "migration": "infra/local/053_m10_competency_decisions.sql"},
+    {"identifier": "app.int001_staff_assignments", "owner": "m03", "kind": "function", "implements": "core.staff_assignment", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "app.m04_rubric_approvable", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "app.m10_decide", "owner": "m10", "kind": "function", "implements": "passport.competency_decision", "migration": "infra/local/053_m10_competency_decisions.sql"},
+    {"identifier": "app.m10_read_decision", "owner": "m10", "kind": "function", "implements": "passport.competency_decision", "migration": "infra/local/053_m10_competency_decisions.sql"},
+    {"identifier": "app.m10_read_scores", "owner": "m10", "kind": "function", "implements": "passport.competency_decision", "migration": "infra/local/053_m10_competency_decisions.sql"},
+    {"identifier": "app.m10_record_score", "owner": "m10", "kind": "function", "implements": "passport.competency_decision", "migration": "infra/local/053_m10_competency_decisions.sql"},
+    {"identifier": "app.require_skill_definition_approval", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "audit.append_skill_transition", "owner": "m12", "kind": "function", "implements": "audit.audit_event", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.batch2_links_current", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.batch2_links_current_before_053", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.checked_definition_content", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.checked_definition_content_before_053", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.definition_reason_code", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.require_skill_authority", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "defs.review_purpose", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "int001_private.definition_review_matches", "owner": "m02", "kind": "function", "implements": "gov.scoped_grant", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "int001_private.definition_review_ref", "owner": "m02", "kind": "function", "implements": "gov.scoped_grant", "migration": "infra/local/053_m10_competency.sql"},
+    {"identifier": "app.m04_occurrence_approvable", "owner": "m04", "kind": "function", "implements": "defs.skill_version", "migration": "infra/local/053_m10_competency_decisions.sql"}
   ],
   "cross_module_sql_exceptions": [
     {
@@ -64,6 +88,73 @@
         {"identifier": "measure.result_status_event", "owner": "m06", "access": "read"},
         {"identifier": "measure.aggregate_read_context", "owner": "m06", "access": "read and write within the transaction"},
         {"identifier": "audit.audit_event", "owner": "m12", "access": "append denial"}
+      ]
+    },
+    {
+      "consumer": "m10",
+      "migration": "infra/local/053_m10_competency.sql",
+      "reason": "Rubric and occurrence definitions, their gates and the evaluator extend the M04 definition lifecycle; no owner port exists for these checks.",
+      "status": "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION",
+      "decision": "QISHA-ENG-CROSS-MODULE-SQL-002",
+      "objects": [
+        {"identifier": "app.current_tenant", "owner": "m01", "access": "call"},
+        {"identifier": "app.int001_csrf_valid", "owner": "m01", "access": "call"},
+        {"identifier": "app.int001_staff_assignments", "owner": "m03", "access": "call"},
+        {"identifier": "app.lock_int001_session", "owner": "m01", "access": "call"},
+        {"identifier": "app.m04_rubric_approvable", "owner": "m04", "access": "define or alter"},
+        {"identifier": "app.require_skill_definition_approval", "owner": "m04", "access": "define or alter"},
+        {"identifier": "audit.append_skill_transition", "owner": "m12", "access": "define or alter"},
+        {"identifier": "audit.audit_event", "owner": "m12", "access": "read, append"},
+        {"identifier": "core.tenant", "owner": "m01", "access": "foreign key"},
+        {"identifier": "defs.batch2_links_current", "owner": "m04", "access": "define or alter"},
+        {"identifier": "defs.batch2_links_current_before_053", "owner": "m04", "access": "call"},
+        {"identifier": "defs.checked_definition_content", "owner": "m04", "access": "define or alter"},
+        {"identifier": "defs.checked_definition_content_before_053", "owner": "m04", "access": "call"},
+        {"identifier": "defs.definition_approval", "owner": "m04", "access": "define or alter, read"},
+        {"identifier": "defs.definition_reason_code", "owner": "m04", "access": "define or alter, read, append"},
+        {"identifier": "defs.require_skill_authority", "owner": "m04", "access": "define or alter"},
+        {"identifier": "defs.review_purpose", "owner": "m04", "access": "call"},
+        {"identifier": "defs.rubric_activation", "owner": "m04", "access": "define or alter, trigger or read policy, read"},
+        {"identifier": "defs.skill_version", "owner": "m04", "access": "define or alter, trigger or read policy, foreign key, read"},
+        {"identifier": "defs.synthetic_tenant", "owner": "m04", "access": "define or alter, trigger or read policy, read"},
+        {"identifier": "defs.verification_environment", "owner": "m04", "access": "define or alter, trigger or read policy, read"},
+        {"identifier": "int001_private.definition_review_matches", "owner": "m02", "access": "call"},
+        {"identifier": "int001_private.definition_review_ref", "owner": "m02", "access": "call"},
+        {"identifier": "int001_private.session_scope", "owner": "m02", "access": "call"}
+      ]
+    },
+    {
+      "consumer": "m10",
+      "migration": "infra/local/053_m10_competency_decisions.sql",
+      "reason": "Scores, the reviewed decision and their reads check roster, duty, grant, definition and session records in one transaction. Definer functions are the only entry.",
+      "status": "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION",
+      "decision": "QISHA-ENG-CROSS-MODULE-SQL-002",
+      "objects": [
+        {"identifier": "app.m04_occurrence_approvable", "owner": "m04", "access": "define or alter"},
+        {"identifier": "app.current_tenant", "owner": "m01", "access": "call"},
+        {"identifier": "app.int001_current_grant", "owner": "m02", "access": "call"},
+        {"identifier": "audit.audit_event", "owner": "m12", "access": "append"},
+        {"identifier": "core.roster_membership", "owner": "m03", "access": "define or alter, trigger or read policy, foreign key, read"},
+        {"identifier": "core.roster_version", "owner": "m03", "access": "trigger or read policy, foreign key, read"},
+        {"identifier": "core.staff_assignment", "owner": "m03", "access": "read"},
+        {"identifier": "core.trainee_in_program", "owner": "m03", "access": "foreign key"},
+        {"identifier": "core.user_account", "owner": "m01", "access": "foreign key"},
+        {"identifier": "defs.rubric_activation", "owner": "m04", "access": "trigger or read policy"},
+        {"identifier": "defs.skill_version", "owner": "m04", "access": "define or alter, trigger or read policy, foreign key, read"},
+        {"identifier": "defs.synthetic_tenant", "owner": "m04", "access": "trigger or read policy, read"},
+        {"identifier": "defs.verification_environment", "owner": "m04", "access": "trigger or read policy"},
+        {"identifier": "int001_private.lock_session", "owner": "m01", "access": "call"},
+        {"identifier": "int001_private.session_scope", "owner": "m02", "access": "call"}
+      ]
+    },
+    {
+      "consumer": "m10",
+      "migration": "infra/local/059_m10_passport_competency.sql",
+      "reason": "Passport row 6 shows M10 decisions; synthetic visibility reads the M04 tenant classification.",
+      "status": "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION",
+      "decision": "QISHA-ENG-CROSS-MODULE-SQL-002",
+      "objects": [
+        {"identifier": "defs.synthetic_tenant", "owner": "m04", "access": "read"}
       ]
     }
   ],

@@ -64,7 +64,7 @@ class SkillDefinitionAccess:
 
     @staticmethod
     def resource_type(kind):
-        return "R08" if kind in ("instruments", "attempt-policies") else "R07"
+        return "R08" if kind in ("instruments", "attempt-policies", "assessment-occurrences") else "R07"
 
     @staticmethod
     def _resource(actor, scope, definition_id, state, drafter, kind):
@@ -82,7 +82,8 @@ class SkillDefinitionAccess:
             return "not_found" if action == policy.Action.READ else "forbidden"
         action = policy.Action(action)
         if action in (policy.Action.CREATE, policy.Action.UPDATE):
-            author = policy.Role.ME_OFFICER if kind == "attempt-policies" else policy.Role.TRAINER
+            author = (policy.Role.ME_OFFICER if kind in ("attempt-policies", "assessment-occurrences")
+                      else policy.Role.TRAINER)
             if actor.active_role is not author:
                 return "forbidden"
         if action is policy.Action.APPROVE and not drafter:

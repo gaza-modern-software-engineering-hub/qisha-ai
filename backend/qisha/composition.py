@@ -101,6 +101,60 @@ def create_postgres_definitions_profile(*, application_dsn, open_application, se
         open_application=open_application, session_policy=session_policy,
         staff_reader=create_postgres_staff_reader, **options)
 
+_DEFINITIONS = "/api/v1/definitions/"
+_MAX_DEFINITION_BODY = 192 * 1024  # 128 KiB of content plus its envelope
+_DEFINITION_TITLES = {400: "Invalid request", 413: "Request too large"}
+
+
+_COMPETENCY = re.compile(r"/api/v1/(assessor-scores|competency-decisions(/[^/]+)?)")
+
+
+def create_postgres_competency_app(**bindings):
+    from qisha.modules.m10.ports import create_competency_app
+    return create_competency_app(**bindings)
+
+
+def _finite_only(_):
+    raise ValueError("non_finite_number")
+
+
+def create_definitions_app(handler):
+    """WSGI transport for the M04 definition handler, which owns authority and audit."""
+    def app(env, start_response):
+        def send(status, headers, payload):
+            body = json.dumps(payload).encode("utf-8")
+            start_response(f"{status} {HTTPStatus(status).phrase}",
+                           [*headers.items(), ("Content-Length", str(len(body)))])
+            return [body]
+
+        def refuse(status):
+            return send(status, {"Content-Type": "application/problem+json", "Cache-Control": "no-store"},
+                        {"type": "about:blank", "status": status, "code": "bad_request",
+                         "title": _DEFINITION_TITLES[status], "request_id": env.get("qisha.request_id", "")})
+
+        try:
+            length = int(env.get("CONTENT_LENGTH") or 0)
+            if length < 0:
+                return refuse(400)
+            if length > _MAX_DEFINITION_BODY:
+                return refuse(413)
+            raw = env["wsgi.input"].read(length) if length else b""
+            body = json.loads(raw, parse_constant=_finite_only) if raw else None
+            if len(raw) != length or (raw and not isinstance(body, dict)):
+                return refuse(400)
+        except (ValueError, RecursionError):
+            return refuse(400)
+        headers = {key[5:].replace("_", "-").title(): value
+                   for key, value in env.items() if key.startswith("HTTP_")}
+        if env.get("CONTENT_TYPE"):
+            headers["Content-Type"] = env["CONTENT_TYPE"]
+        query = env.get("QUERY_STRING", "")
+        path = env.get("PATH_INFO", "") + ("?" + query if query else "")
+        return send(*handler(env["REQUEST_METHOD"], path, headers, body))
+
+    return app
+
+
 _MESSAGES = {
     "unauthenticated": ("Authentication required", "المصادقة مطلوبة"),
     "csrf_rejected": ("CSRF validation failed", "فشل التحقق من CSRF"),
@@ -167,7 +221,7 @@ def _valid_factor(data):
 
 
 def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, locale_app=None, retention_app=None,
-               reports_app=None, passport_app=None, exports_app=None,
+               reports_app=None, passport_app=None, exports_app=None, definitions_app=None, competency_app=None,
                allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
@@ -214,6 +268,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
             allowed = "Content-Type, X-CSRF-Token"
             if path == "/api/v1/reports":
                 allowed += ", Idempotency-Key"
+            elif definitions_app is not None and path.startswith(_DEFINITIONS):
+                allowed += ", Idempotency-Key, If-Match"
+            elif competency_app is not None and _COMPETENCY.fullmatch(path):
+                allowed += ", Idempotency-Key"
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
                                        ("Access-Control-Allow-Headers", allowed)])
         if route is None:
@@ -226,6 +284,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 mounted = exports_app
             elif reports:
                 mounted = reports_app
+            elif path.startswith(_DEFINITIONS):
+                mounted = definitions_app
+            elif _COMPETENCY.fullmatch(path):
+                mounted = competency_app
             elif path in ("/api/v1/i18n/catalog", "/api/v1/me/preferences"):
                 mounted = locale_app
             elif path == "/api/v1/me/passport":
@@ -239,6 +301,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                         extra.append(("Access-Control-Expose-Headers", "Content-Disposition"))
                     elif reports:
                         extra.append(("Access-Control-Expose-Headers", "Idempotent-Replayed"))
+                    elif path.startswith(_DEFINITIONS):
+                        extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
+                    elif _COMPETENCY.fullmatch(path):
+                        extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
                 return mounted(
                     env, lambda status, headers: start_response(status, [*headers, *extra]))
             if retention_app is not None and path == "/api/v1/retention-schedules":
