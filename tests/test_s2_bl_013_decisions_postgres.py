@@ -11,6 +11,7 @@ import unittest
 from uuid import uuid4
 
 import support_competency as fixtures
+from qisha.modules.m15.catalogue import message_catalogue
 import test_s2_bl_013_rubric_postgres as rubric_tests
 
 POSTGRES = os.environ.get("QISHA_BL025_POSTGRES") == "1"
@@ -204,7 +205,8 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         self.both_meet()
         status, headers, body = self.evidence()
         self.assertEqual(status, 200, body)
-        self.assertTrue(body["synthetic"])
+        self.assertTrue(body["meta"]["synthetic"])
+        self.assertEqual(body["page"], {"next_cursor": None, "has_more": False})
         self.assertIn("etag", headers)
         self.assertEqual({row["assessor"] for row in body["data"]}, {1, 2})
         self.assertEqual([(row["occurrence_id"], row["result"], row["current"]) for row in body["assessments"]],
@@ -213,7 +215,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         request = self.decision_body()
         status, headers, decision = self.call("POST", DECISIONS, self.reviewer, request, key=key)
         self.assertEqual(status, 201, decision)
-        self.assertEqual((decision["decision"], decision["synthetic"], decision["needs_re_review"],
+        self.assertEqual((decision["decision"], decision["meta"]["synthetic"], decision["needs_re_review"],
                           decision["decided_by_role"]), ("reviewed_met", True, False, "ExpertApprover"))
         status, headers, replay = self.call("POST", DECISIONS, self.reviewer, request, key=key)
         self.assertEqual((status, replay["id"], headers.get("idempotent-replayed")), (201, decision["id"], "true"))
@@ -221,7 +223,9 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
                                     key=key)
         self.assertEqual((status, body["code"]), (409, "idempotency_key_reused"))
         status, headers, read = self.call("GET", DECISIONS + "/" + decision["id"], self.reviewer)
-        self.assertEqual((status, read["synthetic"]), (200, True), read)
+        self.assertEqual((status, read["meta"]["synthetic"]), (200, True), read)
+        self.assertNotIn("synthetic", read)
+        self.assertEqual(set(read["meta"]), {"privacy_level", "synthetic", "request_id"})
         self.assertIn("etag", headers)
         self.assertEqual(self.call("GET", DECISIONS + "/" + decision["id"], self.me)[0], 403)
         self.grant(self.h.identities["me"], "individual_quality", "QUALITY_ASSURANCE")
@@ -279,12 +283,12 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         self.assertEqual(self.count("competency.assessor_score"), 1)
 
     def test_one_partial_submission_does_not_hold_a_slot(self):
-        self.assertEqual(self.score(self.first, "correctness", "1")[0], 201)
         fourth = self.person("assessor-4", Role.TRAINER, "assessor")
+        self.assertEqual(self.score(self.first, "quality", "4")[0], 201)
+        self.assertEqual(self.score(self.first, "correctness", "4")[0], 201)
         self.both_meet_with(self.second, fourth)
         # Both slots are complete, so the first assessor can no longer complete a set.
-        self.assertEqual(self.score(self.first, "problem_solving", "1")[0], 201)
-        self.assertEqual(self.score(self.first, "quality", "1")[0], 409)
+        self.assertEqual(self.score(self.first, "problem_solving", "1")[0], 409)
         status, _, body = self.evidence()
         self.assertEqual(len(body["data"]), 8, body)
         self.assertEqual(sum(row["current"] for row in body["data"]), 6)
@@ -350,13 +354,130 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         rows = self.admin("""SELECT count(*), count(*) FILTER (WHERE p.qual = '(tenant_id = app.current_tenant())'
                 AND p.with_check = p.qual)
             FROM pg_tables t LEFT JOIN pg_policies p ON (p.schemaname, p.tablename) = (t.schemaname, t.tablename)
-            WHERE t.schemaname = 'competency' AND t.tablename <> 'read_context'""")
+            WHERE t.schemaname = 'competency' AND t.tablename <> 'reason_code'""")
         self.assertEqual(rows[0], rows[1], rows)
         # Without a tenant binding the owning role itself sees nothing.
         with self.h.fixture.connect() as sql:
             sql.execute("SET ROLE qisha_f05_03_owner")
             for table in ("assessor_score", "assessor_slot", "decision", "person_binding", "occurrence_order"):
                 self.assertEqual(sql.execute(f"SELECT count(*) FROM competency.{table}").fetchone()[0], 0, table)
+
+    def refusal(self, response):
+        status, _, body = response
+        return status, body.get("code")
+
+    def audited(self):
+        return self.admin("""SELECT reason_code, resource_id, versions FROM audit.audit_event
+            WHERE tenant_id = %s AND outcome = 'denied' AND resource_type = 'R20'
+            ORDER BY occurred_at DESC LIMIT 1""", (self.h.tenant_id,))
+
+    def test_anything_recorded_in_a_later_occurrence_blocks_the_earlier_set(self):
+        self.both_meet()
+        ids = self.current_ids()
+        later = self.new_occurrence("OCC-2", "2026-12-10T08:00:00Z")
+        self.assertEqual(self.score(self.third, "quality", "4", occurrence=later)[0], 201)
+        self.assertEqual(self.decide(ids=ids)[0], 409)
+        self.assertEqual(self.audited(), ("missing_evidence", self.trainee, ["synthetic"]))
+        self.assertEqual([row for row in self.evidence()[2]["data"] if row["current"]], [])
+
+    def test_a_recorded_mandatory_failure_outside_a_slot_blocks_approval(self):
+        self.both_meet()
+        fourth = self.person("assessor-4", Role.TRAINER, "assessor")
+        self.assertEqual(self.score(fourth, "correctness", "1")[0], 201)
+        ids = self.current_ids()
+        self.assertEqual(self.decide(ids=ids)[0], 409)
+        self.assertEqual(self.audited()[0], "demonstrated_failure")
+        self.assertEqual(self.decide(ids=ids, decision="reviewed_not_met", code="competency_judgement_not_met")[0],
+                         201)
+
+    def test_a_retired_occurrence_supports_no_decision(self):
+        self.both_meet()
+        ids = self.current_ids()
+        path = BASE + "assessment-occurrences/" + self.occurrence
+        current = self.request("GET", path, self.me)[1]["etag"]
+        status, _, body = self.request("POST", path + "/retire", self.reviewer, etag=current,
+                                       body={"reason": {"code": "definition_no_longer_in_use"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.decide(ids=ids)[0], 409)
+
+    def test_an_unbound_trainer_or_assessor_account_closes_separation_of_duties(self):
+        self.both_meet()
+        ids = self.current_ids()
+        ghost = str(uuid4())
+        self.admin("INSERT INTO core.user_account VALUES (%s, %s, 1, true)", (self.h.tenant_id, ghost))
+        self.duty(Identity(self.h.tenant_id, ghost, Role.TRAINER, 1), "trainer")
+        self.assertEqual(self.refusal(self.decide(ids=ids)), (403, "forbidden"))
+        self.assertEqual(self.refusal(self.score(self.third, "correctness", "4")), (403, "forbidden"))
+        self.assertEqual(self.evidence()[0], 403)
+
+    def test_an_occurrence_cannot_designate_an_unbound_or_unassigned_person(self):
+        stranger = str(uuid4())
+        self.admin("INSERT INTO core.user_account VALUES (%s, %s, 1, true)", (self.h.tenant_id, stranger))
+        for number, designee in enumerate((stranger, self.h.identities["me"].user_id)):
+            content = {"instrument_version_id": self.instrument, "rubric_version_id": self.rubric,
+                       "occasion": "bad", "opens_at": "2026-12-01T08:00:00Z", "closes_at": "2030-12-01T08:00:00Z",
+                       "additional_assessor_id": designee}
+            path, etag, _ = self.draft("assessment-occurrences", f"BAD-{number}", content, self.me)
+            etag = self.submit(path, etag, self.me)[1]["etag"]
+            self.assertEqual(self.approve(path, etag)[0], 409)
+
+    def test_a_designee_without_a_binding_never_breaks_scoring(self):
+        with self.h.fixture.connect() as sql:
+            sql.execute("SET session_replication_role = replica")
+            sql.execute("""UPDATE defs.skill_version SET content_canonical = changed.text,
+                    content = changed.text::jsonb,
+                    content_sha256 = encode(sha256(convert_to(changed.text, 'UTF8')), 'hex')
+                FROM (SELECT jsonb_set(content, '{additional_assessor_id}', to_jsonb(%s::text))::text AS text
+                    FROM defs.skill_version WHERE id = %s) changed
+                WHERE id = %s""", (str(uuid4()), self.occurrence, self.occurrence))
+        self.both_meet()
+        fourth = self.person("assessor-4", Role.TRAINER, "assessor")
+        self.assertEqual([self.score(fourth, code, "3")[0] for code in CODES], [201, 201, 409])
+
+    def test_the_expert_reads_a_decision_only_under_a_review_grant(self):
+        self.both_meet()
+        status, _, decision = self.decide()
+        self.assertEqual(status, 201, decision)
+        other = self.person("expert-2", Role.EXPERT_APPROVER, "reviewer")
+        self.assertEqual(self.call("GET", DECISIONS + "/" + decision["id"], other)[0], 403)
+        self.assertEqual(self.audited()[1], decision["id"])
+        self.grant(self.h.identities["expert-2"], "approval_review", "REVIEW_DECISION")
+        self.assertEqual(self.call("GET", DECISIONS + "/" + decision["id"], other)[0], 200)
+
+    def test_reason_codes_come_from_the_bilingual_catalogue(self):
+        with self.h.fixture.connect() as sql:
+            rows = sql.execute("""SELECT status, code, label_en, label_ar, decision_reference, catalogue_id
+                FROM competency.reason_code WHERE active ORDER BY status, code""").fetchall()
+        self.assertEqual([row[:2] for row in rows], [
+            ("reviewed_met", "competency_review_completed"), ("reviewed_not_met", "competency_judgement_not_met"),
+            ("reviewed_not_met", "competency_review_completed")])
+        for _, code, english, arabic, reference, catalogue in rows:
+            self.assertEqual((catalogue, reference), ("m15.competency_decision", "PR50-controlled-amendment-A10"))
+            self.assertEqual(message_catalogue("en")["status_dictionary"][code], english)
+            self.assertEqual(message_catalogue("ar")["status_dictionary"][code], arabic)
+
+    def test_score_responses_and_query_limits_follow_the_contract(self):
+        status, _, body = self.score(self.first, "correctness", "4")
+        self.assertEqual((status, body["meta"]["synthetic"], body["meta"]["privacy_level"]), (201, True, "L2"))
+        self.assertNotIn("synthetic", body)
+        self.assertEqual(self.refusal(self.call("GET", SCORES, self.reviewer, query="a=1&b=2&c=3&d=4&e=5")),
+                         (400, "malformed_request"))
+
+    def test_a_score_cannot_name_another_member_of_the_roster(self):
+        self.assertEqual(self.score(self.first, "correctness", "4")[0], 201)
+        other, membership = str(uuid4()), str(uuid4())
+        with self.h.fixture.connect() as sql:
+            sql.execute("SET session_replication_role = replica")
+            program, roster = sql.execute("SELECT program_id, roster_id FROM competency.assessor_score").fetchone()
+            sql.execute("INSERT INTO core.trainee_in_program (tenant_id, program_id, id, pseudo_id) "
+                        "VALUES (%s, %s, %s, 'L2-PSEUDO-OTHER')", (self.h.tenant_id, program, other))
+            sql.execute("INSERT INTO core.roster_membership VALUES (%s, %s, %s, %s, %s, true)",
+                        (self.h.tenant_id, program, roster, membership, other))
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            self.admin("""INSERT INTO competency.assessor_score SELECT tenant_id, %s, program_id, cohort_id,
+                    roster_id, %s, trainee_id, rubric_id, rubric_sha256, skill_id, instrument_id, occurrence_id,
+                    'quality', value, assessor_id, person_id, synthetic, recorded_at
+                FROM competency.assessor_score LIMIT 1""", (uuid4(), membership))
 
     def both_meet_with(self, one, two):
         self.rate(one, (4, 3, 3))
@@ -507,7 +628,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
                 SELECT tenant_id, decision_id, %s, trainee_id, rubric_id, occurrence_id, membership_id, synthetic
                 FROM competency.decision_score LIMIT 1""", (uuid4(),))
         self.assertEqual(self.admin("""SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'competency' AND c.relkind = 'r' AND c.relname <> 'read_context'
+            WHERE n.nspname = 'competency' AND c.relkind = 'r'
               AND NOT (c.relrowsecurity AND c.relforcerowsecurity)""")[0], 0)
         self.assertFalse(self.admin("SELECT has_table_privilege('qisha_app', 'competency.decision', 'SELECT')")[0])
 
@@ -526,6 +647,46 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
                        (self.h.tenant_id, uuid4(), self.h.program_id, self.h.identities["trainer"].user_id))
 
 
+UNDO_053 = """
+    SET LOCAL session_replication_role = replica;
+    DROP FUNCTION app.m10_record_score(text, text, text, jsonb), app.m10_read_scores(text, uuid, uuid),
+        app.m10_decide(text, text, text, jsonb), app.m10_read_decision(text, uuid),
+        app.m04_rubric_approvable(uuid);
+    DELETE FROM defs.definition_reason_code WHERE catalogue_version = '1.2.0';
+    SET LOCAL session_replication_role = origin;
+    DROP SCHEMA competency CASCADE;
+    DROP TABLE defs.synthetic_tenant, defs.rubric_activation, defs.verification_environment CASCADE;
+    ALTER TABLE core.roster_membership DROP CONSTRAINT competency_member_trainee;
+    ALTER TABLE defs.skill_version DROP CONSTRAINT competency_scope_check,
+        DROP CONSTRAINT competency_cohort_check, DROP CONSTRAINT approved_rubric_scope;
+    DROP FUNCTION defs.checked_definition_content(text, text), defs.batch2_links_current(defs.skill_version);
+    ALTER FUNCTION defs.checked_definition_content_before_053(text, text) RENAME TO checked_definition_content;
+    ALTER FUNCTION defs.batch2_links_current_before_053(defs.skill_version) RENAME TO batch2_links_current;
+"""
+
+
+@unittest.skipUnless(POSTGRES, "requires the guarded disposable PostgreSQL profile")
+class UpgradeFromMainTests(unittest.TestCase):
+    Lifecycle = rubric_tests.RubricLifecyclePostgresTests
+    admin, request = Lifecycle.admin, Lifecycle.request
+    draft, submit, approve, approved = Lifecycle.draft, Lifecycle.submit, Lifecycle.approve, Lifecycle.approved
+    sources, register_synthetic = Lifecycle.sources, Lifecycle.register_synthetic
+    authorize_environment, close_environment = Lifecycle.authorize_environment, Lifecycle.close_environment
+    setUpClass, setUp = Lifecycle.__dict__["setUpClass"], Lifecycle.setUp
+
+    def test_both_migrations_apply_over_populated_definitions(self):
+        sources = self.sources()
+        local = Path(__file__).resolve().parents[1] / "infra" / "local"
+        with self.h.fixture.connect() as sql:
+            sql.execute(UNDO_053)
+            for name in ("053_m10_competency.sql", "053_m10_competency_decisions.sql"):
+                sql.execute((local / name).read_text(encoding="utf-8"))
+        self.register_synthetic()
+        identifier = self.approved("rubrics", "SYN-A", fixtures.fixture_a(*sources))[0]
+        self.assertEqual(self.admin("SELECT competency.rubric_provenance(%s, %s)",
+                                    (self.h.tenant_id, identifier))[0], "synthetic")
+
+
 @unittest.skipUnless(POSTGRES, "requires the guarded disposable PostgreSQL profile")
 class EvaluatorPinTests(unittest.TestCase):
     def test_evaluator_bodies_are_pinned(self):
@@ -533,7 +694,8 @@ class EvaluatorPinTests(unittest.TestCase):
             found = {name: hashlib.sha256(body.replace("\r", "").encode()).hexdigest()[:16]
                      for name, body in sql.execute("""SELECT p.proname, p.prosrc FROM pg_proc p
                          JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'competency'
-                         AND p.proname IN ('evaluate_v1', 'assessor_result', 'outcome', 'permitted')""")}
+                         AND p.proname IN ('evaluate_v1', 'assessor_result', 'outcome', 'permitted', 'require',
+                             'has_keys', 'decimal_value', 'check_text', 'check_rubric')""")}
         self.assertEqual(found, PINNED)
 
 

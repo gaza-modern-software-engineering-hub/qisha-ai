@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -74,6 +75,34 @@ class ModuleMapTests(unittest.TestCase):
         self.assertEqual(len(all_ids), len(set(all_ids)))
         self.assertIn("core.job", modules["m00"]["owned_logical_records"])
         self.assertIn("core.staff_assignment", modules["m03"]["owned_logical_records"])
+
+    def test_competency_sql_declares_its_storage_and_every_cross_module_object(self):
+        name = "infra/local/053_m10_competency.sql"
+        modules = self.map["modules"]
+        records = {record: module for module, info in modules.items() for record in info["owned_logical_records"]}
+        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
+        for identifier, entry in storage.items():
+            self.assertNotIn(identifier, records)
+            self.assertEqual(entry["owner"], records[entry["implements"]], identifier)
+        known = records | {identifier: entry["owner"] for identifier, entry in storage.items()}
+        schemas = "app|audit|competency|core|defs|gov|int001_private"
+        root = Path(__file__).resolve().parents[1]
+        for name, consumer in (("infra/local/053_m10_competency.sql", "m10"),
+                               ("infra/local/053_m10_competency_decisions.sql", "m10")):
+            sql = (root / name).read_text(encoding="utf-8")
+            sql = re.sub(r"'[^'\n]*'", "''", re.sub(r"--[^\n]*", "", sql))
+            used = {".".join(found) for found in re.findall(
+                r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', sql)}
+            own = {item for item in used if item.startswith("competency.") or known.get(item) == consumer}
+            exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
+                          if (entry["consumer"], entry["migration"]) == (consumer, name)]
+            self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-002")
+            listed = {entry["identifier"]: entry for entry in exception["objects"]}
+            self.assertEqual(set(listed), used - own, name)
+            for identifier, entry in listed.items():
+                self.assertEqual(entry["owner"], known.get(identifier), identifier)
+                self.assertTrue(entry["access"])
+        self.assertEqual(storage["competency"]["owner"], "m10")
 
     def test_public_interface_policy_matches_checker(self):
         policy = self.map["python_import_policy"]

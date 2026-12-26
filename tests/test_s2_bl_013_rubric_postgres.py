@@ -4,6 +4,7 @@ from fractions import Fraction
 from io import BytesIO
 import json
 import os
+import threading
 import unittest
 from uuid import uuid4
 
@@ -71,6 +72,34 @@ class CompetencyEvaluatorTests(unittest.TestCase):
         rubric["resolution"] = {"method": "none"}
         self.assertEqual(self.evaluate(rubric, split + [rate("a4", "1", "1", additional=True)])["state"],
                          "unresolved_disagreement")
+
+    def verdict(self, originals, additional, required=None):
+        """Binary rubric: each entry is the value an assessor gave the first indicator."""
+        rubric = fixtures.fixture_c()
+        rubric["assessors"]["required"] = required or len(originals)
+        rows = [fixtures.rating(f"a{n}", {"isolated": value, "verified": "1"}) for n, value in enumerate(originals)]
+        rows.append(fixtures.rating("x", {"isolated": additional, "verified": "1"}, additional=True))
+        return self.evaluate(rubric, rows)
+
+    def test_the_majority_of_all_ratings_decides_each_disputed_indicator(self):
+        met, failed, open_ = "met", "demonstrated_failure", "unresolved_disagreement"
+        for originals, additional, expected in (
+                ("110", "1", met), ("110", "0", open_), ("001", "0", failed), ("001", "1", open_),
+                ("1100", "1", met), ("1100", "0", failed), ("1110", "0", met), ("0001", "1", failed),
+                ("11110", "0", met), ("00001", "1", failed), ("11100", "0", open_), ("11100", "1", met),
+                ("00011", "1", open_), ("00011", "0", failed)):
+            with self.subTest(originals=originals, additional=additional):
+                outcome = self.verdict(list(originals), additional)
+                self.assertEqual(outcome["state"], expected, outcome)
+
+    def test_resolution_compares_numbers_and_keeps_every_original_result(self):
+        rubric = fixtures.fixture_a()
+        rows = fixtures.code_ratings((4, 4, 4), (1, 4, 4), third=(4, 4, 4))
+        rows[2]["values"] = {"correctness": "4.0", "problem_solving": "4", "quality": "4"}
+        outcome = self.evaluate(rubric, rows)
+        self.assertEqual((outcome["state"], outcome["resolved"]), ("met", {"correctness": "4"}), outcome)
+        # The dissenting assessor keeps the result of their own ratings.
+        self.assertEqual([row["met"] for row in outcome["assessors"]], [True, False, True])
 
     def test_fixture_a_weighted_scenarios(self):
         rubric = fixtures.fixture_a()
@@ -344,6 +373,31 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
         a = self.approved("rubrics", "SYN-C", fixtures.fixture_c(*first))[0]
         b = self.approved("rubrics", "SYN-D", fixtures.fixture_offset(*second))[0]
         self.assertEqual((self.provenance(a), self.provenance(b)), ("synthetic", "synthetic"))
+
+    def test_the_approvability_port_is_for_the_application_only(self):
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.admin("SELECT app.m04_rubric_approvable(%s)", (str(uuid4()),))
+
+    def test_environment_and_activation_gates_wait_for_each_other(self):
+        statement = """INSERT INTO defs.rubric_activation (tenant_id, rubric_id, content_sha256, authority_reference)
+            VALUES (%s, %s, %s, 'TEST-ONLY')"""
+        refused = []
+
+        def activate():
+            try:
+                self.admin(statement, (self.h.tenant_id, uuid4(), "0" * 64))
+            except psycopg.errors.Error as error:
+                refused.append(type(error))
+
+        with self.h.fixture.connect() as sql:
+            sql.execute("""INSERT INTO defs.verification_environment
+                (cluster_name, database_name, authority_reference) VALUES ('other', 'other', 'PR50-TEST')""")
+            thread = threading.Thread(target=activate)
+            thread.start()
+            thread.join(2)
+            self.assertTrue(thread.is_alive(), "activation did not wait for the environment authorization")
+        thread.join(30)
+        self.assertEqual(refused, [psycopg.errors.CheckViolation])
 
     def test_occurrence_is_drafted_by_me_and_approved_by_the_expert(self):
         self.register_synthetic()
