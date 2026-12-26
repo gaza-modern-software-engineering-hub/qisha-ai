@@ -310,7 +310,7 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
         self.assertEqual([item["dimension"] for item in skill["dimensions"]], list(DIMENSIONS))
         return {item.pop("dimension"): item for item in skill["dimensions"]}
 
-    def copy_batch(self, position, *, same_assessment=False, skill=None):
+    def copy_batch(self, position, *, same_assessment=False, skill=None, instrument=None, raw=False):
         """A second committed import for the same frozen roster, by default of another assessment."""
         batch = uuid4()
         self.assertEqual(self.change("""INSERT INTO "import".import_batch
@@ -322,6 +322,15 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
                 ON (r.tenant_id,r.batch_id)=(b.tenant_id,b.id) WHERE r.id=%s""",
                                      batch, str(uuid4()), same_assessment, skill,
                                      self.requests[position]["run_id"]), 1)
+        with self.fixture.connect() as db:
+            db.execute("SET LOCAL session_replication_role=replica")
+            if instrument:
+                db.execute("""UPDATE "import".import_batch SET destination=jsonb_set(destination,
+                    '{versions,instruments,id}',to_jsonb(%s::text)) WHERE id=%s""", (instrument, batch))
+            if raw:
+                db.execute("""UPDATE "import".import_batch SET destination=(destination
+                    #- '{versions,skills}' #- '{versions,skill-maps}' #- '{versions,targets}')
+                    || '{"measurement_mode":"raw_units"}' WHERE id=%s""", (batch,))
         return str(batch)
 
     def remove_batch(self, batch):
@@ -331,18 +340,18 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             db.execute("DELETE FROM measure.calculation_run WHERE batch_id=%s", (batch,))
             db.execute('DELETE FROM "import".import_batch WHERE id=%s', (batch,))
 
-    def copy_skill(self, **changes):
-        """Another approved skill definition, or another version of the measured one."""
-        skill = str(uuid4())
+    def copy_definition(self, kind, **changes):
+        """Another approved definition of this kind, or another version of the one in use."""
+        definition = str(uuid4())
         with self.fixture.connect() as db:
             db.execute("SET LOCAL session_replication_role=replica")
             db.execute("""INSERT INTO defs.skill_version
                 SELECT (jsonb_populate_record(s,%s::jsonb)).* FROM defs.skill_version s
                   JOIN "import".import_batch b ON b.tenant_id=s.tenant_id
-                   AND b.destination#>>'{versions,skills,id}'=s.id::text
+                   AND b.destination#>>ARRAY['versions',%s,'id']=s.id::text
                   JOIN measure.calculation_run r ON (r.tenant_id,r.batch_id)=(b.tenant_id,b.id)
-                 WHERE r.id=%s""", (json.dumps({"id": skill, **changes}), self.requests[0]["run_id"]))
-        return skill
+                 WHERE r.id=%s""", (json.dumps({"id": definition, **changes}), kind, self.requests[0]["run_id"]))
+        return definition
 
     def assert_withheld(self, actor):
         """No value and no source is presented while two unordered batches may both apply."""
@@ -584,6 +593,8 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             def renumber(snapshot):
                 own(snapshot["observations"], "post")[0].update(score="10", attempt_seq=2)
 
+            skill = self.copy_definition("skills", code="L2-OTHER-SKILL")
+            instrument = self.copy_definition("instruments", code="L2-OTHER-TOOL")
             for name, edit, options in (
                     ("the same attempt has another score", rescore, {"same_assessment": True}),
                     ("an attempt is dropped", drop_attempt, {"same_assessment": True}),
@@ -591,7 +602,16 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
                     ("the attempt number changed", renumber, {"same_assessment": True}),
                     ("the occurrence id is new", rescore, {}),
                     ("the later import is not calculated yet", None, {"same_assessment": True}),
-                    ("the skill has a new version", None, {"skill": self.copy_skill(def_version="L2-NEXT")})):
+                    ("the skill has a new version", None, {
+                        "skill": self.copy_definition("skills", def_version="L2-NEXT"), "instrument": instrument}),
+                    ("the same occurrence names another skill", None, {
+                        "same_assessment": True, "skill": skill, "instrument": instrument}),
+                    ("the same occurrence is imported as raw units", None, {
+                        "same_assessment": True, "raw": True, "instrument": instrument}),
+                    ("the same instrument names another skill and occurrence", None, {"skill": skill}),
+                    ("the same instrument is imported as raw units of another occurrence", None, {"raw": True}),
+                    ("a new version of the instrument names another skill and occurrence", None, {
+                        "skill": skill, "instrument": self.copy_definition("instruments", def_version="L2-NEXT")})):
                 with self.subTest(name):
                     batch = self.copy_batch(0, **options)
                     try:
@@ -617,8 +637,11 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
             self.assertEqual(self.dimensions(actor), before)
             self.assert_withheld(other)
 
-            skill = self.copy_skill(code="L2-OTHER-SKILL")
-            batch = self.copy_batch(0, skill=skill)
+            # Another skill counts as unrelated when its instrument and occurrences differ too.
+            skill = self.copy_definition("skills", code="L2-OTHER-SKILL")
+            instrument = self.copy_definition("instruments", code="L2-OTHER-TOOL")
+            batch = self.copy_batch(0, skill=skill, instrument=instrument)
+            self.copy_batch(0, raw=True, instrument=self.copy_definition("instruments", code="L2-RAW-TOOL"))
             self.assertEqual(self.dimensions(actor), before)
 
             def another(snapshot):
