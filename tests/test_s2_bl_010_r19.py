@@ -82,6 +82,15 @@ class FollowUpReadPolicyTests(unittest.TestCase):
                                   ).decision, Decision.NOT_FOUND)
         self.assertIs(self.decide(individual=True).decision, Decision.NOT_FOUND)
 
+    def test_group_of_the_follow_up_is_required(self):
+        # Every follow-up belongs to a grouped action, so a missing group is an
+        # unresolved scope and a cohort-wide duty does not stand in for it.
+        result = self.decide(resource=replace(FOLLOW_UP, group_id=None),
+                             assignments=Assignments(replace(ASSIGNMENT, group_id=None)))
+        self.assertIs(result.decision, Decision.NOT_FOUND)
+        self.assertIs(result.reason_code, ReasonCode.SCOPE_DENIED)
+        self.assertEqual([event.outcome for event in self.audit], [AuditOutcome.DENIED])
+
     def test_no_permit_without_current_authority_or_auditing(self):
         self.assertIs(self.decide(authority_current=None).reason_code,
                       ReasonCode.EVIDENCE_UNAVAILABLE)

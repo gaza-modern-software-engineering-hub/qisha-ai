@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 from os import getenv
@@ -1049,12 +1050,14 @@ class AuthorityFoundationTests(unittest.TestCase):
                     writer.commit()
                 self.assertIsNone(pending.result(timeout=5))
 
-    def m01_http(self, verified_identity=None, tenant=None):
+    def m01_http(self, verified_identity=None, tenant=None, **policy):
         from qisha.composition import create_app
         from test_f05_04_session import ORIGIN
 
         factory, _, _ = self.m01_runtime(verified_identity, tenant)
-        server = make_server("127.0.0.1", 0, create_app(sessions=factory()))
+        service = factory()
+        service.policy = replace(service.policy, **policy)
+        server = make_server("127.0.0.1", 0, create_app(sessions=service))
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
@@ -1103,6 +1106,44 @@ class AuthorityFoundationTests(unittest.TestCase):
         )
         self.assertEqual(status, 200, payload)
         return headers["Cookie"], payload["csrf_token"]
+
+    def test_http_pg_refusals_do_not_confirm_a_password(self):
+        from qisha.modules.m01.session import MfaOption
+
+        def refusal(reply):
+            status, headers, payload = reply
+            self.assertEqual(headers["Cookie"], "")
+            payload.pop("request_id")
+            return status, payload
+
+        call = self.m01_http()
+        cookie, csrf = self.m01_http_login(call)
+        wrong = {"password": "synthetic-wrong-password"}
+        right = {"password": SYNTHETIC_LOGIN_PROOF}
+        bad_factor = {"factor_type": "totp", "assertion": "synthetic-wrong-factor"}
+        refused = [refusal(call("POST", "/reauth", body, cookie, csrf))
+                   for body in (wrong, right, {**wrong, **bad_factor}, {**right, **bad_factor})]
+        self.assertEqual((refused[0][0], refused[0][1]["code"]), (401, "unauthenticated"))
+        for other in refused[1:]:
+            self.assertEqual(other, refused[0])
+
+        call = self.m01_http(mfa_option=MfaOption.DISABLED)
+        refused = []
+        for body in (wrong, right):
+            _, headers, issued = call("GET", "/csrf")
+            refused.append(refusal(call("POST", body={"login_handle": "l2-user", **body},
+                                        cookie=headers["Cookie"], csrf=issued["csrf_token"])))
+        self.assertEqual((refused[0][0], refused[0][1]["code"]), (401, "invalid_credentials"))
+        self.assertEqual(refused[1], refused[0])
+        with self.connect() as sql:
+            reasons = sql.execute(
+                "SELECT event_type, reason_code FROM audit.authentication_failure_event "
+                "WHERE tenant_id=%s ORDER BY occurred_at", (self.tenant,)).fetchall()
+        self.assertEqual(reasons, [
+            ("auth.reauth.failed", "reauth_rejected"), ("auth.reauth.failed", "mfa_rejected"),
+            ("auth.reauth.failed", "reauth_rejected"), ("auth.reauth.failed", "mfa_rejected"),
+            ("auth.login.failed", "invalid_credentials"), ("auth.login.failed", "mfa_policy_denied"),
+        ])
 
     def test_http_pg_session_journey_s03_s05_s08(self):
         # Sessions outside the requesting account and tenant must stay active.

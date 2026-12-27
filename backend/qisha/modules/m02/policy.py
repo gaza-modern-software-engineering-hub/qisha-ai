@@ -26,6 +26,7 @@ R16_REVIEWER_ASSIGNMENT_PURPOSE = "API-C-05"
 R16_ESCALATION_PURPOSE = "API-C-07"
 R18_ACTION_LIST_PURPOSE = "API-C-12"
 R18_ACTION_DETAIL_PURPOSE = "API-C-13"
+RETENTION_PROPOSE_PURPOSE = "retention_propose"
 _R18_READ_PURPOSES = (R18_ACTION_LIST_PURPOSE, R18_ACTION_DETAIL_PURPOSE)
 R19_FOLLOW_UP_DETAIL_PURPOSE = "API-C-18"
 RESOURCE_TYPES = frozenset(f"R{number:02d}" for number in range(1, 26))
@@ -1029,8 +1030,17 @@ def _endpoint_cell(bundle, principal, resource, action, purpose):
             authority_required=True, suppress=True, purpose_code=purpose,
             allowed_states=frozenset({"draft", "pending_review", "pending_reviewer"}),
         )
-    # D-02 assigns attempt policy drafting to ME. Preserve R08 assigned scope.
-    if resource.resource_type == "R08" and purpose == "attempt-policies":
+    # W04-04 section 4.1: an OrgAdmin may propose a retention schedule version. OD-05
+    # blocks disclosure configuration, so every other R01 update keeps the sensitive cell.
+    if ((resource.resource_type, role, action, purpose) == (
+            "R01", Role.ORG_ADMIN, Action.UPDATE, RETENTION_PROPOSE_PURPOSE)
+            and resource.state == "proposed"
+            and (resource.resource_id, resource.program_id, resource.cohort_id,
+                 resource.group_id) == (None, None, None, None)):
+        return replace(cell, sensitive_config=False, purpose_code=purpose)
+    # D-02 assigns attempt policy drafting to ME; W04-03 section 6.2 does the same for
+    # assessment occurrences. Preserve R08 assigned scope.
+    if resource.resource_type == "R08" and purpose in ("attempt-policies", "assessment-occurrences"):
         if role is Role.ME_OFFICER and action is Action.CREATE:
             update = bundle.cell(role, "R08", Action.UPDATE)
             return replace(update, action=action, allowed_states=frozenset({"draft"})) if update else None
@@ -1122,8 +1132,9 @@ def _authorize(*, principal, resource, action, purpose, as_of, features,
                      matched_rule_id=cell.rule_id)
     if cell.purpose_code == R19_FOLLOW_UP_DETAIL_PURPOSE and (
             assignment_duty != "me" or individual is not False
+            # Every follow-up belongs to a grouped action (migrations 023 and 024).
             or not all(_identified(value) for value in (
-                resource.resource_id, resource.program_id, resource.cohort_id))):
+                resource.resource_id, resource.program_id, resource.cohort_id, resource.group_id))):
         return _deny(now=as_of, bundle=bundle, principal=principal, resource=resource,
                      action=action, decision=Decision.NOT_FOUND,
                      reason=ReasonCode.SCOPE_DENIED, recorder=record_event,

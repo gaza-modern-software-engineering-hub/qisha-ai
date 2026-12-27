@@ -214,6 +214,16 @@ class _PostgresDefinitionStore:
             raise _StoreUnavailable
         return row["allowed"]
 
+    def rubric_approvable(self, skill):
+        row = self._active().execute(
+            "SELECT app.m04_rubric_approvable(%s) AS allowed", (skill.id,)).fetchone()
+        return row is not None and row["allowed"] is True
+
+    def occurrence_approvable(self, skill):
+        row = self._active().execute(
+            "SELECT app.m04_occurrence_approvable(%s) AS allowed", (skill.id,)).fetchone()
+        return row is not None and row["allowed"] is True
+
     def rows(self, tenant_id, kind):
         rows = self._active().execute(
             "SELECT * FROM defs.skill_version WHERE tenant_id = %s AND kind = %s",
@@ -230,6 +240,17 @@ class _PostgresDefinitionStore:
             WHERE tenant_id = %s AND id = %s
         """, (tenant_id, skill_id)).fetchone()
         return _skill(row)
+
+    def approval_time(self, tenant_id, definition_id):
+        row = self._active().execute("""
+            SELECT e.occurred_at FROM defs.definition_approval a
+            JOIN audit.audit_event e ON (e.tenant_id,e.id)=(a.tenant_id,a.audit_ref)
+            JOIN defs.skill_version d ON (d.tenant_id,d.id)=(a.tenant_id,a.artifact_id)
+            WHERE a.tenant_id=%s AND a.artifact_id=%s AND d.status='approved'
+              AND a.content_sha256=d.content_sha256 AND a.drafted_by<>a.approved_by
+              AND e.outcome='succeeded'
+        """, (tenant_id,definition_id)).fetchone()
+        return row["occurred_at"] if row is not None else None
 
     def replay(self, key, _now):
         tenant_id, actor_id, auth_epoch, operation, idempotency_key = key

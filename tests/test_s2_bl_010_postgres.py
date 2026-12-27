@@ -71,6 +71,9 @@ class Bl010PostgresTests(unittest.TestCase):
                         WHERE t.tgrelid = %s::regclass AND NOT t.tgisinternal
                         ORDER BY t.tgname
                         """, (f"decision.{table}",)).fetchall(), [
-                            ("command_required", "O", "reject_unbound_follow_up"),
+                            ("command_required", "O", "guard_loop_event" if table == "decision_loop_event"
+                             else "reject_unbound_follow_up"),
                             ("immutable_history", "O", "reject_recommendation_history_change"),
+                            *([("reason_approved", "O", "guard_approved_reason")]
+                              if table == "decision_loop_event" else []),
                         ])

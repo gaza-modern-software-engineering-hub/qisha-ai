@@ -138,6 +138,40 @@ class MeasurementSnapshotTests(unittest.TestCase):
             self.assertEqual(run.result, result)
             with db.transaction():
                 save_run(db, scope, batch, run)
+            # Concrete aggregation uses current M01/M03 SQL authority and the
+            # just-committed M05 source, not a permit or receipt callback.
+            from contextlib import contextmanager
+            from qisha.composition import create_postgres_aggregation_profile
+            @contextmanager
+            def application(proof):
+                with connect(pg.APP) as app, app.transaction():
+                    app.execute("SELECT app.bind_session('l2-session-a')")
+                    yield app
+            service = create_postgres_aggregation_profile(open_application=application)
+            request = dict(scope, run_id=run.id)
+            # This older low-level fixture supplies definition dictionaries,
+            # not independently approved persisted artifacts: aggregation must
+            # refuse its authority claims despite reproducible arithmetic.
+            with self.assertRaises(PermissionError):
+                service.aggregate(fixture.proof, [request], language="en")
+            with self.assertRaises(Exception):
+                service.aggregate(fixture.proof, [request, dict(request, cohort_id=str(uuid4()))])
+            with self.assertRaises(PermissionError):
+                service.aggregate(fixture.proof, [request, request])
+            db.execute("UPDATE core.staff_assignment SET revoked_at=clock_timestamp(), "
+                       "revocation_reason='scope_revoked' WHERE tenant_id=%s AND user_id=%s",
+                       (scope["tenant_id"], fixture.actor))
+            with self.assertRaises(Exception):
+                service.aggregate(fixture.proof, [request])
+
+            self.assertEqual(db.execute("SELECT count(*) FROM measure.aggregate_read_context").fetchone()[0], 0)
+            self.assertGreaterEqual(db.execute(
+                "SELECT count(*) FROM audit.audit_event WHERE actor_id=%s "
+                "AND event_type='measurement.aggregate_access' AND outcome='denied' "
+                "AND resource_id IS NULL", (fixture.actor,)).fetchone()[0], 2)
+            with connect(pg.APP) as unprivileged:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    unprivileged.execute("SELECT * FROM measure.aggregate_read_context")
             persisted = load_run(db, scope, run.id)
             self.assertTrue(reproduce(persisted)["match"])
             self.assertEqual(tuple(result[k] for k in ("E", "K", "V", "A")), (3, 2, 2, 1))

@@ -4,8 +4,8 @@ Business validation runs with no transaction or lock held, so cancelling an
 actively validating batch can win. Effects, audit and job completion still
 share one final transaction fenced by the lease: if the batch state or
 version moved while validation ran (cancel, re-request), the worker loses
-with Conflict and publishes nothing. A validation exception records the
-``validation_failed`` state instead of wedging the batch in ``validating``.
+with Conflict and publishes nothing. A validation exception reaches the job
+process, which retries it or fails the job (W04-05 section 10).
 """
 from dataclasses import asdict
 from hashlib import sha256
@@ -18,7 +18,10 @@ from .lifecycle import Batch, Conflict, Result, finish, reconcile
 def _load(db, proof, job):
     try:
         db.execute("SELECT app.bind_worker_lease(%s)", (proof,))
-    except Exception:
+    except Exception as error:
+        # A dropped connection is not lost authority; only a refusal is.
+        if getattr(error, "sqlstate", "42501") != "42501":
+            raise
         raise PermissionError("worker lease lost") from None
     target = db.execute(
         "SELECT tenant_id::text,job_id::text FROM app.current_worker_target()").fetchone()
@@ -27,7 +30,8 @@ def _load(db, proof, job):
     tenant = target[0]
     item = db.execute("""
         SELECT id::text,state,version,rows_read,trailing_blanks,validation,
-               requested_by::text,destination,destination_digest,program_id::text,cohort_id::text
+               requested_by::text,destination,destination_digest,program_id::text,cohort_id::text,
+               header_order
         FROM "import".import_batch WHERE tenant_id=%s AND job_id=%s
     """, (tenant, job)).fetchone()
     if not item:
@@ -42,6 +46,25 @@ def _matches_destination(destination, digest, tenant, program, cohort):
         return False
     encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return bool(digest) and sha256(encoded.encode()).hexdigest() == digest
+
+
+def diagnostic_rows(findings, fates, codes, cells, header_order):
+    """Value-free (row, column position, permitted header, reason, fate) tuples.
+
+    Only an uploaded header is named. For a file staged before header order was
+    persisted, the stored cells prove the header and its position is unknown. Duplicates and conflicts concern the
+    whole observation key, so they name no single column.
+    """
+    rows = []
+    for locator, (finding, fate, code, row) in enumerate(zip(findings, fates, codes, cells), 1):
+        if fate == "accepted":
+            continue
+        header = finding.column if fate == finding.status and code == finding.reason else None
+        if header not in (row if header_order is None else header_order):
+            header = None
+        position = header_order.index(header) + 1 if header and header_order else None
+        rows.append((locator, position, header, code, fate))
+    return rows
 
 
 def _record_statuses(db, tenant, batch, version, findings, result, codes,
@@ -91,7 +114,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
         raise Conflict
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort = item
+        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort, header_order = item
         pinned = (state, version)
         if (not db.execute("SELECT app.import_worker_authorized(%s)", (batch,)).fetchone()[0]
                 or current(db, tenant, actor, batch, state) is not True):
@@ -103,17 +126,18 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
             WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
         """, (tenant, batch))]
     # Business validation with no lock held; a cancel can win here.
-    failure = False
     try:
         if len(signature(validate).parameters) >= 4:
             findings, snapshot = validate(db, batch, rows, destination)
         else:
             findings, snapshot = validate(db, batch, rows)
-    except Exception:
-        findings, snapshot, failure = None, None, True
+    except PermissionError:
+        # The validator refuses its persisted input; the actor's authority is intact.
+        raise ValueError("validation input rejected") from None
+    failure = False
     with db.transaction():
         tenant, item = _load(db, proof, job)
-        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort = item
+        batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort, header_order = item
         locked = db.execute("""
             SELECT state,version FROM "import".import_batch
             WHERE tenant_id=%s AND id=%s AND job_id=%s FOR UPDATE
@@ -128,7 +152,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 verified = verify_destination(db, tenant, actor, destination)
             except PermissionError:
                 verified = None
-            failure = (failure or not _matches_destination(destination, digest, tenant, program, cohort)
+            failure = (not _matches_destination(destination, digest, tenant, program, cohort)
                        or verified != destination)
         if failure:
             prior_result = Result(**prior["result"]) if state == "commit_pending" and prior else None
@@ -151,11 +175,11 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 # Refresh diagnostics: stale codes never survive revalidation.
                 db.execute('DELETE FROM "import".row_diagnostic '
                            'WHERE tenant_id=%s AND batch_id=%s', (tenant, batch))
-                for locator, code in enumerate(codes, 1):
-                    if code:
-                        db.execute(
-                            'INSERT INTO "import".row_diagnostic VALUES (%s,%s,%s,%s)',
-                            (tenant, batch, locator, code))
+                for diagnostic in diagnostic_rows(findings, result.fates, codes, rows, header_order):
+                    db.execute(
+                        'INSERT INTO "import".row_diagnostic (tenant_id,batch_id,row_locator,'
+                        'column_position,permitted_header,reason_code,fate) '
+                        'VALUES (%s,%s,%s,%s,%s,%s,%s)', (tenant, batch, *diagnostic))
                 new = finish(Batch(state, version, job=job), job, version, result)
                 _record_statuses(db, tenant, batch, new.version, findings,
                                  result, codes, "validation")

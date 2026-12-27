@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from ..m02.ports import run_audited_command
 from ..m12.contracts import AuditEvent, AuditOutcome
 from ..m12.ports import append_postgres_event
 from .recommendations import RecommendationError
@@ -97,6 +98,8 @@ def require_feedback_proof(proof, scope, taxonomy_version_id, theme_codes):
 class EvidencePostgres:
     """Link evidence using a trusted, tenant-bound transaction from connect(principal).
 
+    The transaction belongs to this command and commits on a clean exit, so a
+    refusal stays audited after the evidence writes roll back.
     The binder must establish tenant scope on the same connection and hold
     canonical session and assignment authority through the command. The
     injected proof provider must load authoritative M07/M11 state in that
@@ -115,38 +118,50 @@ class EvidencePostgres:
         import psycopg
         from psycopg.types.json import Jsonb
 
-        if not isinstance(principal, dict) or principal.get("role") != "MEOfficer":
+        if not isinstance(principal, dict):
             raise RecommendationError(403, "forbidden")
+
+        def audited(command):
+            return run_audited_command(
+                self._connect, principal, command, refused=RecommendationError, resource_type="R16",
+                action="C", unavailable="evidence_unavailable", record_event=self._record_event,
+            )
+
+        def refuse_role(_db, _attempt):
+            raise RecommendationError(403, "forbidden")
+
+        if principal.get("role") != "MEOfficer":
+            return audited(refuse_role)
         try:
             tenant, actor = (str(UUID(principal[name])) for name in ("tenant_id", "user_id"))
         except (AttributeError, KeyError, TypeError, ValueError):
             raise RecommendationError(403, "forbidden") from None
-        try:
-            if not isinstance(recommendation_id, str) or len(recommendation_id) not in (32, 36):
-                raise ValueError
-            recommendation_id = UUID(recommendation_id).hex
-        except ValueError:
-            raise RecommendationError(404, "not_found") from None
-        request, expected_version = parse_feedback_link(
-            body, if_match=if_match, idempotency_key=idempotency_key,
-        )
-        receipt_request = {
-            "recommendation_id": recommendation_id, "version": expected_version, **request,
-        }
-        try:
-            with self._connect(principal) as db, db.transaction():
+
+        def command(db, attempt):
+            # Malformed input is refused here, so that its denial is audited like any other.
+            try:
+                if not isinstance(recommendation_id, str) or len(recommendation_id) not in (32, 36):
+                    raise ValueError
+                identifier = UUID(recommendation_id).hex
+            except ValueError:
+                raise RecommendationError(404, "not_found") from None
+            request, expected_version = parse_feedback_link(
+                body, if_match=if_match, idempotency_key=idempotency_key,
+            )
+            receipt_request = {"recommendation_id": identifier, "version": expected_version, **request}
+            try:
                 return self._link(
-                    db, principal, tenant, actor, recommendation_id,
+                    db, attempt, principal, tenant, actor, identifier,
                     receipt_request, idempotency_key, Jsonb,
                 )
-        except psycopg.errors.CheckViolation as exc:
-            if exc.diag.constraint_name == "recommendation_evidence_before_coordination":
-                raise RecommendationError(409, "state_conflict") from None
-            raise RecommendationError(503, "evidence_unavailable") from None
-        except (OSError, psycopg.Error):
-            raise RecommendationError(503, "evidence_unavailable") from None
+            except psycopg.errors.CheckViolation as exc:
+                if exc.diag.constraint_name == "recommendation_evidence_before_coordination":
+                    raise RecommendationError(409, "state_conflict") from None
+                raise
 
-    def _link(self, db, principal, tenant, actor, recommendation_id, request, key, jsonb):
+        return audited(command)
+
+    def _link(self, db, attempt, principal, tenant, actor, recommendation_id, request, key, jsonb):
         db.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 16))",
             (f"{tenant}:{actor}:link_feedback:{key}",),
@@ -166,6 +181,7 @@ class EvidencePostgres:
             row, strict=True,
         ))
         self._require_authority(db, principal, scope)
+        attempt.resource_id = recommendation_id
         self._require_current_run(db, scope)
         existing = db.execute("""
             SELECT kind, release_ref, projection_sha256, history_sha256

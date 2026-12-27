@@ -1,18 +1,16 @@
 """Guarded C-11 creation from the current authoritative independent decision."""
 
-from datetime import date
+from datetime import UTC, date
 from hashlib import sha256
 import json
 from uuid import UUID, uuid4
 
-from psycopg import Error as DatabaseError
-
-from qisha.modules.m02.ports import postgres_current_session
+from qisha.modules.m02.ports import postgres_current_session, run_audited_command
 from qisha.modules.m06.ports import current_run_evidence
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 from qisha.modules.m12.ports import append_postgres_event
 
-from .identity import independent_reviewer_binding
+from .identity import independent_reviewer_binding, review_party_accounts
 from .review import ReviewDenied, ReviewError, ReviewScope
 
 _METRICS = frozenset({
@@ -59,13 +57,16 @@ def _normalize(body):
 
 
 class CorrectiveActionPostgres:
-    """Command store on a tenant-bound owner transaction.
+    """Command store on its own tenant-bound owner transaction.
 
     The requester resolver supplies trusted generation provenance. The
     authorization port checks canonical M02 C-11 and current reviewer
     authority, applicable M03 bindings, and M11 release of the candidate.
     The port receives both the actor and the authoritative reviewer/owner
-    references. Missing authority blocks creation and replay.
+    references. Missing authority blocks creation and replay. An authorized
+    replay returns its receipt before the state preconditions (W04-03 7.3.1),
+    so it still succeeds after the source result becomes stale. A new key
+    then gets a state conflict.
     """
 
     def __init__(self, connect, *, resolve_requester, authorize):
@@ -74,8 +75,18 @@ class CorrectiveActionPostgres:
         self._authorize = authorize
 
     def create(self, credentials, review_id, body, *, idempotency_key):
-        if not isinstance(credentials, dict) or credentials.get("role") != "TrainingManager":
+        if not isinstance(credentials, dict):
             raise ReviewError(403, "action_forbidden")
+        # Malformed input is refused in the transaction, so that its denial is audited.
+        return run_audited_command(
+            self._connect, credentials,
+            lambda sql, attempt: self._create(sql, attempt, credentials,
+                                              *self._request(review_id, body, idempotency_key), idempotency_key),
+            refused=ReviewError, resource_type="R18", action="C", unavailable="action_authority_unavailable",
+        )
+
+    @staticmethod
+    def _request(review_id, body, idempotency_key):
         if not isinstance(idempotency_key, str) or not idempotency_key:
             raise ReviewError(428, "idempotency_key_required")
         if (len(idempotency_key) > 255 or not idempotency_key.isascii() or not idempotency_key.isprintable()
@@ -86,13 +97,8 @@ class CorrectiveActionPostgres:
         except (AttributeError, TypeError, ValueError):
             raise ReviewError(404, "not_found") from None
         request = _normalize(body)
-        request_hash = sha256(json.dumps([review_id, request], sort_keys=True,
-                                         separators=(",", ":")).encode()).hexdigest()
-        try:
-            with self._connect(credentials) as sql, sql.transaction():
-                return self._create(sql, credentials, review_id, request, request_hash, idempotency_key)
-        except (DatabaseError, OSError):
-            raise ReviewError(503, "action_authority_unavailable") from None
+        return review_id, request, sha256(json.dumps(
+            [review_id, request], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     @staticmethod
     def _actor(sql, credentials):
@@ -100,13 +106,14 @@ class CorrectiveActionPostgres:
         if not isinstance(proof, str) or not isinstance(csrf, str):
             raise ReviewError(403, "action_forbidden")
         actor = postgres_current_session(sql, proof)
-        if actor is None or (actor.tenant_id, actor.user_id, actor.role.value) != (
+        if actor is None or actor.role.value != "TrainingManager" or (
+                actor.tenant_id, actor.user_id, actor.role.value) != (
                 credentials.get("tenant_id"), credentials.get("user_id"), credentials.get("role")
         ) or sql.execute("SELECT app.int001_csrf_valid(%s, %s)", (proof, csrf)).fetchone() != (True,):
             raise ReviewError(403, "action_forbidden")
         return actor
 
-    def _create(self, sql, credentials, review_id, request, request_hash, key):
+    def _create(self, sql, attempt, credentials, review_id, request, request_hash, key):
         if sql.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
             raise ReviewError(503, "action_authority_unavailable")
         actor = self._actor(sql, credentials)
@@ -139,18 +146,19 @@ class CorrectiveActionPostgres:
             """, (actor.tenant_id, run_id, program, cohort)).fetchone()
         if coordinates is None or not actor.covers((program, cohort, coordinates[0])):
             raise ReviewError(404, "not_found")
+        attempt.reference = review_id
         group, roster = coordinates
         scope = {"tenant_id": actor.tenant_id, "program_id": program, "cohort_id": cohort,
                  "group_id": group, "roster_version_id": roster}
         now, = sql.execute("SELECT clock_timestamp()").fetchone()
         owner = request["owner_user_id"]
-        if not self._is_current_staff(sql, scope, owner, ("manager", "trainer", "me"), now):
-            raise ReviewError(404, "not_found")
         receipt = sql.execute("""
             SELECT action_id::text, review_id::text, request_sha256, overdue_on_create
             FROM decision.corrective_action_command
             WHERE (tenant_id, actor_id, idempotency_key) = (%s, %s, %s)
             """, (actor.tenant_id, actor.user_id, key)).fetchone()
+        if receipt is None and not self._is_current_staff(sql, scope, owner, ("manager", "trainer", "me"), now):
+            raise ReviewError(404, "not_found")
         action_id = receipt[0] if receipt else str(uuid4())
         overdue = receipt[3] if receipt else _date(request["due_date"]) < now.date()
         response = {"id": action_id, "review_id": review_id, "state": "open", "overdue": overdue,
@@ -161,16 +169,19 @@ class CorrectiveActionPostgres:
                   "draft_sha256": draft_hash, "run_id": run_id,
                   "evidence_link_id": link, "evidence_sha256": evidence_hash, "effective_version": version}
         self._prove_authority(sql, actor, scope, source, owner, response, now)
+        if receipt is not None:
+            if receipt[1:3] != (review_id, request_hash):
+                raise ReviewError(409, "idempotency_conflict")
+            return response
+        # C-16 declares a follow-up only before its window, so this action could never have one.
+        if _date(request["follow_up_window"]["start"]) <= now.astimezone(UTC).date():
+            raise ReviewError(422, "invalid_request")
         if decision not in ("accept", "modify") or sql.execute("""
             SELECT max(cycle) FROM decision.review_cycle WHERE (tenant_id, recommendation_id) = (%s, %s)
             """, (actor.tenant_id, rec_id)).fetchone() != (cycle,):
             raise ReviewError(409, "state_conflict")
         self._check_independence(sql, scope, now, source, drafter, person, binding_id)
         self._check_baseline(sql, scope, run_id, request["indicator"])
-        if receipt is not None:
-            if receipt[1:3] != (review_id, request_hash):
-                raise ReviewError(409, "idempotency_conflict")
-            return response
         self._persist(sql, actor, now, key, request_hash, scope, source, request, response)
         observed_at, = sql.execute("SELECT clock_timestamp()").fetchone()
         if self._actor(sql, credentials) != actor or not self._is_current_staff(
@@ -212,19 +223,15 @@ class CorrectiveActionPostgres:
             LIMIT 1
             """, (tenant, reviewer, reviewer_role, program, cohort, scope["group_id"], now)).fetchone() is None:
             raise ReviewError(409, "state_conflict")
-        trainers = sql.execute("""
-            SELECT DISTINCT user_id::text FROM core.staff_assignment
-            WHERE (tenant_id, program_id, cohort_id, duty) = (%s, %s, %s, 'trainer')
-              AND validity @> %s AND revoked_at IS NULL
-            """, (tenant, program, cohort, now)).fetchall()
-        requester = self._resolve_requester(sql, ReviewScope(tenant, program, cohort, source["recommendation_id"]))
+        review_scope = ReviewScope(tenant, program, cohort, source["recommendation_id"])
+        requester = self._resolve_requester(sql, review_scope)
         try:
             binding, _ = independent_reviewer_binding(
                 sql, tenant_id=tenant, reviewer_id=reviewer,
-                party_ids=(drafter, requester, *(trainer for trainer, in trainers)),
+                party_ids=review_party_accounts(sql, review_scope, drafter_id=drafter, requester_id=requester),
             )
-        except ReviewDenied:
-            raise ReviewError(409, "state_conflict") from None
+        except ReviewDenied as error:
+            raise ReviewError(409, "state_conflict", reason=error.reason) from None
         if (binding.person_id, binding.binding_id) != (person, binding_id):
             raise ReviewError(409, "state_conflict")
 

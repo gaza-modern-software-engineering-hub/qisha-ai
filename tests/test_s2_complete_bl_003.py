@@ -184,3 +184,23 @@ class QuarantineRouteTests(unittest.TestCase):
             self.assertEqual(body["code"], "validation_failed")
             self.assertNotIn(payload["reason"]["code"], dumps(body))
         self.assertNotEqual(en[2]["title"], ar[2]["title"])
+        self.assertEqual(ar[2]["title"], "فشل التحقق")
+
+    def test_every_arabic_problem_title_is_readable_arabic(self):
+        from qisha.modules.m05.http import _CASE_PROBLEMS
+
+        self.assertEqual({code: arabic for code, (_, arabic) in _CASE_PROBLEMS.items()}, {
+            "malformed_request": "طلب غير صالح",
+            "unknown_parameter": "معامل غير معروف",
+            "unauthenticated": "المصادقة مطلوبة",
+            "csrf_rejected": "تعذّر التحقق من الطلب",
+            "not_found": "غير موجود",
+            "state_conflict": "تعارض الحالة",
+            "idempotency_key_reused": "استُخدم مفتاح منع التكرار مسبقاً",
+            "precondition_failed": "فشل الشرط المسبق",
+            "payload_too_large": "الطلب كبير جداً",
+            "unsupported_media_type": "نوع المحتوى غير مدعوم",
+            "validation_failed": "فشل التحقق",
+            "precondition_required": "الشرط المسبق مطلوب",
+            "unavailable": "الخدمة غير متاحة",
+        })

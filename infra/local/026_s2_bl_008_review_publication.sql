@@ -10,6 +10,16 @@ END $$;
 
 SET ROLE qisha_f05_03_owner;
 
+-- Disposition of existing history. Nothing is backfilled, because no source
+-- can prove an identity, evidence binding or audit that was never recorded.
+--   A decision.review written before this migration has no publication. It stays
+--   immutable history, its cycle stays decided, and C-11 cannot use it. A later
+--   guarded review cycle is the only way to a usable decision.
+--   A recommendation whose rule drafter has no account cannot pass C-06, which
+--   must exclude the drafter as a person. It stays open until the institution
+--   provides a real account and an approved identity binding for that drafter.
+-- List both kinds with infra/local/preflight_s2_bl_010_upgrade.sql before and
+-- after the upgrade.
 CREATE TABLE decision.review_publication (
     tenant_id uuid NOT NULL,
     review_id uuid NOT NULL,
@@ -97,7 +107,7 @@ BEGIN
                a.action, a.outcome, a.reference, a.justification_ref, a.coi_result)
             = (NEW.tenant_id, NEW.audit_event_id, 'review.decided', NEW.reviewer_id::text, 'R17',
                NEW.recommendation_id, 'A', 'succeeded', NEW.review_id::text, NEW.review_id, 'clear')
-          AND a.versions = ARRAY[NEW.draft_sha256, NEW.effective_version::text, NEW.review_cycle::text]
+          AND a.versions[1:3] = ARRAY[NEW.draft_sha256, NEW.effective_version::text, NEW.review_cycle::text]
     ) THEN
         RAISE EXCEPTION 'Review publication requires the exact review snapshot and audit' USING ERRCODE = '23514';
     END IF;

@@ -1,7 +1,7 @@
 """Canonical M02 approval authority for the assigned C-06 reviewer."""
 
 from qisha.modules.m01.contracts import Role
-from qisha.modules.m01.ports import postgres_step_up_deadline, resolve_staff_person
+from qisha.modules.m01.ports import postgres_step_up_deadline, resolve_staff_party, resolve_staff_person
 
 from .governance_postgres import current_grants
 from .policy import (
@@ -17,6 +17,11 @@ _DELEGATED_ROLES = frozenset({Role.TRAINING_MANAGER, Role.ME_OFFICER})
 def postgres_staff_person(sql, *, tenant_id, account_id):
     """Read only the M01 identity evidence used by C-06."""
     return resolve_staff_person(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def postgres_staff_party(sql, *, tenant_id, account_id):
+    """Read the last verified M01 identity of a party to the review."""
+    return resolve_staff_party(sql, tenant_id=tenant_id, account_id=account_id)
 
 
 def create_postgres_review_authority(*, reader_factory, record_event):

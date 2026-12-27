@@ -3,14 +3,12 @@
 from dataclasses import replace
 from uuid import UUID, uuid4
 
-from psycopg import Error as DatabaseError
-
-from qisha.modules.m02.ports import postgres_current_session
+from qisha.modules.m02.ports import postgres_current_session, run_audited_command
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 from qisha.modules.m12.ports import append_postgres_event
 
 from .coordination_postgres import _digest, require_review_release
-from .identity import independent_reviewer_binding
+from .identity import independent_reviewer_binding, review_party_accounts
 from .review import (
     ReviewAuthority, ReviewContext, ReviewDenied, ReviewError, Reviewer, ReviewerAssignment,
     ReviewScope, ReviewVersion, validate_review,
@@ -20,7 +18,8 @@ from .review import (
 class ReviewPublicationPostgres:
     """Record an immutable review and its current-decision publication atomically.
 
-    The transaction factory binds the request to a private owner transaction.
+    The transaction factory binds the request to a private owner transaction
+    of its own, which commits on a clean exit so that a refusal stays audited.
     The requester resolver supplies the account from trusted generation
     provenance. The authority port supplies canonical M02 and M11 proof for
     this session, scope and evidence. No operation is mounted by this store.
@@ -40,21 +39,26 @@ class ReviewPublicationPostgres:
     def publish(self, credentials, recommendation_id, body, *, if_match):
         if not isinstance(credentials, dict):
             raise ReviewDenied("review_forbidden")
+        # Malformed input is refused in the transaction, so that its denial is audited.
+        return run_audited_command(
+            self._connect, credentials,
+            lambda sql, attempt: self._publish(
+                sql, attempt, credentials, self._request(recommendation_id, body), body, if_match),
+            refused=ReviewError, resource_type="R17", action="A", unavailable="review_authority_unavailable",
+        )
+
+    @staticmethod
+    def _request(recommendation_id, body):
         if not isinstance(body, dict) or not {"decision", "reason", "draft_sha256"} <= body.keys() or (
             body.keys() - {"decision", "reason", "draft_sha256", "modified_text"}
         ):
             raise ReviewDenied("invalid_request")
         try:
-            rec_id = UUID(recommendation_id).hex
+            return UUID(recommendation_id).hex
         except (AttributeError, TypeError, ValueError):
             raise ReviewError(404, "not_found") from None
-        try:
-            with self._connect(credentials) as sql, sql.transaction():
-                return self._publish(sql, credentials, rec_id, body, if_match)
-        except (DatabaseError, OSError):
-            raise ReviewDenied("review_authority_unavailable") from None
 
-    def _publish(self, sql, credentials, rec_id, body, if_match):
+    def _publish(self, sql, attempt, credentials, rec_id, body, if_match):
         proof, csrf = credentials.get("session_proof"), credentials.get("csrf_proof")
         if not isinstance(proof, str) or not isinstance(csrf, str):
             raise ReviewDenied("review_forbidden")
@@ -85,10 +89,6 @@ class ReviewPublicationPostgres:
             """, (actor.tenant_id, run_id, program, cohort)).fetchone()
         if run is None or not actor.covers((program, cohort, run[0])):
             raise ReviewError(404, "not_found")
-        if sql.execute("""
-            SELECT 1 FROM measure.result_status_event WHERE (tenant_id, run_id) = (%s, %s)
-            """, (actor.tenant_id, run_id)).fetchone() is not None:
-            raise ReviewDenied("state_conflict")
         review = sql.execute("""
             SELECT c.cycle, c.effective_version, c.draft_sha256, c.evidence_link_id::text,
                    command.assignment_sequence
@@ -106,6 +106,12 @@ class ReviewPublicationPostgres:
             """, (actor.user_id, actor.tenant_id, rec_id)).fetchone()
         if review is None:
             raise ReviewError(404, "not_found")
+        attempt.resource_id = rec_id
+        # Only the assigned reviewer may learn that the result is stale.
+        if sql.execute("""
+            SELECT 1 FROM measure.result_status_event WHERE (tenant_id, run_id) = (%s, %s)
+            """, (actor.tenant_id, run_id)).fetchone() is not None:
+            raise ReviewDenied("state_conflict")
         cycle, effective_version, draft_hash, evidence_link, assignment_sequence = review
         if sql.execute("""
             SELECT 1 FROM decision.review
@@ -113,17 +119,12 @@ class ReviewPublicationPostgres:
             """, (actor.tenant_id, rec_id, cycle)).fetchone() is not None:
             raise ReviewDenied("state_conflict")
         now, = sql.execute("SELECT clock_timestamp()").fetchone()
-        trainer_ids = sql.execute("""
-            SELECT DISTINCT user_id::text FROM core.staff_assignment
-            WHERE (tenant_id, program_id, cohort_id, duty) = (%s, %s, %s, 'trainer')
-              AND validity @> %s AND revoked_at IS NULL
-            """, (actor.tenant_id, program, cohort, now)).fetchall()
         scope = ReviewScope(actor.tenant_id, program, cohort, rec_id)
         try:
             requester_id = str(UUID(self._resolve_requester(sql, scope)))
         except (AttributeError, TypeError, ValueError):
             raise ReviewDenied("review_authority_unavailable") from None
-        party_ids = (drafter_id, requester_id, *(value for value, in trainer_ids))
+        party_ids = review_party_accounts(sql, scope, drafter_id=drafter_id, requester_id=requester_id)
         binding, parties = independent_reviewer_binding(
             sql, tenant_id=actor.tenant_id, reviewer_id=actor.user_id,
             party_ids=party_ids,

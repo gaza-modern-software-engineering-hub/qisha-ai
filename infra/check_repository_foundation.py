@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 EXPECTED_ORIGIN = "github.com/gaza-modern-software-engineering-hub/qisha-ai"
 
 # Exact normalized Git index paths, SHA-256, byte length and format.
-# Replace a pin only after an explicit human review of the new artifact.
+# Replace a pin only after an independent artifact review under ENGINEERING.md.
 REVIEWED_SHOWCASE = {
     "assets/branding/qisha-logo.png": (
         "15033dda3605b5f5bc118a718a1a92477ede7e76fcff4060e05c685e841b2c0e", 12366, "png",

@@ -36,6 +36,13 @@ def resolve_staff_person(sql, *, tenant_id, account_id):
     return resolve(sql, tenant_id=tenant_id, account_id=account_id)
 
 
+def resolve_staff_party(sql, *, tenant_id, account_id):
+    """Resolve the last verified identity of a party that is not acting."""
+    from .staff_identity_postgres import resolve_staff_party as resolve
+
+    return resolve(sql, tenant_id=tenant_id, account_id=account_id)
+
+
 def postgres_step_up_deadline(sql, authority):
     """Resolve the step-up expiry of a current PostgreSQL session authority."""
     from .authority_postgres import current_step_up_deadline

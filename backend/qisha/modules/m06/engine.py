@@ -4,20 +4,24 @@ from datetime import datetime
 from fractions import Fraction
 from re import fullmatch
 
+from .completion import attainment, coverage
+
 _MAX_VALUE = 10**6
 _MAX_COMPONENT_BITS = (10**32).bit_length()
+# Escaped so that a wrong code page cannot corrupt it again.
+_ARABIC_DECIMAL = "\u066b"
 
 
 def _exact(value, *, separator="."):
     if type(value) is str:
-        if len(value) > 32 or separator not in (".", ",", "ط·آ¸ط¢آ«"):
+        if len(value) > 32 or separator not in (".", ",", _ARABIC_DECIMAL):
             raise ValueError("invalid_exact_decimal")
         # The import boundary already checks digit script and declared separator.
-        if not fullmatch(r"[+-]?\d+(?:[.,ط·آ¸ط¢آ«]\d+)?", value):
+        if not fullmatch(r"[+-]?\d+(?:[.,\u066b]\d+)?", value):
             raise ValueError("invalid_exact_decimal")
-        if any(mark in value and mark not in (separator, "ط·آ¸ط¢آ«") for mark in ".,"):
+        if any(mark in value and mark not in (separator, _ARABIC_DECIMAL) for mark in ".,"):
             raise ValueError("invalid_exact_decimal")
-        value = Fraction(value.replace(separator, ".").replace("ط·آ¸ط¢آ«", "."))
+        value = Fraction(value.replace(separator, ".").replace(_ARABIC_DECIMAL, "."))
     elif type(value) is int:
         if abs(value) > _MAX_VALUE:
             raise ValueError("exact_value_out_of_bounds")
@@ -77,6 +81,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
 
     exclusions = Counter()
     first_result = None
+    raw_pre = set()
     attempts = defaultdict(lambda: defaultdict(set))
     for obs in observations:
         member, occasion = obs.get("member"), obs.get("occasion")
@@ -88,16 +93,30 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
         if obs.get("score") is None:
             continue
         value = _exact(obs["score"], separator=obs.get("separator", "."))
+        kind = obs.get("value_kind")
+        if kind not in (None, "raw", "normalized"):
+            raise ValueError("invalid_value_kind")
+        if not raw_only and kind == "raw":
+            if occasion == "pre":
+                raw_pre.add(member)
+                exclusions["EX-PRE-INCOMPATIBLE"] += 1
+            else:
+                exclusions["EX-NO-BOUNDS"] += 1
+            continue
+        if raw_only and kind == "normalized":
+            exclusions["EX-PRE-INCOMPATIBLE" if occasion == "pre"
+                       else "EX-POST-VERSION-MISMATCH"] += 1
+            continue
         when, seq = obs.get("assessed_at"), obs.get("attempt_seq", 1)
         if ((when is not None and (not isinstance(when, datetime) or when.utcoffset() is None))
                 or type(seq) is not int or not 1 <= seq <= 2**31 - 1):
             raise ValueError("invalid_attempt")
         if when is not None and (first_result is None or when < first_result):
             first_result = when
-        if not raw_only and not low <= value <= high:
+        if not raw_only and not (0 <= value <= 100 if kind == "normalized" else low <= value <= high):
             exclusions["EX-INVALID-RANGE"] += 1
             continue
-        normalized = value if raw_only else 100 * (value - low) / (high - low)
+        normalized = value if raw_only or kind == "normalized" else 100 * (value - low) / (high - low)
         attempts[member, occasion][when, seq].add(normalized)
 
     if first_result is None or (policy_approved_at is not None
@@ -114,7 +133,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
             continue
         if pre is not None:
             pairs.append(post - pre)
-        elif (member, "pre") not in attempts:
+        elif member not in raw_pre and (member, "pre") not in attempts:
             exclusions["EX-MISSING-PRE"] += 1
         if target is not None:
             valid = applicability.get(member, universal_applicability)
@@ -132,7 +151,7 @@ def compute(*, eligible, observations, target=None, bounds=("0", "100"),
     return _metrics(
         status=status, members=members, compatibility=compatibility,
         target=target, bounds=bounds, raw_unit=raw_unit, E=len(members), K=len(pairs), V=len(posts),
-        A=sum(post >= target for post in posts),
+        A=sum(attainment(post, target)["met"] for post in posts),
         sum_delta=sum(pairs, Fraction(0)), sum_post=sum(posts, Fraction(0)),
         sum_gap=sum((max(0, target - post) for post in posts), Fraction(0)),
         exclusions=dict(sorted(exclusions.items())),
@@ -147,9 +166,9 @@ def _metrics(**result):
         **result,
         "improvement_pp": delta if not raw else None,
         "improvement_raw": delta if raw else None,
-        "pair_coverage_pct": 100 * Fraction(K, E) if E else None,
-        "evidence_coverage_pct": 100 * Fraction(V, E) if E and not raw else None,
-        "attainment_pct": 100 * Fraction(A, V) if V else None,
+        "pair_coverage_pct": 100 * coverage(E, K).get("value") if E else None,
+        "evidence_coverage_pct": 100 * coverage(E, V).get("value") if E and not raw else None,
+        "attainment_pct": 100 * coverage(V, A).get("value") if V else None,
         "mean_post_pct": result["sum_post"] / V if V else None,
         "mean_gap_pp": result["sum_gap"] / V if V else None,
         "missing_or_insufficient": None if raw else E - V,

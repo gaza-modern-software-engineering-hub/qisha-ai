@@ -1,9 +1,13 @@
 """Transactional cohort import adapter for the disposable synthetic profile."""
 from hashlib import sha256
+from logging import getLogger
 from uuid import uuid4
 
 from .import_gate import template_content_sha256
 from .lifecycle import Conflict, fingerprint
+
+
+_LOGGER = getLogger(__name__)
 
 
 class Stale(Conflict):
@@ -63,10 +67,7 @@ class Store:
             db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4))",
                        (actor[0] + ":" + lock_key,))
         if check:
-            try:
-                self._check(db, scope, action, actor)
-            except PermissionError:
-                raise _Denied(actor, action) from None
+            self._check(db, scope, action, actor)
         return actor
 
     def _audit_denial(self, scope, denied, batch=None):
@@ -79,29 +80,39 @@ class Store:
                 except _Denied:
                     tenant, actor = denied.actor
                 if (tenant, actor) != denied.actor:
-                    return
+                    raise PermissionError
                 append_import_denial(db, tenant, actor,
                                      denied.action if isinstance(denied.action, str) else "read",
                                      batch)
-        except Exception:
-            pass
+        except Exception as error:
+            # Class name only: driver messages can carry row values.
+            _LOGGER.error("import.denial_audit_failed %s", type(error).__name__)
 
     def _read_role(self, db, scope, action, actor):
         role = db.execute("""
             SELECT app.status_read_role(%s,%s,%s,%s,%s)
         """, (scope["program_id"], scope["cohort_id"], action[1], *actor)).fetchone()[0]
-        if role is None or self.current(db, scope, action, actor) is not True:
+        try:
+            allowed = role is not None and self.current(db, scope, action, actor) is True
+        except PermissionError:
+            allowed = False
+        if not allowed:
             raise _Denied(actor, action)
         return role
 
     def _check(self, db, scope, action, actor):
         if isinstance(action, tuple) and action[1] in ("quarantine", "case", "trainees"):
             return self._read_role(db, scope, action, actor)
-        if (db.execute("SELECT app.import_actor()::text").fetchone()[0] != actor[1]
-                or not db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
-                                  (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
-                or self.current(db, scope, action, actor) is not True):
-            raise PermissionError
+        try:
+            allowed = (
+                db.execute("SELECT app.import_actor()::text").fetchone()[0] == actor[1]
+                and db.execute("SELECT app.import_scope_allowed(%s,%s,%s)",
+                               (scope["program_id"], scope["cohort_id"], action == "commit")).fetchone()[0]
+                and self.current(db, scope, action, actor) is True)
+        except PermissionError:
+            allowed = False
+        if not allowed:
+            raise _Denied(actor, action)
 
     def create(self, scope, template, key, destination=None):
         if not isinstance(key, str) or not key.strip():
@@ -266,8 +277,10 @@ class Store:
                                      for i, row in enumerate(data["rows"], 1)])
                 changed = db.execute("""
                     UPDATE "import".import_batch SET state='staged', version=version+1,
-                    source_sha256=%s, rows_read=%s, trailing_blanks=%s WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
-                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"], tenant, batch))
+                    source_sha256=%s, rows_read=%s, trailing_blanks=%s, header_order=%s
+                    WHERE tenant_id=%s AND id=%s AND state='awaiting_upload'
+                """, (data["source_sha256"], data["rows_read"], data["trailing_blanks"],
+                      list(data["header_order"]), tenant, batch))
                 if changed.rowcount != 1:
                     raise Conflict
                 return True
@@ -362,8 +375,8 @@ class Store:
                 version = prior.version
             new = cancel(prior, version) if action == "cancel" else request(prior, action, version, counts)
             if new.job:
-                db.execute("INSERT INTO core.job(tenant_id,id,cohort_id) VALUES (%s,%s,%s)",
-                           (tenant, new.job, scope["cohort_id"]))
+                db.execute("INSERT INTO core.job(tenant_id,id,cohort_id,type) VALUES (%s,%s,%s,%s)",
+                           (tenant, new.job, scope["cohort_id"], "import." + action))
             changed = db.execute("""
                 UPDATE "import".import_batch SET state=%s,version=%s,job_id=%s,requested_by=%s
                 WHERE tenant_id=%s AND id=%s AND version=%s
@@ -404,7 +417,7 @@ class Store:
                 AND b.creator=%s AND (%s::uuid IS NULL OR b.id=%s) ORDER BY b.id
             """, (tenant, scope["program_id"], scope["cohort_id"], actor, batch, batch)).fetchall()
             if batch and not rows:
-                raise PermissionError
+                raise _Denied((tenant, actor), action)
             data = []
             for uid, state, version, template, code, source, validation, rejection, ref, n, blanks, job in rows:
                 item = dict(id=uid, state=_public_state(state), version=version, template_version_id=template,
@@ -421,24 +434,55 @@ class Store:
                         if validation and state in ("validated", "commit_pending", "committed", "commit_failed"):
                             item["fate_counts"] = dict(validation["result"]["counts"])
                 elif view != "summary":
-                    raise PermissionError
+                    raise _Denied((tenant, actor), action)
                 data.append(item)
             if view != "summary":
                 data = []
                 if state not in ("discarded", "expired", "rejected", "validating", "validation_failed") and validation:
+                    if view == "diagnostics":
+                        data = [dict(row_locator=locator, column_position=position, permitted_header=header,
+                                     reason_code=reason, fate=fate, severity="error")
+                                for locator, position, header, reason, fate in db.execute("""
+                            SELECT row_locator,column_position,permitted_header,reason_code,fate
+                            FROM "import".row_diagnostic
+                            WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
+                        """, (tenant, batch))]
+                        self._check(db, scope, action, (tenant, actor))
+                        return data
                     fates = validation["result"]["fates"]
                     for rid, locator, cells in db.execute("""
                         SELECT id::text,row_locator,cells FROM "import".source_record
                         WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
                     """, (tenant, batch)):
                         fate = fates[locator-1]
-                        if view == "records" and fate != "duplicate_collapsed":
+                        if fate != "duplicate_collapsed":
                             data.append(dict(id=rid, row_locator=locator, permitted_cells=cells, status=fate))
-                        if view == "diagnostics" and fate != "accepted":
-                            reason = validation["reasons"][locator-1]
-                            data.append(dict(row_locator=locator, reason_code=reason, fate=fate, severity="error"))
             self._check(db, scope, action, (tenant, actor))
             return data[0] if batch and view == "summary" else data
+
+    def read_job(self, scope, job):
+        """API-M-10 for the job actor; an unknown and a foreign job look the same."""
+        try:
+            with self.connect() as db, db.transaction():
+                action = ("read", "job", job)
+                tenant, actor = self._bind(db, scope, action)
+                row = db.execute("""
+                    SELECT b.id::text,s.type,s.state,s.attempts,s.max_attempts,s.outcome_code
+                    FROM "import".command c
+                    JOIN "import".import_batch b ON (b.tenant_id,b.id)=(c.tenant_id,c.batch_id)
+                    CROSS JOIN LATERAL app.import_job_status(c.job_id) s
+                    WHERE c.tenant_id=%s AND c.actor=%s AND c.job_id=%s
+                      AND b.program_id=%s AND b.cohort_id=%s
+                """, (tenant, actor, job, scope["program_id"], scope["cohort_id"])).fetchone()
+                if not row or row[1] is None:
+                    raise _Denied((tenant, actor), action)
+                self._check(db, scope, action, (tenant, actor))
+                batch, kind, state, attempts, bound, outcome = row
+                return {"job_id": job, "type": kind, "state": state, "attempts": attempts,
+                        "max_attempts": bound, "outcome_code": outcome, "resource_id": batch}
+        except _Denied as denied:
+            self._audit_denial(scope, denied)
+            raise PermissionError from None
 
     def _cases(self, db, scope, tenant, *, batch=None, case=None,
                after=None, limit=201, status_only=False):

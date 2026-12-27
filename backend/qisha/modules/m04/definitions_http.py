@@ -13,7 +13,7 @@ from uuid import uuid4
 from qisha.modules.m02.ports import create_skill_definition_access
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
-from .measurement import check_links, overlaps, snapshot, validate
+from .measurement import check_links, overlaps, raw_snapshot, snapshot, validate
 from .skill_definition import (
     content_text,
     Rejected, Skill, canonical, fingerprint, identifier, scope_json,
@@ -21,7 +21,7 @@ from .skill_definition import (
 )
 
 
-_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies)"
+_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies|rubrics|assessment-occurrences)"
           r"(?:/([^/]+)(?:/(submit|approve|reject|retire|new-version|versions))?)?")
 
 
@@ -114,6 +114,7 @@ class _MemoryDefinitionStore:
         self.natural_keys = set()
         self.replays = {}
         self.justifications = {}
+        self.approval_times = {}
         self.reason_codes = frozenset(reason_codes)
 
     def reason_allowed(self, status, code, *, kind="skills"):
@@ -127,11 +128,20 @@ class _MemoryDefinitionStore:
     def request(self, actor):
         yield
 
+    def rubric_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
+
+    def occurrence_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
+
     def rows(self, tenant, kind):
         return [s for s in self.skills.values() if s.tenant_id == tenant and s.kind == kind]
 
     def get(self, tenant_id, skill_id):
         return self.skills.get((tenant_id, skill_id))
+
+    def approval_time(self, tenant_id, definition_id):
+        return self.approval_times.get((tenant_id, definition_id))
 
     def replay(self, key, now):
         receipt = self.replays.get(key)
@@ -161,6 +171,8 @@ class _MemoryDefinitionStore:
             return "unavailable"
         if event.justification_ref is not None:
             self.justifications[(updated.tenant_id, event.justification_ref)] = reason_note
+        if updated.status == "approved":
+            self.approval_times[(updated.tenant_id, updated.id)] = event.occurred_at
         self.skills[(updated.tenant_id, updated.id)] = updated
         return "saved"
 
@@ -290,10 +302,12 @@ class _DefinitionsHandler:
         return _problem(code, headers, request_id, errors=errors)
 
     def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None,
-                        import_fields=False):
+                        import_fields=False, definition_bundle=False, instrument_id=None):
         """Resolve approved versions and optionally project typed T-08 fields internally."""
         headers = self._access.normalize_headers(headers)
-        if headers is None or not identifier(target_id) or not identifier(policy_id):
+        raw_request = target_id is None and identifier(instrument_id)
+        normalized_request = identifier(target_id) and instrument_id is None
+        if headers is None or not (raw_request or normalized_request) or not identifier(policy_id):
             raise Rejected("malformed_request")
         try:
             with self._access.session(headers, write=False) as (actor, failure):
@@ -302,12 +316,17 @@ class _DefinitionsHandler:
                 with self._lock, self._store.request(actor):
                     def read(key):
                         row = self._store.get(actor.tenant_id, key)
-                        if (row is None or (actor.tenant_id, *row.scope) not in self._scopes
-                                or (destination is not None
-                                    and destination != (actor.tenant_id, *row.scope))):
+                        if row is None:
+                            raise Rejected("not_found")
+                        row_scope = (actor.tenant_id, *row.scope)
+                        effective = row_scope if destination is None else destination
+                        inherited = (len(effective) == 4 and effective[:3] == row_scope[:3]
+                                     and row.scope[2] is None and effective[3] is not None)
+                        if (row_scope not in self._scopes or effective not in self._scopes
+                                or (effective != row_scope and not inherited)):
                             raise Rejected("not_found")
                         fault = self._access.fault(
-                            actor, kind=row.kind, scope=row.scope, definition_id=row.id,
+                            actor, kind=row.kind, scope=effective[1:], definition_id=row.id,
                             state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
                             review_operation="snapshot",
                         )
@@ -316,13 +335,35 @@ class _DefinitionsHandler:
                         return row
 
                     try:
-                        versions = snapshot(target_id, policy_id, as_of, read)
+                        versions = (raw_snapshot(instrument_id, policy_id, as_of, read) if raw_request
+                                    else snapshot(target_id, policy_id, as_of, read))
+                        if definition_bundle:
+                            if destination is None:
+                                raise Rejected("not_found")
+                            rows = {kind: read(ref["id"]) for kind, ref in versions.items()}
+                            policy_time = self._store.approval_time(actor.tenant_id, policy_id)
+                            if policy_time is None:
+                                raise Rejected("unavailable")
+                            instrument = rows["instruments"]
+                            return {"scope": destination, "versions": versions,
+                                    "content": {kind: row.content for kind, row in rows.items()},
+                                    "instrument": (instrument.code, instrument.def_version),
+                                    "policy_approved_at": policy_time,
+                                    "definition_scope": (actor.tenant_id, *rows["instruments" if raw_request else "targets"].scope),
+                                    **({"measurement_mode": "raw_units"} if raw_request else {})}
                         if not import_fields:
                             return versions
                         if destination is None:
                             raise Rejected("not_found")
                         instrument = read(versions["instruments"]["id"])
                         content = loads(instrument.content)
+                        if raw_request:
+                            return versions, {
+                                "instrument": [instrument.code, instrument.def_version],
+                                "items": [item["item_version_id"] for item in content["items"]],
+                                "bounds": None, "raw_unit": content["raw_unit"],
+                                "measurement_mode": "raw_units",
+                            }
                         return versions, {
                             "instrument": [instrument.code, instrument.def_version],
                             "items": [item["item_version_id"] for item in content["items"]],
@@ -556,7 +597,7 @@ class _DefinitionsHandler:
         decision = method == "POST" and subpath in ("approve", "reject", "retire")
         # Skill D-06 preserves the D-03 visibility check under its shared legacy grant.
         decision_visibility = decision and (
-            kind in ("instruments", "attempt-policies")
+            kind in ("instruments", "attempt-policies", "assessment-occurrences")
             or (skill.scope[2] is not None and (kind != "skills" or subpath != "approve"))
         )
         visibility_operation = subpath if decision_visibility or not decision else "detail"
@@ -705,8 +746,12 @@ class _DefinitionsHandler:
                 except Rejected as error:
                     return self._deny(error.code, actor, now, action, headers, request_id,
                                       skill=skill, errors=error.errors)
-                if (subpath == "approve" and skill.kind == "targets"
-                        and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind))):
+                if subpath == "approve" and (
+                        (skill.kind in ("targets", "rubrics")
+                         and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind)))
+                        or (skill.kind == "rubrics" and not self._store.rubric_approvable(skill))
+                        or (skill.kind == "assessment-occurrences"
+                            and not self._store.occurrence_approvable(skill))):
                     return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,

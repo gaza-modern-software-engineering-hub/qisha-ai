@@ -7,23 +7,31 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Callable
 
+from qisha.modules.m00.ports import run_job_worker
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
-    create_canonical_roster_access, create_postgres_account_state_handler,
-    create_postgres_coordination_authority, create_postgres_feedback_authority,
-    create_postgres_governance_handler, create_postgres_review_authority, create_postgres_teach_results_handler,
+    create_canonical_roster_access, create_postgres_account_state_handler, create_postgres_audit_authority,
+    create_postgres_coordination_authority, create_postgres_feedback_authority, create_postgres_followup_authority,
+    create_postgres_governance_handler, create_postgres_loop_authority, create_postgres_review_authority, create_postgres_teach_results_handler,
+    postgres_request_context,
 )
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
 from qisha.modules.m05.ports import create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
-from qisha.modules.m08.ports import create_postgres_feedback_command
-from qisha.modules.m09.ports import (
-    create_postgres_coordination_command, create_postgres_review_publication, create_review_authority,
+from qisha.modules.m08.ports import (
+    create_postgres_feedback_command, generate_drafts, generation_requester, link_feedback,
 )
-from qisha.modules.m12.ports import append_postgres_event, local_audit_binding
+from qisha.modules.m09.ports import (
+    create_decisions_app, create_followups_app, create_generation_jobs_app, create_postgres_coordination_command,
+    create_postgres_decision_loop,
+    create_postgres_review_publication, create_review_authority,
+)
+from qisha.modules.m12.ports import (
+    append_postgres_event, create_audit_http_app, create_postgres_audit_service, local_audit_binding,
+)
 
 
 def create_local_program_store(directory, *, checkpoint=None):
@@ -83,11 +91,76 @@ def create_postgres_import_profile(**bindings):
     return create_import_profile(**bindings)
 
 
+def run_import_worker(*, open_dispatcher, open_worker, run_worker, worker_current, **options):
+    """Process accepted imports until SIGINT or SIGTERM; the leased job finishes first.
+
+    ``run_worker`` is the third value of ``create_postgres_import_profile``. Both
+    connection factories return autocommit connections on their own login. No
+    entry point in this repository calls this yet; a deployment binder must.
+    """
+    run_job_worker(open_dispatcher, open_worker,
+                   lambda db, proof, job: run_worker(db, proof, job, worker_current), **options)
+
+
 def create_postgres_definitions_profile(*, application_dsn, open_application, session_policy, **options):
     """Compose L2 skill definitions on the tenant-bound INT-001 transaction factory."""
     return create_postgres_definitions_routes(application_dsn=application_dsn,
         open_application=open_application, session_policy=session_policy,
         staff_reader=create_postgres_staff_reader, **options)
+
+_DEFINITIONS = "/api/v1/definitions/"
+_MAX_DEFINITION_BODY = 192 * 1024  # 128 KiB of content plus its envelope
+_DEFINITION_TITLES = {400: "Invalid request", 413: "Request too large"}
+
+
+_COMPETENCY = re.compile(r"/api/v1/(assessor-scores|competency-decisions(/[^/]+)?)")
+
+
+def create_postgres_competency_app(**bindings):
+    from qisha.modules.m10.ports import create_competency_app
+    return create_competency_app(**bindings)
+
+
+def _finite_only(_):
+    raise ValueError("non_finite_number")
+
+
+def create_definitions_app(handler):
+    """WSGI transport for the M04 definition handler, which owns authority and audit."""
+    def app(env, start_response):
+        def send(status, headers, payload):
+            body = json.dumps(payload).encode("utf-8")
+            start_response(f"{status} {HTTPStatus(status).phrase}",
+                           [*headers.items(), ("Content-Length", str(len(body)))])
+            return [body]
+
+        def refuse(status):
+            return send(status, {"Content-Type": "application/problem+json", "Cache-Control": "no-store"},
+                        {"type": "about:blank", "status": status, "code": "bad_request",
+                         "title": _DEFINITION_TITLES[status], "request_id": env.get("qisha.request_id", "")})
+
+        try:
+            length = int(env.get("CONTENT_LENGTH") or 0)
+            if length < 0:
+                return refuse(400)
+            if length > _MAX_DEFINITION_BODY:
+                return refuse(413)
+            raw = env["wsgi.input"].read(length) if length else b""
+            body = json.loads(raw, parse_constant=_finite_only) if raw else None
+            if len(raw) != length or (raw and not isinstance(body, dict)):
+                return refuse(400)
+        except (ValueError, RecursionError):
+            return refuse(400)
+        headers = {key[5:].replace("_", "-").title(): value
+                   for key, value in env.items() if key.startswith("HTTP_")}
+        if env.get("CONTENT_TYPE"):
+            headers["Content-Type"] = env["CONTENT_TYPE"]
+        query = env.get("QUERY_STRING", "")
+        path = env.get("PATH_INFO", "") + ("?" + query if query else "")
+        return send(*handler(env["REQUEST_METHOD"], path, headers, body))
+
+    return app
+
 
 _MESSAGES = {
     "unauthenticated": ("Authentication required", "المصادقة مطلوبة"),
@@ -109,6 +182,7 @@ _ROUTES = {
        ("mfa", "role-switch", "reauth", "logout", "revoke-others")},
 }
 _MAX_BODY = 64 * 1024
+_EXPORTS = re.compile(r"/api/v1/(?:reports/[^/]+/exports|export-requests)")
 _CSRF_COOKIE = "__Host-qisha_csrf"
 
 
@@ -153,7 +227,16 @@ def _valid_factor(data):
             and isinstance(assertion, str) and 1 <= len(assertion) <= 4096)
 
 
-def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=None):
+_FOLLOW_UPS = re.compile(r"/api/v1/(?:corrective-actions/[^/]+/follow-ups|follow-ups/[^/]+(?:/outcome)?)")
+_DECISIONS = re.compile(
+    r"/api/v1/(?:recommendation-generations|reviews/[^/]+/corrective-actions|corrective-actions(?:/[^/]+)?"
+    r"|recommendations(?:/[^/]+(?:/(?:feedback-evidence|reviewer-assignment|reviews|escalations|loop-events))?)?)")
+
+
+def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, locale_app=None, retention_app=None,
+               reports_app=None, passport_app=None, exports_app=None, definitions_app=None, competency_app=None,
+               followups_app=None, decisions_app=None, jobs_app=None,
+               allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
     A trusted optional limiter returns a positive Retry-After delay or None.
@@ -196,12 +279,71 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
         if method == "OPTIONS":
             if origin not in allowed_origins:
                 return error(403, "csrf_rejected")
+            allowed = "Content-Type, X-CSRF-Token"
+            if path == "/api/v1/reports":
+                allowed += ", Idempotency-Key"
+            elif _FOLLOW_UPS.fullmatch(path) or _DECISIONS.fullmatch(path):
+                allowed += ", Idempotency-Key, If-Match"
+            elif definitions_app is not None and path.startswith(_DEFINITIONS):
+                allowed += ", Idempotency-Key, If-Match"
+            elif competency_app is not None and _COMPETENCY.fullmatch(path):
+                allowed += ", Idempotency-Key"
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
-                                       ("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")])
+                                       ("Access-Control-Allow-Headers", allowed)])
         if route is None:
+            mounted = None
+            reports = path == "/api/v1/reports" or path.startswith("/api/v1/reports/")
+            exports = exports_app is not None and _EXPORTS.fullmatch(path) is not None
+            if path == "/api/v1/calculation-runs" or path.startswith("/api/v1/calculation-runs/"):
+                mounted = results_app
+            elif exports:
+                mounted = exports_app
+            elif reports:
+                mounted = reports_app
+            elif path.startswith(_DEFINITIONS):
+                mounted = definitions_app
+            elif _COMPETENCY.fullmatch(path):
+                mounted = competency_app
+            elif path in ("/api/v1/i18n/catalog", "/api/v1/me/preferences"):
+                mounted = locale_app
+            elif _FOLLOW_UPS.fullmatch(path):
+                mounted = followups_app
+            elif _DECISIONS.fullmatch(path):
+                mounted = decisions_app
+            elif path == "/api/v1/me/passport":
+                mounted = passport_app
+            generation_jobs = jobs_app is not None and method == "GET" and path.startswith("/api/v1/jobs/")
+            if mounted is not None or generation_jobs:
+                extra = [("Vary", "Origin")] if allowed_origins else []
+                if origin in allowed_origins:
+                    extra += [("Access-Control-Allow-Origin", origin),
+                              ("Access-Control-Allow-Credentials", "true")]
+                    if exports:
+                        extra.append(("Access-Control-Expose-Headers", "Content-Disposition"))
+                    elif reports:
+                        extra.append(("Access-Control-Expose-Headers", "Idempotent-Replayed"))
+                    elif mounted in (followups_app, decisions_app):
+                        extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
+                    elif path.startswith(_DEFINITIONS):
+                        extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
+                    elif _COMPETENCY.fullmatch(path):
+                        extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
+                shared = lambda status, headers: start_response(status, [*headers, *extra])
+                if mounted is not None:
+                    return mounted(env, shared)
+                # Any other job, known or not, is the import application's to answer and audit.
+                answer = jobs_app(env, shared, final=import_app is None)
+                if answer is not None:
+                    return answer
+            if retention_app is not None and path == "/api/v1/retention-schedules":
+                return retention_app(env, start_response)
+            if audit_app is not None and (
+                    path in ("/api/v1/audit-events", "/api/v1/audit/chain-status")
+                    or path.startswith("/api/v1/audit-events/")):
+                return audit_app(env, start_response)
             if import_app is not None and (
                     path in ("/api/v1/import-batches", "/api/v1/quarantine-cases")
-                    or path.startswith(("/api/v1/import-batches/", "/api/v1/quarantine-cases/"))
+                    or path.startswith(("/api/v1/import-batches/", "/api/v1/quarantine-cases/", "/api/v1/jobs/"))
                     or (path.startswith("/api/v1/programs/") and path.endswith("/trainees"))):
                 return import_app(env, start_response)
             return error(404, "not_found")
@@ -242,11 +384,12 @@ def create_app(*, sessions, import_app=None, allowed_origins=(), retry_after=Non
                 return error(503, "unavailable")
             if status == "csrf_rejected":
                 return error(403, "csrf_rejected")
-            if status == "reauth_required":
-                return error(403 if route == "role-switch" else 401, "reauth_required")
             if route == "role-switch":
-                return denied()
-            return error(401, "invalid_credentials" if reason == "invalid_credentials" else "unauthenticated")
+                return error(403, "reauth_required") if status == "reauth_required" else denied()
+            # Refusals share one code per route, so they never confirm a password.
+            # The cause is recorded in the audit event only.
+            uniform = route == "login" or reason == "invalid_credentials"
+            return error(401, "invalid_credentials" if uniform else "unauthenticated")
 
 
         try:
@@ -356,7 +499,48 @@ def create_postgres_reviewer_coordination(*, connect, resolve_context, prove_rel
     )
 
 
-def create_postgres_review_publication_command(*, connect, resolve_requester, validate_content, prove_release):
+def _recorded_requester(sql, scope):
+    return generation_requester(sql, tenant_id=scope.tenant_id, recommendation_id=scope.recommendation_id)
+
+
+def create_postgres_followups_app(*, open_application, session_policy):
+    """C-16/C-17/C-18 with canonical R19 authority; measured outcomes stay withheld."""
+    return create_followups_app(
+        open_application=open_application, session_policy=session_policy,
+        authorize=create_postgres_followup_authority(
+            reader_factory=create_postgres_staff_reader, record_event=append_postgres_event,
+        ))
+
+
+def _loop_authority():
+    return create_postgres_loop_authority(
+        reader_factory=create_postgres_staff_reader, record_event=append_postgres_event)
+
+
+def create_postgres_decisions_app(*, open_application, session_policy):
+    """C-01 to C-07 and C-10 to C-13 on persisted authority."""
+    return create_decisions_app(
+        open_application=open_application, session_policy=session_policy,
+        generate=generate_drafts, link_feedback=link_feedback, authorize=_loop_authority())
+
+
+def create_postgres_generation_jobs_app(*, open_application, session_policy):
+    """The caller's own C-01 jobs for API-M-10."""
+    return create_generation_jobs_app(
+        open_application=open_application, session_policy=session_policy, authorize=_loop_authority())
+
+
+def create_postgres_decision_loop_command(*, connect, validate_reason):
+    """Build the unmounted C-10 command. The mounted one is that of migration 057."""
+    return create_postgres_decision_loop(
+        connect, resolve_requester=_recorded_requester, validate_reason=validate_reason,
+        authorize=create_postgres_review_authority(
+            reader_factory=create_postgres_staff_reader, record_event=append_postgres_event,
+        ),
+    )
+
+
+def create_postgres_review_publication_command(*, connect, validate_content, prove_release):
     """Build the unmounted C-06 command with canonical PostgreSQL authority."""
     permit = create_postgres_review_authority(
         reader_factory=create_postgres_staff_reader, record_event=append_postgres_event,
@@ -373,7 +557,7 @@ def create_postgres_review_publication_command(*, connect, resolve_requester, va
         return create_review_authority(scope, reviewer, *facts)
 
     return create_postgres_review_publication(
-        connect, resolve_requester=resolve_requester, authorize=authorize_review,
+        connect, resolve_requester=_recorded_requester, authorize=authorize_review,
         validate_content=validate_content, prove_release=prove_release,
     )
 
@@ -386,3 +570,103 @@ def serve(app, host="127.0.0.1", port=8000):
 
     with make_server(host, port, app) as server:
         server.serve_forever()
+
+
+def create_postgres_audit_profile(*, application_dsn, open_application,
+                                  session_policy, cursor_key, retry_after=None):
+    """Compose R24 reads with the current M01/M02/M03 PostgreSQL authority."""
+    checked = check_postgres_authority_binding(
+        open_application, application_dsn, "qisha_app",
+    )
+    authority = create_postgres_audit_authority(
+        staff_reader=create_postgres_staff_reader, record_event=append_postgres_event,
+    )
+    service = create_postgres_audit_service(
+        open_application=checked, authority=authority, cursor_key=cursor_key,
+    )
+
+    def resolve_proof(environ):
+        headers = {
+            key[5:].lower().replace("_", "-"): value
+            for key, value in environ.items() if key.startswith("HTTP_")
+        }
+        _, proof, _, _ = postgres_request_context(headers, session_policy)
+        return proof
+
+    return create_audit_http_app(service=service, resolve_principal=resolve_proof, retry_after=retry_after)
+
+
+def create_postgres_aggregation_profile(*, open_application):
+    """Bind R13 aggregation to canonical database authority and committed runs."""
+    from qisha.modules.m11.ports import create_postgres_aggregation_service
+    return create_postgres_aggregation_service(open_application=open_application)
+
+
+def create_postgres_aggregate_app(*,open_application,session_policy):
+    """Mount API-M-08 using canonical session, source and receipt persistence."""
+    from qisha.modules.m11.ports import create_postgres_aggregate_app as create
+    return create(open_application=open_application,session_policy=session_policy)
+
+
+def create_postgres_results_app(*,open_application,session_policy):
+    """Calculation-run reads; disclosure is decided by the M11 release ledger."""
+    from qisha.modules.m11.ports import create_results_app
+    return create_results_app(open_application=open_application,session_policy=session_policy)
+
+
+def create_postgres_reports_app(*,open_application,session_policy):
+    """Report snapshots; every value comes from a replayed M11 release.
+
+    Decision traces need their own recorded decision on the drafts (R16) of the report's group.
+    """
+    from qisha.modules.m11.ports import create_reports_app
+    authorize = _loop_authority()
+
+    def authorize_traces(sql, proof, scope):
+        return authorize(sql, {"session_proof": proof}, "API-C-02", {**scope, "level": "group"})
+
+    return create_reports_app(open_application=open_application,session_policy=session_policy,
+                              authorize_traces=authorize_traces)
+
+
+def create_postgres_exports_app(*,open_application,session_policy,retry_after=None):
+    """CSV exports of stored reports, and their history; both need a replayable release."""
+    from qisha.modules.m11.ports import create_exports_app
+    return create_exports_app(open_application=open_application,session_policy=session_policy,
+                              retry_after=retry_after)
+
+
+def create_postgres_retention_app(*, open_application, session_policy):
+    """Retention schedule list and non-effective proposals; approval stays closed."""
+    from qisha.modules.m14.ports import create_retention_app
+    return create_retention_app(open_application=open_application, session_policy=session_policy)
+
+
+def create_postgres_passport_app(*, open_application, session_policy):
+    """The signed-in trainee's own Passport; no staff view, decision or download."""
+    from qisha.modules.m10.ports import create_passport_app
+    return create_passport_app(open_application=open_application, session_policy=session_policy)
+
+
+def create_postgres_locale_app(*, open_application, session_policy):
+    """Catalogue read and own display preferences on the current M01 session."""
+    from qisha.modules.m02.ports import postgres_current_session
+    from qisha.modules.m15.ports import create_locale_app
+
+    return create_locale_app(
+        open_application=open_application, current_session=postgres_current_session,
+        request_context=lambda headers: postgres_request_context(headers, session_policy)[:3])
+
+
+def create_metrics_profile(*,service,resolve_principal,permit,proof_key):
+    """PR46 read adapter. Every disclosure stays withheld: no M11 release-history proof exists."""
+    if service is None or not all(callable(value) for value in (resolve_principal,permit)) or not proof_key:
+        raise ValueError("metrics_bindings_required")
+    try:
+        if isinstance(proof_key,str):proof_key.encode("utf-8")
+        elif not isinstance(proof_key,bytes):raise ValueError
+    except (UnicodeError,ValueError):
+        raise ValueError("metrics_bindings_required") from None
+    from qisha.modules.m06.ports import create_metrics_app
+    return create_metrics_app(service,resolve_principal=resolve_principal,permit=permit,
+                              proof_key=proof_key,disclosure_proof=None)

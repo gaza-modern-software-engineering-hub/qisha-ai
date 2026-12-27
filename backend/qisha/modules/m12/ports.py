@@ -26,8 +26,7 @@ def _append_chained(db, *, tenant, event_type, actor, batch, outcome, reason=Non
     The per-tenant advisory lock is held only for this insert (no I/O), so
     concurrent writers serialize on the chain head, not on request work.
     """
-    from hashlib import sha256
-    from json import dumps
+    from .import_chain import import_chain_hash
     from uuid import uuid4
 
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 12))",
@@ -46,10 +45,10 @@ def _append_chained(db, *, tenant, event_type, actor, batch, outcome, reason=Non
     versions = [str(version)] if version is not None else []
     if reason in ("import_confirmation_recorded", "import_cancelled_by_request"):
         versions.append("m15.import_decision:1.1.0")
-    canonical = dumps([tenant, event_id, event_type, actor, batch, outcome, reason,
-                       versions, justification],
-                      separators=(",", ":"), sort_keys=True)
-    event_hash = sha256(bytes.fromhex(prev) + canonical.encode()).hexdigest()
+    event_hash = import_chain_hash(
+        prev, tenant, event_id, event_type, actor, batch, outcome, reason,
+        versions, justification,
+    )
     db.execute("""
         INSERT INTO audit.audit_event
         (tenant_id,id,occurred_at,event_type,actor_id,actor_role,resource_type,resource_id,
@@ -113,3 +112,17 @@ def append_postgres_event(sql, event):
         list(event.versions), event.justification_ref,
     ))
     return result.rowcount == 1
+
+
+def create_postgres_audit_service(**bindings):
+    """Compose persisted R24 chronology and chain verification."""
+    from .audit_read import create_postgres_audit_service as create
+
+    return create(**bindings)
+
+
+def create_audit_http_app(**bindings):
+    """Bind R24 service operations to the WSGI transport."""
+    from .audit_http import create_audit_app
+
+    return create_audit_app(**bindings)

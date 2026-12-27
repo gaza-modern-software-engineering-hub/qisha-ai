@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -74,6 +75,78 @@ class ModuleMapTests(unittest.TestCase):
         self.assertEqual(len(all_ids), len(set(all_ids)))
         self.assertIn("core.job", modules["m00"]["owned_logical_records"])
         self.assertIn("core.staff_assignment", modules["m03"]["owned_logical_records"])
+
+    def test_competency_sql_declares_its_storage_and_every_cross_module_object(self):
+        name = "infra/local/053_m10_competency.sql"
+        modules = self.map["modules"]
+        records = {record: module for module, info in modules.items() for record in info["owned_logical_records"]}
+        records.update({entry["identifier"]: entry["owner"] for entry in self.map["non_record_ownership"]})
+        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
+        for identifier, entry in storage.items():
+            self.assertNotIn(identifier, records)
+            self.assertEqual(entry["owner"], records[entry["implements"]], identifier)
+        known = records | {identifier: entry["owner"] for identifier, entry in storage.items()}
+        schemas = "app|audit|competency|core|defs|gov|int001_private|passport"
+        root = Path(__file__).resolve().parents[1]
+        for name, consumer in (("infra/local/053_m10_competency.sql", "m10"),
+                               ("infra/local/053_m10_competency_decisions.sql", "m10"),
+                               ("infra/local/059_m10_passport_competency.sql", "m10")):
+            sql = (root / name).read_text(encoding="utf-8")
+            sql = re.sub(r"'[^'\n]*'", "''", re.sub(r"--[^\n]*", "", sql))
+            used = {".".join(found) for found in re.findall(
+                r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', sql)}
+            own = {item for item in used
+                   if item.startswith(("competency.", "passport.")) or known.get(item) == consumer}
+            exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
+                          if (entry["consumer"], entry["migration"]) == (consumer, name)]
+            self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-002")
+            listed = {entry["identifier"]: entry for entry in exception["objects"]}
+            self.assertEqual(set(listed), used - own, name)
+            for identifier, entry in listed.items():
+                self.assertEqual(entry["owner"], known.get(identifier), identifier)
+                self.assertTrue(entry["access"])
+        self.assertEqual(storage["competency"]["owner"], "m10")
+
+    def test_passport_migration_touches_only_declared_objects(self):
+        import re
+        name = "infra/local/050_m10_passport_derivation.sql"
+        modules = self.map["modules"]
+        owners = {record: module for module, entry in modules.items()
+                  for record in entry["owned_logical_records"]}
+        storage = {entry["identifier"]: entry for entry in self.map["physical_storage"]}
+        self.assertEqual(storage["core.trainee_account"]["owner"], "m01")
+        # Physical storage names a real owner: the module that owns the record it implements.
+        records = owners | {entry["identifier"]: entry["owner"] for entry in self.map["non_record_ownership"]}
+        self.assertEqual(len(storage), len(self.map["physical_storage"]))
+        for identifier, entry in storage.items():
+            with self.subTest(storage=identifier):
+                self.assertIn(entry["owner"], modules)
+                self.assertNotIn(identifier, owners)
+                self.assertEqual(entry["owner"], records[entry["implements"]])
+        known = owners | {identifier: entry["owner"] for identifier, entry in storage.items()}
+        self.assertIn("not permitted", self.map["python_import_policy"]["unlisted_cross_module_sql"])
+
+        sql = (Path(__file__).resolve().parents[1] / name).read_text(encoding="utf-8")
+        sql = re.sub(r"'[^'\n]*'", "''", re.sub(r"--[^\n]*", "", sql))
+        schemas = "|".join(("app", "audit", "auth", "core", "decision", "defs", "gov", "import",
+                            "int001_private", "m11_private", "measure", "measurement", "passport"))
+        boundary = sql.index("CREATE FUNCTION passport.manifest_field")
+        for consumer, part in (("m01", sql[:boundary]), ("m10", sql[boundary:])):
+            with self.subTest(consumer=consumer):
+                # Every qualified name counts: reads, writes, DDL, references and calls.
+                used = {".".join(found) for found in re.findall(
+                    r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', part)}
+                own = {identifier for identifier in used if identifier.startswith("passport.") and consumer == "m10"
+                       or known.get(identifier) == consumer}
+                exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
+                              if (entry["consumer"], entry["migration"]) == (consumer, name)]
+                self.assertEqual(exception["status"], "RECORDED_EXCEPTION_BY_ENGINEERING_DECISION")
+                self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-001")
+                listed = {entry["identifier"]: entry for entry in exception["objects"]}
+                self.assertEqual(set(listed), used - own)
+                for identifier, entry in listed.items():
+                    self.assertEqual(entry["owner"], known.get(identifier))
+                    self.assertTrue(entry["access"])
 
     def test_public_interface_policy_matches_checker(self):
         policy = self.map["python_import_policy"]

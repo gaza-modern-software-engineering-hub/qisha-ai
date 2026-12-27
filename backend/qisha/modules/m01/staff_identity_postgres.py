@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from psycopg import Error as DatabaseError
 from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
 
@@ -23,7 +24,21 @@ def _require_transaction(sql):
 
 
 def resolve_staff_person(sql, *, tenant_id, account_id):
-    """Resolve a person and verified identity history under the shared M01 fence."""
+    """Resolve the current person of an acting account and its verified identity history."""
+    return _resolve(sql, tenant_id, account_id, current=True)
+
+
+def resolve_staff_party(sql, *, tenant_id, account_id):
+    """Resolve the person last verified for an account that takes no action here.
+
+    A revocation ends the use of a binding. It does not undo who the account
+    belonged to, so conflicts still count. An account without any verified
+    binding stays unknown and is refused.
+    """
+    return _resolve(sql, tenant_id, account_id, current=False)
+
+
+def _resolve(sql, tenant_id, account_id, *, current):
     _require_transaction(sql)
     with sql.cursor(row_factory=tuple_row) as cursor:
         fence = cursor.execute("""
@@ -41,7 +56,7 @@ def resolve_staff_person(sql, *, tenant_id, account_id):
             WHERE (tenant_id, account_id) = (%s, %s)
             ORDER BY revision DESC LIMIT 1
         """, (tenant_id, account_id)).fetchone()
-        if binding is None or binding[2] == "revoke":
+        if binding is None or (current and binding[2] == "revoke"):
             raise StaffIdentityUnavailable("staff_identity_unavailable")
         history = cursor.execute("""
             SELECT person_id::text FROM int001_private.identity_staff_persons(%s, %s)
@@ -53,27 +68,34 @@ def resolve_staff_person(sql, *, tenant_id, account_id):
     return StaffPersonBinding(person_id, binding[0], people)
 
 
-def request_staff_identity(sql, *, session_proof, csrf_proof, account_id, person_id,
+def _execute(connect, statement, values):
+    """Run one command that returns NULL after it has stored its own denial.
+
+    connect supplies the command's own tenant-bound transaction. It must commit
+    on a clean exit, so the refusal is raised only after that commit.
+    """
+    try:
+        with connect() as sql:
+            _require_transaction(sql)
+            with sql.cursor(row_factory=tuple_row) as cursor:
+                result, = cursor.execute(statement, values).fetchone()
+    except (DatabaseError, OSError):
+        raise StaffIdentityUnavailable("staff_identity_unavailable") from None
+    if result is None:
+        raise StaffIdentityUnavailable("staff_identity_unavailable")
+    return result
+
+
+def request_staff_identity(connect, *, session_proof, csrf_proof, account_id, person_id,
                            operation, expected_binding_id, evidence_sha256):
     """Record an attributed proposal using the trusted same-origin M01 proofs."""
-    _require_transaction(sql)
-    with sql.cursor(row_factory=tuple_row) as cursor:
-        request_id, = cursor.execute("""
-            SELECT int001_private.request_staff_identity(%s, %s, %s, %s, %s, %s, %s)::text
-        """, (session_proof, csrf_proof, account_id, person_id, operation,
-              expected_binding_id, evidence_sha256)).fetchone()
-    if request_id is None:
-        raise StaffIdentityUnavailable("staff_identity_unavailable")
-    return request_id
+    return _execute(connect, """
+        SELECT int001_private.request_staff_identity(%s, %s, %s, %s, %s, %s, %s)::text
+    """, (session_proof, csrf_proof, account_id, person_id, operation,
+          expected_binding_id, evidence_sha256))
 
 
-def approve_staff_identity(sql, *, session_proof, csrf_proof, request_id):
+def approve_staff_identity(connect, *, session_proof, csrf_proof, request_id):
     """Apply a proposed change with current evidence and separate human authority."""
-    _require_transaction(sql)
-    with sql.cursor(row_factory=tuple_row) as cursor:
-        binding_id, = cursor.execute("""
-            SELECT int001_private.approve_staff_identity(%s, %s, %s)::text
-        """, (session_proof, csrf_proof, request_id)).fetchone()
-    if binding_id is None:
-        raise StaffIdentityUnavailable("staff_identity_unavailable")
-    return binding_id
+    return _execute(connect, "SELECT int001_private.approve_staff_identity(%s, %s, %s)::text",
+                    (session_proof, csrf_proof, request_id))

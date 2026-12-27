@@ -11,15 +11,27 @@ from uuid import uuid4
 from qisha.modules.m03.contracts import canonical_id, roster_scope_key
 
 from .engine import compute
+from .engine_v1 import compute as compute_v1
+from .engine_v2 import compute as compute_v2
+from .engine_weighted import compute as compute_weighted
 from .projection import project_metrics
 
 _INPUTS = {
     "eligible", "observations", "target", "bounds", "applicability",
     "universal_applicability", "policy_approved_at", "compatibility", "raw_unit",
+    "skill_map",
 }
 _BINDINGS = {"source", "scope", "versions"}
 # A semantic engine change requires a new version and a retained handler to replay this one.
-_ENGINE_VERSION = "S1-BL-026/1"
+_ENGINE_VERSION = "S1-BL-026/3"
+# Selected explicitly by a snapshot that carries the approved weighted skill map.
+_WEIGHTED_ENGINE_VERSION = "S1-BL-026/4"
+_ENGINE_HANDLERS = {
+    "S1-BL-026/1": compute_v1, "S1-BL-026/2": compute_v2, _ENGINE_VERSION: compute,
+    _WEIGHTED_ENGINE_VERSION: compute_weighted,
+}
+# Raw-unit sources started with version two; stored runs keep that version.
+_RAW_SOURCE_ENGINES = {"S1-BL-026/2", _ENGINE_VERSION}
 _REQUIRED_INPUTS = _BINDINGS | {"eligible", "observations"}
 _DEFINITIONS = {"skills", "skill-maps", "instruments", "targets", "attempt-policies"}
 _STATES = {"current", "stale", "superseded"}
@@ -94,7 +106,7 @@ def _manifest(snapshot):
         raise ValueError("snapshot_inputs_required")
     if set(snapshot) - _INPUTS - _BINDINGS - {"engine_version"}:
         raise ValueError("unknown_snapshot_input")
-    if snapshot.get("engine_version", _ENGINE_VERSION) != _ENGINE_VERSION:
+    if snapshot.get("engine_version", _ENGINE_VERSION) not in _ENGINE_HANDLERS:
         raise ValueError("engine_version_unavailable")
     scope, source, versions = (snapshot[key] for key in ("scope", "source", "versions"))
     if roster_scope_key(scope) is None:
@@ -102,17 +114,36 @@ def _manifest(snapshot):
     if (type(source) is not dict or set(source) != {"batch", "destination_sha256"}
             or canonical_id(source["batch"]) is None or not _sha256(source["destination_sha256"])):
         raise ValueError("committed_source_required")
-    if type(versions) is not dict or set(versions) != {"roster", "definitions", "instrument"}:
+    if type(versions) is not dict:
+        raise ValueError("version_set_required")
+    raw_source = versions.get("source_contract") == "raw-units/1"
+    expected_keys = {"roster", "definitions", "instrument"} | ({"source_contract"} if raw_source else set())
+    if set(versions) != expected_keys:
         raise ValueError("version_set_required")
     definitions = versions["definitions"]
+    weighted = snapshot.get("engine_version") == _WEIGHTED_ENGINE_VERSION
+    if (weighted != ("skill_map" in snapshot)
+            or weighted and set(snapshot) & {"bounds", "raw_unit", "compatibility"}):
+        raise ValueError("invalid_skill_map_contract")
+    if raw_source and (snapshot.get("engine_version", _ENGINE_VERSION) not in _RAW_SOURCE_ENGINES
+            or snapshot.get("bounds") is not None or snapshot.get("target") is not None
+            or not _identifier(snapshot.get("raw_unit"))
+            or snapshot.get("applicability") not in (None, {})
+            or snapshot.get("universal_applicability", False) is not False):
+        raise ValueError("invalid_raw_source_contract")
     if (versions["roster"] != scope["roster_version_id"]
             or not _identifier(versions["roster"])
-            or type(definitions) is not dict or not _DEFINITIONS <= set(definitions)
+            or type(definitions) is not dict
+            or (set(definitions) != {"instruments", "attempt-policies"} if raw_source
+                else not _DEFINITIONS <= set(definitions))
             or any(not _identifier(kind) or not _reference(ref)
                    for kind, ref in definitions.items())
             or not _reference(versions["instrument"])
             or definitions.get("instruments") != versions["instrument"]):
         raise ValueError("invalid_version_reference")
+    if weighted and (type(snapshot["skill_map"]) is not str or "skill-maps" not in definitions
+                     or _digest(snapshot["skill_map"]) != definitions["skill-maps"]["sha256"]):
+        raise ValueError("approved_definition_mismatch")
     eligible, observations = snapshot["eligible"], snapshot["observations"]
     if (type(eligible) not in (list, tuple) or any(not _identifier(member) for member in eligible)
             or type(observations) not in (list, tuple)
@@ -127,7 +158,7 @@ def _manifest(snapshot):
         raise ValueError("invalid_applicability")
     return _payload({
         **snapshot,
-        "engine_version": _ENGINE_VERSION,
+        "engine_version": snapshot.get("engine_version", _ENGINE_VERSION),
         "eligible": sorted(eligible),
         "observations": sorted(observations, key=_payload),
     })
@@ -140,7 +171,8 @@ def manifest_digest(snapshot):
 
 def _calculate(snapshot_payload):
     snapshot = _decode(json.loads(snapshot_payload))
-    return compute(**{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
+    return _ENGINE_HANDLERS[snapshot["engine_version"]](
+        **{key: snapshot[key] for key in snapshot.keys() & _INPUTS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +242,26 @@ def reproduce(run, snapshot=None):
         return {"match": True, "state": run.state, "result": result}
 
 
+def measured_span(run):
+    """First and last assessment time of the post attempts a run scored, or None.
+
+    Under first_valid a person's scored attempt is the earliest one. Weighted
+    item runs are not covered yet, so their times count as unknown.
+    """
+    snapshot = _decode(json.loads(run._snapshot_payload))
+    if snapshot["engine_version"] == _WEIGHTED_ENGINE_VERSION:
+        return None
+    eligible, times = set(snapshot["eligible"]), {}
+    for row in snapshot["observations"]:
+        if (row.get("member") in eligible and row.get("occasion") == "post"
+                and row.get("status") == "accepted" and row.get("score") is not None):
+            times.setdefault(row["member"], []).append(row.get("assessed_at"))
+    if not times or any(when is None for attempts in times.values() for when in attempts):
+        return None
+    scored = [min(attempts) for attempts in times.values()]
+    return min(scored), max(scored)
+
+
 def project_current(run, *, min_cell=5, language="en"):
     """Format an internal candidate from a verified current run."""
     with _LIFECYCLE:
@@ -277,8 +329,10 @@ def reconcile(old_run, new_run, dependents):
                 or old_run.versions["definitions"] != new_run.versions["definitions"]
                 or previous["result"]["target"] != replacement["result"]["target"]):
             raise ValueError("reconcile_successor_lineage_mismatch")
-        differ = any(_payload(previous["result"][key]) != _payload(replacement["result"][key])
-                     for key in _EXACT_METRICS)
+        # member_scores exists only on weighted runs, where equal totals can hide
+        # that attainment moved between individuals.
+        differ = any(_payload(previous["result"].get(key)) != _payload(replacement["result"].get(key))
+                     for key in (*_EXACT_METRICS, "member_scores"))
         successor = (new_run.id, differ)
         for dependent in dependents:
             if dependent.get("run_id") == old_run.id:

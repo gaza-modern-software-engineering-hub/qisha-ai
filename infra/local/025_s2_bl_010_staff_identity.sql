@@ -13,7 +13,9 @@ SET ROLE qisha_f05_03_owner;
 
 CREATE TABLE int001_private.identity_staff_person (
     tenant_id uuid NOT NULL REFERENCES core.tenant(id),
-    id uuid NOT NULL UNIQUE,
+    -- Unique within the tenant only: a global key would let one tenant block, and
+    -- so detect, an identifier that another tenant uses.
+    id uuid NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );
 
@@ -32,9 +34,10 @@ CREATE TABLE int001_private.identity_staff_maintainer (
     authorization_audit_id text NOT NULL,
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, account_id) REFERENCES core.user_account(tenant_id, id),
-    FOREIGN KEY (tenant_id, authorization_audit_id) REFERENCES audit.audit_event(tenant_id, id),
-    EXCLUDE USING gist (tenant_id WITH =, account_id WITH =, validity WITH &&)
+    FOREIGN KEY (tenant_id, authorization_audit_id) REFERENCES audit.audit_event(tenant_id, id)
 );
+CREATE INDEX identity_staff_maintainer_account
+    ON int001_private.identity_staff_maintainer (tenant_id, account_id);
 
 CREATE TABLE int001_private.identity_staff_maintainer_revocation (
     tenant_id uuid NOT NULL,
@@ -68,6 +71,40 @@ BEGIN
           AND event.outcome = 'succeeded' AND nullif(btrim(event.actor_id), '') IS NOT NULL
     ) THEN
         RAISE EXCEPTION 'Attributable institutional maintenance audit required' USING ERRCODE = '23514';
+    END IF;
+    IF TG_TABLE_NAME = 'identity_staff_maintainer' THEN
+        IF EXISTS (
+            SELECT 1 FROM audit.audit_event event
+            WHERE (event.tenant_id, event.id) = (NEW.tenant_id, audit_id)
+              AND (lower(btrim(event.actor_id)) = NEW.account_id::text OR EXISTS (
+                  -- An institutional operator outside the account registry has no UUID.
+                  SELECT 1 FROM int001_private.identity_staff_persons(NEW.tenant_id,
+                      CASE WHEN pg_input_is_valid(btrim(event.actor_id), 'uuid')
+                           THEN btrim(event.actor_id)::uuid END) authorizer
+                  JOIN int001_private.identity_staff_persons(NEW.tenant_id, NEW.account_id, NEW.person_id) subject
+                    USING (person_id)
+              ))
+        ) THEN
+            RAISE EXCEPTION 'A maintainer cannot authorize their own capability' USING ERRCODE = '23514';
+        END IF;
+        -- An exclusion constraint cannot see the separate revocation history, so
+        -- check live periods here. The tenant fence trigger runs first by name and
+        -- serializes writers. An older snapshot could miss a committed period.
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE EXCEPTION 'Maintainer authorization requires read committed isolation' USING ERRCODE = '25000';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM int001_private.identity_staff_maintainer live
+            WHERE (live.tenant_id, live.account_id) = (NEW.tenant_id, NEW.account_id)
+              AND live.validity && NEW.validity
+              AND NOT EXISTS (
+                  SELECT 1 FROM int001_private.identity_staff_maintainer_revocation revoked
+                  WHERE (revoked.tenant_id, revoked.maintainer_id) = (live.tenant_id, live.id)
+              )
+        ) THEN
+            RAISE EXCEPTION 'The account already has a live maintainer authorization in this period'
+                USING ERRCODE = '23P01';
+        END IF;
     END IF;
     RETURN NEW;
 END $$;
@@ -155,23 +192,27 @@ BEGIN
     END LOOP;
 END $$;
 
--- A correction never erases an account's verified historical attribution.
--- Use the full connected component, including bridges through other accounts.
+-- Neither a correction, a revocation nor a new maintainer authorization erases
+-- an account's verified historical attribution. Use the full connected component
+-- of both registers, including bridges through other accounts.
 CREATE FUNCTION int001_private.identity_staff_persons(
     institution uuid, account uuid, proposed_person uuid DEFAULT NULL
 ) RETURNS TABLE (person_id uuid)
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    WITH RECURSIVE related(id) AS (
-        (SELECT event.person_id FROM int001_private.identity_staff_binding_event event
-         WHERE (event.tenant_id, event.account_id) = (institution, account)
+    WITH RECURSIVE attributed(account_id, person_id) AS NOT MATERIALIZED (
+        SELECT event.account_id, event.person_id FROM int001_private.identity_staff_binding_event event
+        WHERE event.tenant_id = institution
+        UNION ALL
+        SELECT maintainer.account_id, maintainer.person_id FROM int001_private.identity_staff_maintainer maintainer
+        WHERE maintainer.tenant_id = institution
+    ), related(id) AS (
+        (SELECT known.person_id FROM attributed known WHERE known.account_id = account
          UNION
          SELECT proposed_person WHERE proposed_person IS NOT NULL)
         UNION
-        SELECT next_event.person_id FROM related
-        JOIN int001_private.identity_staff_binding_event prior_event
-          ON (prior_event.tenant_id, prior_event.person_id) = (institution, related.id)
-        JOIN int001_private.identity_staff_binding_event next_event
-          ON (next_event.tenant_id, next_event.account_id) = (institution, prior_event.account_id)
+        SELECT next_link.person_id FROM related
+        JOIN attributed prior_link ON prior_link.person_id = related.id
+        JOIN attributed next_link ON next_link.account_id = prior_link.account_id
     )
     SELECT id FROM related;
 $$;
@@ -210,8 +251,9 @@ BEGIN
 
     IF prior.id IS DISTINCT FROM expected OR person IS NULL OR command IS NULL OR NOT EXISTS (
         SELECT 1 FROM core.user_account target
+        -- A suspended account can be a party to past evidence. Recording who it
+        -- belongs to changes neither its status nor its authority.
         WHERE (target.tenant_id, target.id) = (institution, account)
-          AND (target.active OR command = 'revoke')
     ) THEN
         RETURN false;
     END IF;
@@ -229,6 +271,20 @@ BEGIN
     END IS TRUE;
 END $$;
 
+-- A refusal returns NULL after it stores this event. The caller must commit
+-- before it reports the refusal. The identifier is given only for a request
+-- that exists in this tenant.
+CREATE FUNCTION int001_private.deny_staff_identity(
+    actor uuid, active_role text, attempted text, change_id uuid, reason text
+) RETURNS void
+LANGUAGE sql SET search_path = pg_catalog AS $$
+    INSERT INTO audit.audit_event (
+        tenant_id, id, occurred_at, event_type, actor_id, actor_role,
+        resource_type, resource_id, action, outcome, reason_code
+    ) VALUES (app.current_tenant(), gen_random_uuid()::text, clock_timestamp(), 'access.denied', actor::text,
+        active_role, 'staff_identity_request', change_id::text, attempted, 'denied', reason);
+$$;
+
 CREATE FUNCTION int001_private.request_staff_identity(
     session_proof text, csrf_proof text, account uuid, person uuid, command text, expected uuid, evidence bytea
 ) RETURNS uuid
@@ -238,22 +294,35 @@ DECLARE maintainer int001_private.identity_staff_maintainer;
 DECLARE request_id uuid := gen_random_uuid();
 DECLARE event_id text := gen_random_uuid()::text;
 DECLARE checked_at timestamptz;
+DECLARE refusal text;
 BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(session_proof, true, csrf_proof);
-    IF NOT FOUND OR actor.fresh_step_up IS NOT TRUE OR actor.csrf_valid IS NOT TRUE
-       OR account IS NOT DISTINCT FROM actor.user_id OR octet_length(evidence) IS DISTINCT FROM 32 THEN
-        RETURN NULL;
+    IF NOT FOUND THEN
+        refusal := 'unauthenticated';
+    ELSIF actor.csrf_valid IS NOT TRUE THEN
+        refusal := 'csrf_rejected';
+    ELSIF actor.fresh_step_up IS NOT TRUE THEN
+        refusal := 'step_up_required';
+    ELSE
+        checked_at := clock_timestamp();
+        SELECT * INTO maintainer FROM int001_private.identity_current_maintainer(
+            actor.tenant_id, actor.user_id, checked_at);
+        IF maintainer.id IS NULL THEN
+            refusal := 'authorization_denied';
+        ELSIF account IS NULL OR octet_length(evidence) IS DISTINCT FROM 32 THEN
+            refusal := 'invalid_request';
+        ELSIF account = actor.user_id OR EXISTS (
+            SELECT 1 FROM int001_private.identity_staff_persons(actor.tenant_id, account, person) target
+            JOIN int001_private.identity_staff_persons(actor.tenant_id, actor.user_id, maintainer.person_id) requester
+              USING (person_id)
+        ) THEN
+            refusal := 'separation_of_duties';
+        ELSIF NOT int001_private.identity_staff_request_valid(actor.tenant_id, account, person, command, expected) THEN
+            refusal := 'state_conflict';
+        END IF;
     END IF;
-    checked_at := clock_timestamp();
-    SELECT * INTO maintainer FROM int001_private.identity_current_maintainer(
-        actor.tenant_id, actor.user_id, checked_at);
-    IF maintainer.id IS NULL OR NOT int001_private.identity_staff_request_valid(
-        actor.tenant_id, account, person, command, expected
-    ) OR EXISTS (
-        SELECT 1 FROM int001_private.identity_staff_persons(actor.tenant_id, account, person) target
-        JOIN int001_private.identity_staff_persons(actor.tenant_id, actor.user_id, maintainer.person_id) requester
-          USING (person_id)
-    ) THEN
+    IF refusal IS NOT NULL THEN
+        PERFORM int001_private.deny_staff_identity(actor.user_id, actor.active_role, 'C', NULL, refusal);
         RETURN NULL;
     END IF;
 
@@ -280,32 +349,34 @@ DECLARE binding_id uuid := gen_random_uuid();
 DECLARE event_id text := gen_random_uuid()::text;
 DECLARE checked_at timestamptz;
 DECLARE next_revision bigint;
+DECLARE refusal text;
 BEGIN
     SELECT * INTO actor FROM int001_private.lock_session(session_proof, true, csrf_proof);
-    IF NOT FOUND OR actor.fresh_step_up IS NOT TRUE OR actor.csrf_valid IS NOT TRUE THEN
-        RETURN NULL;
-    END IF;
-    checked_at := clock_timestamp();
-    SELECT * INTO approver FROM int001_private.identity_current_maintainer(
-        actor.tenant_id, actor.user_id, checked_at);
-    SELECT * INTO proposal FROM int001_private.identity_staff_maintenance_request request
-    WHERE (request.tenant_id, request.id) = (actor.tenant_id, change_id);
-    IF NOT FOUND OR approver.id IS NULL OR actor.user_id IN (proposal.account_id, proposal.requested_by) THEN
-        RETURN NULL;
-    END IF;
-    SELECT * INTO proposer FROM int001_private.identity_current_maintainer(
-        actor.tenant_id, proposal.requested_by, checked_at);
-    IF proposer.id IS DISTINCT FROM proposal.maintainer_id
-       OR proposer.person_id IS DISTINCT FROM proposal.requested_by_person_id
-       OR NOT int001_private.identity_staff_request_valid(actor.tenant_id, proposal.account_id,
-           proposal.person_id, proposal.operation, proposal.expected_binding_id)
-       OR EXISTS (
+    IF NOT FOUND THEN
+        refusal := 'unauthenticated';
+    ELSIF actor.csrf_valid IS NOT TRUE THEN
+        refusal := 'csrf_rejected';
+    ELSIF actor.fresh_step_up IS NOT TRUE THEN
+        refusal := 'step_up_required';
+    ELSE
+        checked_at := clock_timestamp();
+        SELECT * INTO approver FROM int001_private.identity_current_maintainer(
+            actor.tenant_id, actor.user_id, checked_at);
+        SELECT * INTO proposal FROM int001_private.identity_staff_maintenance_request request
+        WHERE (request.tenant_id, request.id) = (actor.tenant_id, change_id);
+        SELECT * INTO proposer FROM int001_private.identity_current_maintainer(
+            actor.tenant_id, proposal.requested_by, checked_at);
+        IF approver.id IS NULL THEN
+            refusal := 'authorization_denied';
+        ELSIF proposal.id IS NULL THEN
+            refusal := 'not_found';
+        ELSIF actor.user_id IN (proposal.account_id, proposal.requested_by) OR EXISTS (
            WITH checker AS (
                SELECT person_id FROM int001_private.identity_staff_persons(
                    actor.tenant_id, actor.user_id, approver.person_id)
            ), requester AS (
                SELECT person_id FROM int001_private.identity_staff_persons(
-                   actor.tenant_id, proposal.requested_by, proposer.person_id)
+                   actor.tenant_id, proposal.requested_by, proposal.requested_by_person_id)
            ), subject AS (
                SELECT person_id FROM int001_private.identity_staff_persons(
                    actor.tenant_id, proposal.account_id, proposal.person_id)
@@ -315,17 +386,24 @@ BEGIN
            SELECT 1 FROM checker JOIN subject USING (person_id)
            UNION ALL
            SELECT 1 FROM requester JOIN subject USING (person_id)
-       ) THEN
+        ) THEN
+            refusal := 'separation_of_duties';
+        ELSIF proposer.id IS DISTINCT FROM proposal.maintainer_id
+           OR proposer.person_id IS DISTINCT FROM proposal.requested_by_person_id
+           OR NOT int001_private.identity_staff_request_valid(actor.tenant_id, proposal.account_id,
+               proposal.person_id, proposal.operation, proposal.expected_binding_id) THEN
+            refusal := 'state_conflict';
+        END IF;
+    END IF;
+    IF refusal IS NOT NULL THEN
+        PERFORM int001_private.deny_staff_identity(actor.user_id, actor.active_role, 'A', proposal.id, refusal);
         RETURN NULL;
     END IF;
 
+    -- The request check above, under the tenant's write fence, proved a new person.
     IF proposal.operation IN ('provision', 'correct_new_person') THEN
         INSERT INTO int001_private.identity_staff_person (tenant_id, id)
-        VALUES (actor.tenant_id, proposal.person_id)
-        ON CONFLICT DO NOTHING;
-        IF NOT FOUND THEN
-            RETURN NULL;
-        END IF;
+        VALUES (actor.tenant_id, proposal.person_id);
     END IF;
     SELECT coalesce(max(event.revision), 0) + 1 INTO next_revision
     FROM int001_private.identity_staff_binding_event event
@@ -349,6 +427,7 @@ REVOKE ALL ON FUNCTION
     int001_private.identity_staff_persons(uuid, uuid, uuid),
     int001_private.identity_current_maintainer(uuid, uuid, timestamptz),
     int001_private.identity_staff_request_valid(uuid, uuid, uuid, text, uuid),
+    int001_private.deny_staff_identity(uuid, text, text, uuid, text),
     int001_private.request_staff_identity(text, text, uuid, uuid, text, uuid, bytea),
     int001_private.approve_staff_identity(text, text, uuid)
 FROM PUBLIC, qisha_app;
