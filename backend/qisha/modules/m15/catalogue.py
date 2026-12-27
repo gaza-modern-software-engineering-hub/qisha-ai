@@ -35,6 +35,21 @@ _TERMS = {
     "SYNTHETIC_VERIFICATION": ("Synthetic verification data, not institutional competency",
                                "بيانات تحقق اصطناعية وليست كفاءة مؤسسية"),
     "UNSUPPORTED_MEASUREMENT_TYPE": ("Unsupported measurement type", "القياس غير مدعوم"),
+    # Review and loop reasons of C-06 and C-10, in the approved wording of
+    # m15.decision_loop_reason 1.0.0 (PR55-reason-codes-approval).
+    "REV-EVIDENCE-SUPPORTS": ("The evidence supports the draft", "الدليل يدعم المسودة"),
+    "REV-SCOPE-NARROWED": ("Scope narrowed", "تضييق النطاق"),
+    "REV-WORDING-CLARIFIED": ("Wording clarified", "توضيح الصياغة"),
+    "REV-EVIDENCE-INSUFFICIENT": ("The evidence is not sufficient", "الدليل غير كافٍ"),
+    "REV-FEEDBACK-CONTRADICTS": ("Feedback evidence does not support the draft",
+                                 "دليل التغذية الراجعة لا يدعم المسودة"),
+    "REV-NOT-APPLICABLE": ("Not applicable to this group", "لا تنطبق على هذه المجموعة"),
+    "REV-ALREADY-ADDRESSED": ("Already addressed", "تمت معالجتها مسبقًا"),
+    "LOOP-FOLLOWUP-RECORDED": ("Follow-up recorded", "تم تسجيل المتابعة"),
+    "LOOP-DRAFT-REJECTED": ("Draft rejected, no action follows", "رُفضت المسودة ولا يتبعها إجراء"),
+    "LOOP-NO-ACTION-NEEDED": ("No corrective action needed", "لا حاجة إلى إجراء تصحيحي"),
+    "LOOP-DECISION-RECONSIDERED": ("Decision needs reconsideration", "القرار يحتاج إلى إعادة نظر"),
+    "LOOP-ESCALATED-REVIEW": ("Reopened after escalation", "أُعيد الفتح بعد التصعيد"),
     # Percentages and points use the exact suffixes of the server's display text.
     **{unit: tuple(_UNIT_SUFFIX[locale][unit].strip() for locale in ("en", "ar")) for unit in ("pct", "pp")},
     "raw": ("raw units", "وحدات خام"),

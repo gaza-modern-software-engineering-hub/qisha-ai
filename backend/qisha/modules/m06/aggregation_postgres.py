@@ -155,6 +155,14 @@ def _verified_evidence(requests, rows):
     return AggregateEvidence(tuple(sorted(sources)), _payload(aggregate(results)))
 
 
+def verified_run(request, rows):
+    """The one run behind canonically authorized rows, checked against its committed source."""
+    _verified_evidence([request], rows)
+    identifier, snapshot, result, digest = rows[0][:4]
+    return CalculationRun.from_storage(
+        str(identifier), snapshot_payload=snapshot, result_payload=result, manifest_sha256=digest)
+
+
 def aggregate_authorized_rows(requests, rows, *, language="en"):
     """Consume checked internal source rows and return only a fixed projection."""
     requests = _requests(requests)

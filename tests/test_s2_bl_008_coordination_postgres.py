@@ -72,9 +72,9 @@ class Bl008CoordinationPostgresTests(unittest.TestCase):
         review_scope = ReviewScope(scope["tenant_id"], scope["program_id"], scope["cohort_id"], scope["id"])
         head = db.execute("""
             SELECT reviewer_id::text FROM decision.review_coordination_command
-            WHERE (tenant_id, recommendation_id) = (%s, %s)
+            WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, %s)
             ORDER BY revision DESC LIMIT 1
-            """, (scope["tenant_id"], scope["id"])).fetchone()
+            """, (scope["tenant_id"], scope["id"], version.cycle)).fetchone()
         assignment = ReviewerAssignment(review_scope, version.cycle, self.reviewer) if head and head[0] else None
         return self.actor_person, ReviewContext(
             review_scope, scope["state"], version, assignment,
@@ -174,6 +174,28 @@ class Bl008CoordinationPostgresTests(unittest.TestCase):
                 SELECT reason_code FROM decision.escalation WHERE id = %s
                 """, (first["escalation_id"],)).fetchone(), ("no_eligible_reviewer",))
 
+    def test_malformed_input_leaves_one_attributed_denial(self):
+        cases = (
+            ("invalid_request", lambda: self.command.assign(
+                self.credentials, self.scope["id"], if_match='"1:1:0"', idempotency_key="k", reviewer_user_id="x")),
+            ("not_found", lambda: self.command.escalate(
+                self.credentials, "not-an-identifier", if_match='"1:1:0"', idempotency_key="k")),
+            ("if_match_required", lambda: self._assign(version=None)),
+            ("version_conflict", lambda: self._escalate(version="1")),
+            ("idempotency_key_required", lambda: self._assign(key="")),
+            ("invalid_request", lambda: self._escalate(key="two words")),
+        )
+        for code, invoke in cases:
+            self.assert_error(code, invoke)
+        with baseline.connect() as db:
+            self.fixture.bind(db)
+            self.assertEqual(db.execute("""
+                SELECT reason_code, actor_id, actor_role, resource_id, action FROM audit.audit_event
+                WHERE outcome = 'denied' ORDER BY occurred_at
+                """).fetchall(), [(code, self.actor, "TrainingManager", None, "UCUCUC"[index])
+                                  for index, (code, _) in enumerate(cases)])
+            self.assertEqual(self._rows(db), [])
+
     def test_canonical_scope_session_and_stable_identity_denials(self):
         self.assert_error("review_forbidden", self._assign, credentials=self.credentials | {"role": "MEOfficer"})
         self.assert_error("not_found", self._assign, credentials=self.credentials | {"csrf_proof": "wrong"})
@@ -181,6 +203,21 @@ class Bl008CoordinationPostgresTests(unittest.TestCase):
         self.assert_error("review_forbidden", self._assign)
         self.roster = frozenset({replace(self.reviewer, person_id=self.drafter_person)})
         self.assert_error("review_forbidden", self._assign)
+        self.roster = frozenset()
+        self.assert_error("review_forbidden", self._assign)
+        with baseline.connect() as db:
+            self.fixture.bind(db)
+            self.assertEqual(db.execute("""
+                SELECT event_type, actor_id, resource_type, resource_id, action, reason_code, coi_result
+                FROM audit.audit_event WHERE outcome = 'denied' ORDER BY occurred_at
+                """).fetchall(), [
+                    ("access.denied", self.actor, "R16", resource, "U", reason, coi)
+                    for resource, reason, coi in (
+                        (None, "review_forbidden", None), (None, "not_found", None),
+                        (self.scope["id"], "separation_of_duties", "conflict"),
+                        (self.scope["id"], "separation_of_duties", "conflict"),
+                        (self.scope["id"], "review_forbidden", None))
+                ])
         self.roster = frozenset({self.reviewer})
         with baseline.connect() as db:
             db.execute("""
@@ -212,6 +249,23 @@ class Bl008CoordinationPostgresTests(unittest.TestCase):
             ):
                 self.assertIsNone(db.execute(exists).fetchone())
         self.assertEqual(self._assign()["state"], "pending_review")
+
+    def test_each_authorized_replay_records_its_own_access_decision(self):
+        def decisions():
+            with baseline.connect() as db:
+                self.fixture.bind(db)
+                return db.execute("""
+                    SELECT count(*) FILTER (WHERE event_type = 'access.decision' AND outcome = 'permitted'),
+                           count(*) FILTER (WHERE event_type = 'review.assigned')
+                    FROM audit.audit_event WHERE resource_id = %s
+                    """, (self.scope["id"],)).fetchone()
+
+        first = self._assign()
+        permitted, assigned = decisions()
+        self.assertEqual(self._assign(), first)
+        replayed, still_assigned = decisions()
+        self.assertGreater(replayed, permitted)
+        self.assertEqual((assigned, still_assigned), (1, 1))
 
     def test_private_receipts_and_effective_link_version(self):
         with baseline.connect() as db:

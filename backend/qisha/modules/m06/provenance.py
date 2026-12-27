@@ -242,6 +242,26 @@ def reproduce(run, snapshot=None):
         return {"match": True, "state": run.state, "result": result}
 
 
+def measured_span(run):
+    """First and last assessment time of the post attempts a run scored, or None.
+
+    Under first_valid a person's scored attempt is the earliest one. Weighted
+    item runs are not covered yet, so their times count as unknown.
+    """
+    snapshot = _decode(json.loads(run._snapshot_payload))
+    if snapshot["engine_version"] == _WEIGHTED_ENGINE_VERSION:
+        return None
+    eligible, times = set(snapshot["eligible"]), {}
+    for row in snapshot["observations"]:
+        if (row.get("member") in eligible and row.get("occasion") == "post"
+                and row.get("status") == "accepted" and row.get("score") is not None):
+            times.setdefault(row["member"], []).append(row.get("assessed_at"))
+    if not times or any(when is None for attempts in times.values() for when in attempts):
+        return None
+    scored = [min(attempts) for attempts in times.values()]
+    return min(scored), max(scored)
+
+
 def project_current(run, *, min_cell=5, language="en"):
     """Format an internal candidate from a verified current run."""
     with _LIFECYCLE:

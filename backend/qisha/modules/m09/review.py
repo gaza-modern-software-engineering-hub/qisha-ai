@@ -11,14 +11,21 @@ _DELEGATED_ROLES = frozenset({"TrainingManager", "MEOfficer"})
 
 
 class ReviewError(Exception):
-    def __init__(self, status, code):
+    """A refusal. The reason is for the private audit and may be more specific than the code.
+
+    errors holds the contract's field errors, each with a pointer and a code.
+    """
+
+    def __init__(self, status, code, *, reason=None, errors=()):
         super().__init__(code)
         self.status = status
         self.code = code
+        self.reason = reason or code
+        self.errors = errors
 
 
 class ReviewDenied(ReviewError):
-    def __init__(self, code):
+    def __init__(self, code, *, reason=None):
         status = {
             "review_authority_unavailable": 503,
             "review_content_unavailable": 503,
@@ -30,7 +37,7 @@ class ReviewDenied(ReviewError):
             "invalid_request": 422,
             "invalid_review_content": 422,
         }[code]
-        super().__init__(status, code)
+        super().__init__(status, code, reason=reason)
 
 
 @dataclass(frozen=True)
@@ -173,7 +180,10 @@ def validate_coordination(context, *, actor_person_id, operation, reviewer_user_
     selected = [reviewer for reviewer in candidates
                 if reviewer.user_id == reviewer_user_id and reviewer.person_id != actor_person_id]
     if len(selected) != 1:
-        raise ReviewDenied("review_forbidden")
+        conflict = any(reviewer.user_id == reviewer_user_id
+                       and (reviewer not in candidates or reviewer.person_id == actor_person_id)
+                       for reviewer in context.eligible_reviewers)
+        raise ReviewDenied("review_forbidden", reason="separation_of_duties" if conflict else None)
     return selected[0]
 
 

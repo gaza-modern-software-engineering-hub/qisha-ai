@@ -40,6 +40,26 @@ class CatalogueContentTests(unittest.TestCase):
                          ("محجوب لحماية الخصوصية", "Suppressed for privacy"))
         self.assertEqual((arabic["unavailable"], english["unavailable"]), ("غير متاح", "Unavailable"))
 
+    def test_the_approved_loop_reasons_keep_their_exact_labels(self):
+        approved = {
+            "REV-EVIDENCE-SUPPORTS": ("The evidence supports the draft", "الدليل يدعم المسودة"),
+            "REV-SCOPE-NARROWED": ("Scope narrowed", "تضييق النطاق"),
+            "REV-WORDING-CLARIFIED": ("Wording clarified", "توضيح الصياغة"),
+            "REV-EVIDENCE-INSUFFICIENT": ("The evidence is not sufficient", "الدليل غير كافٍ"),
+            "REV-FEEDBACK-CONTRADICTS": ("Feedback evidence does not support the draft",
+                                         "دليل التغذية الراجعة لا يدعم المسودة"),
+            "REV-NOT-APPLICABLE": ("Not applicable to this group", "لا تنطبق على هذه المجموعة"),
+            "REV-ALREADY-ADDRESSED": ("Already addressed", "تمت معالجتها مسبقًا"),
+            "LOOP-FOLLOWUP-RECORDED": ("Follow-up recorded", "تم تسجيل المتابعة"),
+            "LOOP-DRAFT-REJECTED": ("Draft rejected, no action follows", "رُفضت المسودة ولا يتبعها إجراء"),
+            "LOOP-NO-ACTION-NEEDED": ("No corrective action needed", "لا حاجة إلى إجراء تصحيحي"),
+            "LOOP-DECISION-RECONSIDERED": ("Decision needs reconsideration", "القرار يحتاج إلى إعادة نظر"),
+            "LOOP-ESCALATED-REVIEW": ("Reopened after escalation", "أُعيد الفتح بعد التصعيد"),
+        }
+        arabic, english = (catalogue.message_catalogue(locale)["status_dictionary"] for locale in ("ar", "en"))
+        self.assertEqual({code: (english.get(code), arabic.get(code)) for code in approved}, approved)
+        self.assertEqual({code for code in english if code.startswith(("REV-", "LOOP-"))}, set(approved))
+
     def test_ac_044_same_exact_value_with_the_catalogue_unit_visible(self):
         value = ExactNumber(25, 2)
         shown = {locale: numbers.format_exact(value, "pp", locale) for locale in ("ar", "en")}

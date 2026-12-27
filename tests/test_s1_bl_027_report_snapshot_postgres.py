@@ -129,7 +129,7 @@ class ReportPostgresTests(unittest.TestCase):
             refused = [{**good, name: value} for name, value in (
                 ("denominators", cell), ("rows", []), ("exclusions", {}), ("history_epoch", 1),
                 ("disclosure_proof", True), ("release_id", str(uuid4())), ("decision_traces", []),
-                ("calculation_run_id", requests[1]["run_id"]), ("report_type", "decision_loop"),
+                ("calculation_run_id", requests[1]["run_id"]), ("report_type", "other"),
                 ("recommendation_id", str(uuid4())), ("breakdown", "cohort_group"))]
             for missing in ("cohort_id", "group_id"):
                 refused.append({**good, "scope": {k: v for k, v in good["scope"].items() if k != missing}})

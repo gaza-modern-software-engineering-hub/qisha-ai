@@ -42,10 +42,19 @@ def _report(record, report_type, request, context, projection):
         "context": context, "generated_at": record["generated_at"],
         "rows": [{"state": "available", "section_ref": "indicators", "context": context,
                   "denominators": projection["denominators"],
-                  "metrics": projection["metrics"]}]}
+                  "metrics": projection["metrics"]}],
+        # Omitted when no trace can be shown, as the contract requires.
+        **({"decision_traces": record["traces"]} if record.get("traces") else {})}
 
 
-def generate_in_transaction(sql, proof, csrf, key, request):
+def _authorized(sql, proof, record, request, authorize_traces):
+    """Keep the traces only under a recorded M02 decision on the drafts of this scope."""
+    if record.get("traces") and (authorize_traces is None or authorize_traces(sql, proof, request) is not True):
+        return {**record, "traces": []}
+    return record
+
+
+def generate_in_transaction(sql, proof, csrf, key, request, *, authorize_traces=None):
     opened = _call(sql, "SELECT app.m11_open_report(%s,%s,%s,%s::jsonb)",
                    proof, csrf, key, json.dumps(request))
     if "refusal" in opened:
@@ -53,7 +62,8 @@ def generate_in_transaction(sql, proof, csrf, key, request):
     if opened.get("replay"):
         if opened["report_id"] is None:
             return ReportOutcome(payload=dict(_WITHHELD), replayed=True)
-        return read_in_transaction(sql, proof, opened["report_id"])._replace(replayed=True)
+        return read_in_transaction(
+            sql, proof, opened["report_id"], authorize_traces=authorize_traces)._replace(replayed=True)
     run, release, context, projection = opened["run"], None, None, None
     if run is not None:
         release, context, projection = (
@@ -66,11 +76,12 @@ def generate_in_transaction(sql, proof, csrf, key, request):
         _digest(projection) if shown else None)
     if not shown:
         return ReportOutcome(payload=dict(_WITHHELD))
+    record = _authorized(sql, proof, record, run["request"], authorize_traces)
     return ReportOutcome(payload=_report(
         record, request["report_type"], run["request"], context, projection))
 
 
-def read_in_transaction(sql, proof, report_id, *, listed=False):
+def read_in_transaction(sql, proof, report_id, *, listed=False, authorize_traces=None):
     stored = _call(sql, "SELECT app.m11_resolve_report(%s,%s)", proof, report_id)
     if stored is None:
         return ReportOutcome("not_found")
@@ -79,6 +90,7 @@ def read_in_transaction(sql, proof, report_id, *, listed=False):
     _, context, projection = release_in_transaction(
         sql, proof, stored, expected=stored["release_id"]) or (None, None, None)
     if (projection is not None and context == stored["context"] and _digest(projection) == stored["digest"]):
+        stored = _authorized(sql, proof, stored, stored["request"], authorize_traces)
         return ReportOutcome(payload=_report(
             stored, stored["report_type"], stored["request"], context, projection))
     if not listed:
@@ -87,14 +99,16 @@ def read_in_transaction(sql, proof, report_id, *, listed=False):
 
 
 class ReportService:
-    def __init__(self, *, open_application):
+    def __init__(self, *, open_application, authorize_traces=None):
         if not callable(open_application):
             raise ValueError("application_transaction_required")
         self._open = open_application
+        self._authorize_traces = authorize_traces
 
     def generate(self, proof, csrf, key, request):
         with self._open(proof) as sql:
-            return generate_in_transaction(sql, proof, csrf, key, request)
+            return generate_in_transaction(
+                sql, proof, csrf, key, request, authorize_traces=self._authorize_traces)
 
     def authorize(self, proof, csrf, scope=None):
         """Audited refusal of an unsafe or unprivileged command, or None."""
@@ -109,7 +123,8 @@ class ReportService:
             # Still resolved, so that the refusal is audited like any other.
             report_id = str(UUID(int=0))
         with self._open(proof) as sql:
-            return read_in_transaction(sql, proof, report_id, listed=listed)
+            return read_in_transaction(
+                sql, proof, report_id, listed=listed, authorize_traces=self._authorize_traces)
 
     def list(self, proof, *, limit, after=None):
         """Only reports that would be shown in full; nothing hints at the others.

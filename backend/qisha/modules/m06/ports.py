@@ -62,3 +62,39 @@ def prepare_result_projection(result, *, language="en"):
     keys=("pair_coverage_pct","evidence_coverage_pct","attainment_pct","missing_or_insufficient")
     metrics={key:candidate["metrics"][key] for key in keys}
     return {"state":"available","denominators":candidate["denominators"],"metrics":metrics}
+
+
+def exact_metric(name, value):
+    """Return one released metric in the contract's ExactValue form."""
+    from .release_evidence import exact_metric as present
+    return present(name, value)
+
+
+def current_run_evidence(sql, scope, run_id):
+    """Return the verified current definition versions and result for an exact run."""
+    from .provenance_postgres import load_run
+
+    run = load_run(sql, scope, run_id)
+    if run is None:
+        raise ValueError("current_run_unavailable")
+    return measured_run_evidence(run)[:2]
+
+
+def canonical_run_evidence(request, rows):
+    """measured_run_evidence for rows that the canonical SQL R13 authority released."""
+    from .aggregation_postgres import verified_run
+    return measured_run_evidence(verified_run(request, rows))
+
+
+def measured_run_evidence(run):
+    """Verify a run; return its definitions, its result and its measurement span.
+
+    The span is the first and last assessment time behind the scored post
+    results. It is None when any of those times is unknown.
+    """
+    from .provenance import measured_span, reproduce
+
+    proof = reproduce(run)
+    if proof["match"] is not True or proof["state"] != "current":
+        raise ValueError("current_run_unavailable")
+    return run.versions["definitions"], proof["result"], measured_span(run)

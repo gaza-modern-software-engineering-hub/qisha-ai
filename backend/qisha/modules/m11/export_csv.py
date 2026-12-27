@@ -1,7 +1,9 @@
 """The CSV form of one available aggregate report (API-RP-04, W04-03 section 8.8).
 
 One row per report section, in the fixed columns of the contract. References,
-identifiers and metrics without a column never reach the file.
+identifiers and metrics without a column never reach the file. That includes the
+decision traces of a decision_loop report: API-RP-04 allows no opaque reference or
+follow-up data in the file, and a trace holds nothing else.
 """
 import csv
 import io

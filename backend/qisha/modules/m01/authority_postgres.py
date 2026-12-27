@@ -85,3 +85,14 @@ def checked_transaction_factory(open_transaction, application_dsn, expected_logi
             yield sql
 
     return checked
+
+
+def current_step_up_deadline(sql, authority):
+    """Read the current step-up expiry from the already fenced M01 session."""
+    with sql.cursor(row_factory=tuple_row) as cursor:
+        row = cursor.execute("""
+            SELECT step_up_expires_at FROM core.session
+            WHERE (tenant_id, id, user_id, auth_epoch) = (%s, %s, %s, %s)
+              AND revoked_at IS NULL
+        """, (authority.tenant_id, authority.session_id, authority.user_id, authority.auth_epoch)).fetchone()
+    return row[0] if row else None

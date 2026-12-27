@@ -61,15 +61,15 @@ def _requested_scope(body):
 def _create_request(body):
     """The caller chooses a report and a scope, never a number, a proof or a run.
 
-    Refused until their evidence can be read or proved: decision loops and their
-    recommendation, and scopes or breakdowns that join several groups.
+    Refused until their evidence can be proved: scopes or breakdowns that join several groups.
     """
-    if (type(body) is not dict or set(body) != {"report_type", "scope"}
-            or body["report_type"] != "cohort_summary"
+    loop = type(body) is dict and body.get("report_type") == "decision_loop"
+    if (type(body) is not dict or set(body) - ({"recommendation_id"} if loop else set()) != {"report_type", "scope"}
+            or not loop and body["report_type"] != "cohort_summary"
             or type(body["scope"]) is not dict or set(body["scope"]) != _SCOPE):
         raise _invalid()
-    return {"report_type": "cohort_summary",
-            "scope": {key: _uuid(value) for key, value in body["scope"].items()}}
+    return {**body, "scope": {key: _uuid(value) for key, value in body["scope"].items()},
+            **({"recommendation_id": _uuid(body["recommendation_id"])} if "recommendation_id" in body else {})}
 
 
 def _page(environ):
@@ -85,8 +85,8 @@ def _page(environ):
     return limit, _uuid(query["cursor"][0]) if "cursor" in query else None
 
 
-def create_reports_app(*, open_application, session_policy):
-    service = ReportService(open_application=open_application)
+def create_reports_app(*, open_application, session_policy, authorize_traces=None):
+    service = ReportService(open_application=open_application, authorize_traces=authorize_traces)
 
     def authorize(proof, csrf, scope=None):
         refusal = service.authorize(proof, csrf, scope)

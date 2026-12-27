@@ -415,6 +415,30 @@ class Bl006PostgresTests(unittest.TestCase):
         self.link_fails(store, "not_found")
         self.assert_link_state(0, 0, 0)
 
+    def test_c04_refusals_commit_one_attributed_denial_each(self):
+        self.prepare_link()
+        store = self.link_store()
+        valid = self.proof
+        self.proof = None
+        self.link_fails(store, "evidence_not_proved")
+        self.proof = valid
+        self.link_fails(store, "not_found", principal=self.actor | {"csrf_proof": "wrong"})
+        self.link_fails(store, "forbidden", principal=self.actor | {"role": "Trainer"})
+        self.link(store)
+        self.link_fails(store, "version_conflict", key="late")
+        with connect() as db:
+            self.bind(db)
+            self.assertEqual(db.execute("""
+                SELECT event_type, actor_id, actor_role, resource_type, resource_id, action, reason_code
+                FROM audit.audit_event WHERE outcome = 'denied' ORDER BY occurred_at
+                """).fetchall(), [
+                    ("access.denied", self.actor["user_id"], "MEOfficer", "R16", resource, "C", reason)
+                    for resource, reason in (
+                        (self.link_scope["id"], "evidence_not_proved"), (None, "not_found"),
+                        (None, "forbidden"), (self.link_scope["id"], "version_conflict"))
+                ])
+        self.assert_link_state(1, 1, 1)
+
     def test_c04_atomic_m12_failure_and_no_feedback_retry(self):
         self.prepare_link()
 

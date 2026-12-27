@@ -161,3 +161,42 @@ def resolve_postgres_aggregate_sources(sql, proof, csrf, components):
 def commit_postgres_aggregate(sql, proof, csrf, key, request, requests):
     from .aggregation_access import commit_aggregate
     return commit_aggregate(sql, proof, csrf, key, request, requests)
+
+
+def postgres_staff_person(sql, *, tenant_id, account_id):
+    """Read the opaque institutional identity through M01."""
+    from .review_access import postgres_staff_person as resolve_staff_person
+
+    return resolve_staff_person(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def postgres_staff_party(sql, *, tenant_id, account_id):
+    """Read the last verified institutional identity of a non-acting party through M01."""
+    from .review_access import postgres_staff_party as resolve_staff_party
+
+    return resolve_staff_party(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def run_audited_command(connect, credentials, command, **options):
+    """Run a command that commits one denial in place of its writes when refused."""
+    from .refusal import run_audited
+
+    return run_audited(connect, credentials, command, **options)
+
+
+def create_postgres_followup_authority(**bindings):
+    from .followup_access import create_postgres_followup_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_review_authority(**bindings):
+    from .review_access import create_postgres_review_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_loop_authority(**bindings):
+    from .loop_access import create_postgres_loop_authority as create
+
+    return create(**bindings)

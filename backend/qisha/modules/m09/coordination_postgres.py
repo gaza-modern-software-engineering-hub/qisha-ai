@@ -6,6 +6,7 @@ import json
 import re
 from uuid import UUID, uuid4
 
+from qisha.modules.m02.ports import run_audited_command
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 from qisha.modules.m12.ports import append_postgres_event
 
@@ -16,7 +17,7 @@ from .review import (
 
 _ASSIGN = "API-C-05"
 _ESCALATE = "API-C-07"
-_ETAG = re.compile(r'"[1-9][0-9]{0,18}:1:(?:0|[1-9][0-9]{0,18})"')
+_ETAG = re.compile(r'"[1-9][0-9]{0,18}:[1-9][0-9]{0,8}:(?:0|[1-9][0-9]{0,18})"')
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PROTECTIONS = frozenset({
     "floor_five", "complementary_suppression", "denominator_inference", "status_inference",
@@ -44,6 +45,18 @@ def coordination_release_digest(credentials, operation, scope, response, history
     })
 
 
+def require_review_release(proof, credentials, operation, scope, response):
+    if not isinstance(proof, CoordinationDisclosureProof) or (
+        not isinstance(proof.history_sha256, str) or _DIGEST.fullmatch(proof.history_sha256) is None
+        or proof.release_sha256 != coordination_release_digest(
+            credentials, operation, scope, response, proof.history_sha256,
+        )
+        or not isinstance(proof.protections, frozenset) or not _PROTECTIONS <= proof.protections
+        or proof.current is not True or proof.withheld is not False
+    ):
+        raise ReviewError(404, "not_found")
+
+
 def _tag(version, cycle, revision):
     return f'"{version}:{cycle}:{revision}"'
 
@@ -51,7 +64,8 @@ def _tag(version, cycle, revision):
 class CoordinationPostgres:
     """Owner-scoped connector usable only with trusted transactional binders.
 
-    The connector must bind the request tenant to the private transaction.
+    The connector must bind the request tenant to the command's own private
+    transaction and commit on a clean exit, so that a refusal stays audited.
     Authorization and roster resolution must use authoritative current data
     in that transaction. The context resolver returns the actor's person ID
     and the exact ReviewContext. The disclosure provider certifies the
@@ -72,24 +86,52 @@ class CoordinationPostgres:
         self._clock = clock
 
     def assign(self, credentials, recommendation_id, *, if_match, idempotency_key, reviewer_user_id):
-        try:
-            reviewer_id = str(UUID(reviewer_user_id))
-        except (AttributeError, TypeError, ValueError):
-            raise ReviewError(422, "invalid_request") from None
-        return self._execute(credentials, recommendation_id, _ASSIGN, if_match, idempotency_key, reviewer_id)
+        return self._execute(credentials, recommendation_id, _ASSIGN, if_match, idempotency_key, reviewer_user_id)
 
     def escalate(self, credentials, recommendation_id, *, if_match, idempotency_key):
         return self._execute(credentials, recommendation_id, _ESCALATE, if_match, idempotency_key, None)
 
     def _execute(self, credentials, recommendation_id, operation, if_match, key, reviewer_id):
-        import psycopg
-
-        if not isinstance(credentials, dict) or credentials.get("role") != "TrainingManager":
+        if not isinstance(credentials, dict):
             raise ReviewError(403, "review_forbidden")
+
+        def audited(command):
+            return run_audited_command(
+                self._connect, credentials, command, refused=ReviewError, resource_type="R16",
+                action="U" if operation == _ASSIGN else "C", unavailable="coordination_unavailable",
+                record_event=self._record_event,
+            )
+
+        def refuse_role(_db, _attempt):
+            raise ReviewError(403, "review_forbidden")
+
+        if credentials.get("role") != "TrainingManager":
+            return audited(refuse_role)
         try:
             tenant, actor = (str(UUID(credentials[name])) for name in ("tenant_id", "user_id"))
         except (AttributeError, KeyError, TypeError, ValueError):
             raise ReviewError(403, "review_forbidden") from None
+
+        def command(db, attempt):
+            # Malformed input is refused here, so that its denial is audited like any other.
+            rec_id, reviewer = self._request(operation, recommendation_id, if_match, key, reviewer_id)
+            if db.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
+                raise ReviewError(503, "coordination_unavailable")
+            db.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 40))",
+                (f"{tenant}:{actor}:{operation}:{key}",),
+            )
+            return self._coordinate(db, attempt, credentials, tenant, actor, rec_id, operation,
+                                    if_match, key, reviewer)
+
+        return audited(command)
+
+    @staticmethod
+    def _request(operation, recommendation_id, if_match, key, reviewer_id):
+        try:
+            reviewer = str(UUID(reviewer_id)) if operation == _ASSIGN else None
+        except (AttributeError, TypeError, ValueError):
+            raise ReviewError(422, "invalid_request") from None
         try:
             rec_id = UUID(recommendation_id).hex
         except (AttributeError, TypeError, ValueError):
@@ -102,20 +144,9 @@ class CoordinationPostgres:
             raise ReviewError(428, "idempotency_key_required")
         if len(key) > 255 or not key.isascii() or not key.isprintable() or any(ch.isspace() for ch in key):
             raise ReviewError(422, "invalid_request")
-        try:
-            with self._connect(credentials) as db, db.transaction():
-                if db.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
-                    raise ReviewError(503, "coordination_unavailable")
-                db.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 40))",
-                    (f"{tenant}:{actor}:{operation}:{key}",),
-                )
-                return self._coordinate(db, credentials, tenant, actor, rec_id, operation,
-                                        if_match, key, reviewer_id)
-        except (OSError, psycopg.Error):
-            raise ReviewError(503, "coordination_unavailable") from None
+        return rec_id, reviewer
 
-    def _coordinate(self, db, credentials, tenant, actor, rec_id, operation, if_match, key, reviewer_id):
+    def _coordinate(self, db, attempt, credentials, tenant, actor, rec_id, operation, if_match, key, reviewer_id):
         row = db.execute("""
             SELECT program_id::text, cohort_id::text, state, version, draft_sha256, run_id::text
             FROM decision.recommendation
@@ -125,15 +156,19 @@ class CoordinationPostgres:
         if row is None:
             raise ReviewError(404, "not_found")
         program, cohort, base_state, base_version, draft_sha256, run_id = row
+        number, = db.execute("""
+            SELECT coalesce(max(cycle), 1) FROM decision.review_cycle WHERE (tenant_id, recommendation_id) = (%s, %s)
+            """, (tenant, rec_id)).fetchone()
         head = db.execute("""
             SELECT revision, status, reviewer_id::text
             FROM decision.review_coordination_command
-            WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, 1)
+            WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, %s)
             ORDER BY revision DESC LIMIT 1
-            """, (tenant, rec_id)).fetchone()
+            """, (tenant, rec_id, number)).fetchone()
         revision, state, current_reviewer = head or (0, base_state, None)
         scope = {"id": rec_id, "tenant_id": tenant, "program_id": program, "cohort_id": cohort, "state": state}
         self._require_authority(db, credentials, scope, operation)
+        attempt.resource_id = rec_id
         if db.execute("""
             SELECT 1 FROM measure.calculation_run WHERE (tenant_id, id) = (%s, %s) FOR UPDATE
             """, (tenant, run_id)).fetchone() is None or db.execute("""
@@ -144,20 +179,20 @@ class CoordinationPostgres:
             SELECT id::text FROM decision.recommendation_evidence WHERE (tenant_id, recommendation_id) = (%s, %s)
             """, (tenant, rec_id)).fetchone()
         link_id = link_row[0] if link_row else None
-        version = ReviewVersion(base_version + bool(link_id), 1, draft_sha256, _digest([draft_sha256, link_id]))
+        version = ReviewVersion(base_version + bool(link_id), number, draft_sha256, _digest([draft_sha256, link_id]))
         release_scope = {
             **scope, "draft_sha256": version.draft_sha256, "evidence_sha256": version.evidence_sha256,
             "effective_version": version.version, "review_cycle": version.cycle,
         }
         cycle = db.execute("""
             SELECT draft_sha256, evidence_link_id::text, effective_version
-            FROM decision.review_cycle WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, 1)
-            """, (tenant, rec_id)).fetchone()
+            FROM decision.review_cycle WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, %s)
+            """, (tenant, rec_id, number)).fetchone()
         if cycle is not None and cycle != (draft_sha256, link_id, version.version):
             self._reject(db, credentials, operation, release_scope, 412, "version_conflict")
         if db.execute("""
-            SELECT 1 FROM decision.review WHERE (tenant_id, recommendation_id, review_cycle) = (%s, %s, 1)
-            """, (tenant, rec_id)).fetchone() is not None:
+            SELECT 1 FROM decision.review WHERE (tenant_id, recommendation_id, review_cycle) = (%s, %s, %s)
+            """, (tenant, rec_id, number)).fetchone() is not None:
             raise ReviewError(404, "not_found")
         receipt = db.execute("""
             SELECT recommendation_id, request_version, reviewer_id::text, revision, status, escalation_id
@@ -177,7 +212,7 @@ class CoordinationPostgres:
         try:
             reviewer = self._validate(db, credentials, scope, version, current_reviewer, operation, reviewer_id)
         except ReviewError as error:
-            self._reject(db, credentials, operation, release_scope, error.status, error.code)
+            self._reject(db, credentials, operation, release_scope, error.status, error.code, error.reason)
         if receipt is not None:
             response = self._response(rec_id, version, revision, receipt[4], receipt[5])
             self._release(db, credentials, operation, release_scope, response)
@@ -193,7 +228,7 @@ class CoordinationPostgres:
                     draft_sha256, evidence_link_id, effective_version)
                 VALUES (%s, %s, 1, %s, %s, %s)
                 """, (tenant, rec_id, draft_sha256, link_id, version.version))
-        sequence = self._persist(db, tenant, actor, rec_id, reviewer_id, escalation_id)
+        sequence = self._persist(db, tenant, actor, rec_id, number, reviewer_id, escalation_id)
         audit_id = self._audit(db, tenant, actor, operation, rec_id, response, escalation_id)
         self._revalidate(db, credentials, scope, version, current_reviewer, operation, reviewer_id, reviewer)
         self._release(db, credentials, operation, release_scope, response)
@@ -202,8 +237,8 @@ class CoordinationPostgres:
                 tenant_id, recommendation_id, cycle, revision, actor_id, operation,
                 idempotency_key, request_version, reviewer_id, assignment_sequence,
                 escalation_id, status, audit_event_id
-            ) VALUES (%s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (tenant, rec_id, revision + 1, actor, operation, key, if_match, reviewer_id,
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """, (tenant, rec_id, number, revision + 1, actor, operation, key, if_match, reviewer_id,
                   sequence, escalation_id, status, audit_id))
         return response
 
@@ -249,19 +284,11 @@ class CoordinationPostgres:
             proof = self._prove_release(db, credentials, operation, dict(scope), dict(response))
         except Exception:
             raise ReviewError(404, "not_found") from None
-        if not isinstance(proof, CoordinationDisclosureProof) or (
-            not isinstance(proof.history_sha256, str) or _DIGEST.fullmatch(proof.history_sha256) is None
-            or proof.release_sha256 != coordination_release_digest(
-                credentials, operation, scope, response, proof.history_sha256,
-            )
-            or not isinstance(proof.protections, frozenset) or not _PROTECTIONS <= proof.protections
-            or proof.current is not True or proof.withheld is not False
-        ):
-            raise ReviewError(404, "not_found")
+        require_review_release(proof, credentials, operation, scope, response)
 
-    def _reject(self, db, credentials, operation, scope, status, code):
+    def _reject(self, db, credentials, operation, scope, status, code, reason=None):
         self._release(db, credentials, operation, scope, {"error": code, "status": status})
-        raise ReviewError(status, code)
+        raise ReviewError(status, code, reason=reason)
 
     @staticmethod
     def _response(rec_id, version, revision, status, escalation_id):
@@ -273,22 +300,22 @@ class CoordinationPostgres:
         return result
 
     @staticmethod
-    def _persist(db, tenant, actor, rec_id, reviewer_id, escalation_id):
+    def _persist(db, tenant, actor, rec_id, number, reviewer_id, escalation_id):
         if escalation_id is not None:
             db.execute("""
                 INSERT INTO decision.escalation (tenant_id, id, recommendation_id, cycle, reason_code, raised_by)
-                VALUES (%s, %s, %s, 1, 'no_eligible_reviewer', %s)
-                """, (tenant, escalation_id, rec_id, actor))
+                VALUES (%s, %s, %s, %s, 'no_eligible_reviewer', %s)
+                """, (tenant, escalation_id, rec_id, number, actor))
             return None
         sequence, = db.execute("""
             SELECT coalesce(max(sequence), 0) + 1 FROM decision.review_assignment
-            WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, 1)
-            """, (tenant, rec_id)).fetchone()
+            WHERE (tenant_id, recommendation_id, cycle) = (%s, %s, %s)
+            """, (tenant, rec_id, number)).fetchone()
         db.execute("""
             INSERT INTO decision.review_assignment (
                 tenant_id, recommendation_id, cycle, sequence, reviewer_id, assigned_by
-            ) VALUES (%s, %s, 1, %s, %s, %s)
-            """, (tenant, rec_id, sequence, reviewer_id, actor))
+            ) VALUES (%s, %s, %s, %s, %s, %s)
+            """, (tenant, rec_id, number, sequence, reviewer_id, actor))
         return sequence
 
     def _audit(self, db, tenant, actor, operation, rec_id, response, escalation_id):

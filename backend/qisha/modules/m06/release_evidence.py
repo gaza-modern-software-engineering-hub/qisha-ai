@@ -72,6 +72,16 @@ def _exact(value, unit):
             "display": _display(value)}
 
 
+def exact_metric(name, value):
+    """The contract's ExactValue of one released metric, or its withheld state for None."""
+    if value is None:
+        return {"state": "withheld"}
+    if name == "missing_or_insufficient":
+        return {**_exact(value, "count"), "display": value}
+    unit, _, denominator = CATALOGUE[name]
+    return {**_exact(value, unit), "denominator": denominator}
+
+
 def release_projection(result, released, statistics):
     released, statistics = set(released), set(statistics)
     if not released:
