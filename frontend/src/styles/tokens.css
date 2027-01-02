@@ -1,0 +1,161 @@
+:root {
+  /* Color */
+  --color-primary: #2f4a99;
+  --color-primary-dark: #1f3270;
+  --color-accent: #f5c36a;
+  --color-canvas: #f2f3f8;
+  --color-surface: #ffffff;
+  --color-text: #17213d;
+  --color-muted: #55607e;
+  --color-support-1: #c4d3fe;
+  --color-support-2: #dce4ff;
+  /* Derived (not a brand color): gold to white tint from the login handoff, used for small gold text on glass. */
+  --color-accent-tint: #fbe3b0;
+  --color-on-primary: #ffffff;
+  --color-white: #ffffff; /* constant white, for text on navy panels in both appearances */
+
+  /* Frost & Gold branding (final). Chart semantics: pre-assessment = gold, post-assessment = navy. */
+  --color-pre: var(--color-accent);
+  --color-post: var(--color-primary-dark);
+  --color-pre-outline: #946200; /* approved gold outline: >= 3:1 on surface, canvas, the gold fill and tints */
+  --color-logo-frost: #c4d3fe;
+  --color-focus: var(--color-focus-ring); /* alias: one source for the focus colour */
+
+  /* Semantic roles added for the appearance system. Light values equal the previously hard-coded literals. */
+  --color-grad-a: var(--color-primary); /* post-series / progress gradients */
+  --color-grad-b: var(--color-primary-dark);
+  --color-control-border: #7683ad; /* form-control boundary: >= 3:1 on the surface (WCAG 1.4.11) */
+  --color-text-soft: #3e4866; /* slate secondary text */
+  --color-sunk: #f2f3f8; /* recessed panels */
+  --color-gold-ink: #8a5a00; /* gold used as an icon on a light surface (>= 3:1) */
+  --color-on-accent-ink: #17213d;
+  --color-accent-soft: rgb(245 195 106 / 20%);
+  --color-hatch: rgb(23 33 61 / 26%); /* hatch lines on illustrative marks */
+  --color-border-strong: #c4d3fe;
+  --color-ink: var(--color-primary-dark); /* strong navy text */
+  --color-link: var(--color-primary); /* text/links in the royal blue */
+  --color-primary-hover: var(--color-primary-dark);
+  --color-focus-ring: var(--color-primary-dark);
+  --color-surface-raised: #ffffff;
+  --color-frost-1: #c4d3fe; /* constant frost for text on navy panels */
+  --color-frost-2: #dce4ff;
+  --color-ok: #1b6b4e;
+  --color-ok-bg: #e2f3ea;
+  --color-er: #a8281f;
+  --color-er-bg: #fbe6e3;
+  --color-wn: #6b4700;
+  --color-wn-bg: #fbe3b0;
+  --color-glass: rgb(255 255 255 / 74%);
+  --color-glass-edge: rgb(255 255 255 / 90%);
+  --glow-a: rgb(196 211 254 / 70%);
+  --glow-b: rgb(245 195 106 / 16%);
+  --glow-c: rgb(220 228 255 / 60%);
+  --shadow-pop: 0 18px 40px -16px rgb(31 50 112 / 45%);
+  --shadow-rgb: 31 50 112;
+  --color-border: var(--color-support-1);
+
+  /* Provisional status colors (not in the supplied palette; pending Figma) */
+  --color-danger: #a4262c;
+  --color-danger-bg: #fbe6e7;
+  --color-success: #1b7a43;
+  --color-success-bg: #e3f4ea;
+  --color-warning-bg: #fdf3df;
+
+  /* Spacing: 4/8px scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 40px;
+  --space-8: 48px;
+
+  /* Radius: cards 12-20px */
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 20px;
+
+  --shadow-card: 0 1px 2px rgb(23 33 61 / 8%), 0 4px 12px rgb(23 33 61 / 6%);
+
+  /* Typography */
+  --font-latin: 'Plus Jakarta Sans Variable', 'IBM Plex Sans Arabic', system-ui, sans-serif;
+  --font-arabic: 'IBM Plex Sans Arabic', 'Plus Jakarta Sans Variable', system-ui, sans-serif;
+  --font-body: var(--font-latin);
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.75rem;
+
+  /* Layout */
+  --control-height: 44px;
+  --content-max: 1200px;
+  --page-gutter: var(--space-4);
+}
+
+/* Dark appearance: a navy surface system (no pure black), Frost & Gold preserved. Values from the approved
+   Phase 09 theme tokens; contrast is verified in frontend/README.md. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-primary: #4a68d0;
+  --color-canvas: #0b1329;
+  --color-surface: #131d3f;
+  --color-surface-raised: #1a2650;
+  --color-text: #eef2ff;
+  --color-muted: #aab6da;
+  --color-support-1: #2f3e72;
+  --color-support-2: #1f2d5e;
+  --color-border: #2f3e72;
+  --color-post: #6e8df0;
+  --color-pre-outline: transparent;
+  --color-focus-ring: #f5c36a;
+  --color-ink: #dce4ff;
+  --color-link: #b8cbff;
+  --color-primary-hover: #3f5cc0;
+  --color-control-border: #7d8bbd;
+  --color-text-soft: #c3cdea;
+  --color-sunk: #0f1833;
+  --color-gold-ink: #f5c36a;
+  --color-hatch: rgb(245 195 106 / 55%);
+  --color-border-strong: #44558f;
+  --color-grad-a: #6e8df0;
+  --color-grad-b: #4a68d0;
+  --color-danger: #ff9aa0;
+  --color-danger-bg: #3f1d24;
+  --color-success: #6fe0ae;
+  --color-success-bg: #123629;
+  --color-warning-bg: #3a2d12;
+  /* Same values as success / danger / warning backgrounds, so they are aliases here. */
+  --color-ok: var(--color-success);
+  --color-ok-bg: var(--color-success-bg);
+  --color-er: #ff9a91;
+  --color-er-bg: var(--color-danger-bg);
+  --color-wn: #f5d08a;
+  --color-wn-bg: var(--color-warning-bg);
+  --color-glass: rgb(19 29 63 / 78%);
+  --color-glass-edge: rgb(196 211 254 / 17%);
+  --glow-a: rgb(74 104 208 / 22%);
+  --glow-b: rgb(245 195 106 / 8%);
+  --glow-c: rgb(31 45 94 / 55%);
+  --shadow-card: 0 1px 2px rgb(2 6 20 / 40%), 0 4px 12px rgb(2 6 20 / 30%);
+  --shadow-pop: 0 18px 40px -12px rgb(2 6 20 / 70%);
+  --shadow-rgb: 2 6 20;
+}
+
+:root[lang='ar'] {
+  --font-body: var(--font-arabic);
+}
+
+/* Responsive foundations: 390 (base), 768, 1440 */
+@media (min-width: 768px) {
+  :root {
+    --page-gutter: var(--space-6);
+  }
+}
+
+@media (min-width: 1440px) {
+  :root {
+    --page-gutter: var(--space-8);
+    --content-max: 1360px;
+  }
+}

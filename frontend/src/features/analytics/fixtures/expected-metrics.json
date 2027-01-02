@@ -1,0 +1,1901 @@
+{
+  "_note": "Independent recomputation (Python) of the metric definitions in docs/METRICS.md over data/synthetic-assessments.json. Means are unrounded. Used by reference/metrics.test.ts and by the page probe comparison (qa/verify.py).",
+  "scenarios": [
+    {
+      "filters": {},
+      "all": {
+        "n": 28,
+        "wp": 25,
+        "wq": 14,
+        "pairs": 14,
+        "aw": 11,
+        "done": 9,
+        "pre": 42.285714285714285,
+        "post": 60.57142857142857,
+        "chg": 18.285714285714285,
+        "prog": 68.46428571428571,
+        "cov": 50,
+        "pcov": 89
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 41.0,
+          "post": 60.0,
+          "chg": 19.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        },
+        "PRG-02": {
+          "n": 8,
+          "wp": 8,
+          "wq": 3,
+          "pairs": 3,
+          "aw": 5,
+          "done": 0,
+          "pre": 43.666666666666664,
+          "post": 59.0,
+          "chg": 15.333333333333334,
+          "prog": 64.375,
+          "cov": 38,
+          "pcov": 100
+        },
+        "PRG-03": {
+          "n": 5,
+          "wp": 5,
+          "wq": 5,
+          "pairs": 5,
+          "aw": 0,
+          "done": 5,
+          "pre": 43.2,
+          "post": 61.2,
+          "chg": 18.0,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        },
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-05": {
+          "n": 4,
+          "wp": 4,
+          "wq": 4,
+          "pairs": 4,
+          "aw": 0,
+          "done": 4,
+          "pre": 40.75,
+          "post": 61.25,
+          "chg": 20.5,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 44.0,
+          "post": 67.0,
+          "chg": 23.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 38.0,
+          "post": 53.0,
+          "chg": 15.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        },
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        },
+        "D": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 43.0,
+          "post": 56.0,
+          "chg": 13.0,
+          "prog": 57.25,
+          "cov": 25,
+          "pcov": 100
+        },
+        "E": {
+          "n": 5,
+          "wp": 5,
+          "wq": 5,
+          "pairs": 5,
+          "aw": 0,
+          "done": 5,
+          "pre": 43.2,
+          "post": 61.2,
+          "chg": 18.0,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        },
+        "F": {
+          "n": 4,
+          "wp": 4,
+          "wq": 4,
+          "pairs": 4,
+          "aw": 0,
+          "done": 4,
+          "pre": 40.75,
+          "post": 61.25,
+          "chg": 20.5,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        },
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 39.0,
+          "post": 58.45454545454545,
+          "np": 17,
+          "nq": 11,
+          "cur": 58.45454545454545,
+          "n": 11
+        },
+        "planning": {
+          "pre": 42.4375,
+          "post": 61.4,
+          "np": 16,
+          "nq": 5,
+          "cur": 61.4,
+          "n": 5
+        },
+        "collab": {
+          "pre": 43.5,
+          "post": 65.0,
+          "np": 12,
+          "nq": 6,
+          "cur": 65.0,
+          "n": 6
+        },
+        "data": {
+          "pre": 36.5,
+          "post": 56.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 56.0,
+          "n": 3
+        },
+        "problem": {
+          "pre": 43.30769230769231,
+          "post": 63.25,
+          "np": 13,
+          "nq": 8,
+          "cur": 63.25,
+          "n": 8
+        },
+        "empathy": {
+          "pre": 39.2,
+          "post": 57.0,
+          "np": 5,
+          "nq": 5,
+          "cur": 57.0,
+          "n": 5
+        }
+      }
+    },
+    {
+      "filters": {
+        "dp": "d90"
+      },
+      "all": {
+        "n": 28,
+        "wp": 16,
+        "wq": 5,
+        "pairs": 5,
+        "aw": 11,
+        "done": 9,
+        "pre": 42.6,
+        "post": 59.4,
+        "chg": 16.8,
+        "prog": 68.46428571428571,
+        "cov": 18,
+        "pcov": 57
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 41.0,
+          "post": 60.0,
+          "chg": 19.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        },
+        "PRG-02": {
+          "n": 8,
+          "wp": 8,
+          "wq": 3,
+          "pairs": 3,
+          "aw": 5,
+          "done": 0,
+          "pre": 43.666666666666664,
+          "post": 59.0,
+          "chg": 15.333333333333334,
+          "prog": 64.375,
+          "cov": 38,
+          "pcov": 100
+        },
+        "PRG-03": {
+          "n": 5,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-05": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 4,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 44.0,
+          "post": 67.0,
+          "chg": 23.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 38.0,
+          "post": 53.0,
+          "chg": 15.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        },
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        },
+        "D": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 43.0,
+          "post": 56.0,
+          "chg": 13.0,
+          "prog": 57.25,
+          "cov": 25,
+          "pcov": 100
+        },
+        "E": {
+          "n": 5,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "F": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 4,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 36.375,
+          "post": 55.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 55.0,
+          "n": 2
+        },
+        "planning": {
+          "pre": 42.4375,
+          "post": 61.4,
+          "np": 16,
+          "nq": 5,
+          "cur": 61.4,
+          "n": 5
+        },
+        "collab": {
+          "pre": 43.375,
+          "post": 66.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 66.0,
+          "n": 2
+        },
+        "data": {
+          "pre": 36.5,
+          "post": 56.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 56.0,
+          "n": 3
+        },
+        "problem": {
+          "pre": 41.5,
+          "post": 58.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 58.0,
+          "n": 3
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "dp": "h1"
+      },
+      "all": {
+        "n": 28,
+        "wp": 9,
+        "wq": 4,
+        "pairs": 4,
+        "aw": 0,
+        "done": 9,
+        "pre": 40.75,
+        "post": 61.25,
+        "chg": 20.5,
+        "prog": 68.46428571428571,
+        "cov": 14,
+        "pcov": 32
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 62.75,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-02": {
+          "n": 8,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 64.375,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-03": {
+          "n": 5,
+          "wp": 5,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 100
+        },
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-05": {
+          "n": 4,
+          "wp": 4,
+          "wq": 4,
+          "pairs": 4,
+          "aw": 0,
+          "done": 4,
+          "pre": 40.75,
+          "post": 61.25,
+          "chg": 20.5,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 63.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "B": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 62.5,
+          "cov": 0,
+          "pcov": 0
+        },
+        "C": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 71.5,
+          "cov": 0,
+          "pcov": 0
+        },
+        "D": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 57.25,
+          "cov": 0,
+          "pcov": 0
+        },
+        "E": {
+          "n": 5,
+          "wp": 5,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 100
+        },
+        "F": {
+          "n": 4,
+          "wp": 4,
+          "wq": 4,
+          "pairs": 4,
+          "aw": 0,
+          "done": 4,
+          "pre": 40.75,
+          "post": 61.25,
+          "chg": 20.5,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        },
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 41.333333333333336,
+          "post": 58.0,
+          "np": 9,
+          "nq": 4,
+          "cur": 58.0,
+          "n": 4
+        },
+        "planning": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "collab": {
+          "pre": 43.75,
+          "post": 64.5,
+          "np": 4,
+          "nq": 4,
+          "cur": 64.5,
+          "n": 4
+        },
+        "data": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": 46.2,
+          "post": null,
+          "np": 5,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "empathy": {
+          "pre": 39.2,
+          "post": null,
+          "np": 5,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "dp": "h2"
+      },
+      "all": {
+        "n": 28,
+        "wp": 16,
+        "wq": 10,
+        "pairs": 5,
+        "aw": 11,
+        "done": 9,
+        "pre": 42.6,
+        "post": 59.4,
+        "chg": 16.8,
+        "prog": 68.46428571428571,
+        "cov": 18,
+        "pcov": 57
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 41.0,
+          "post": 60.0,
+          "chg": 19.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        },
+        "PRG-02": {
+          "n": 8,
+          "wp": 8,
+          "wq": 3,
+          "pairs": 3,
+          "aw": 5,
+          "done": 0,
+          "pre": 43.666666666666664,
+          "post": 59.0,
+          "chg": 15.333333333333334,
+          "prog": 64.375,
+          "cov": 38,
+          "pcov": 100
+        },
+        "PRG-03": {
+          "n": 5,
+          "wp": 0,
+          "wq": 5,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "PRG-05": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 4,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 44.0,
+          "post": 67.0,
+          "chg": 23.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 38.0,
+          "post": 53.0,
+          "chg": 15.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        },
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        },
+        "D": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 43.0,
+          "post": 56.0,
+          "chg": 13.0,
+          "prog": 57.25,
+          "cov": 25,
+          "pcov": 100
+        },
+        "E": {
+          "n": 5,
+          "wp": 0,
+          "wq": 5,
+          "pairs": 0,
+          "aw": 0,
+          "done": 5,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "F": {
+          "n": 4,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 4,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 100.0,
+          "cov": 0,
+          "pcov": 0
+        },
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 36.375,
+          "post": 58.714285714285715,
+          "np": 8,
+          "nq": 7,
+          "cur": 58.714285714285715,
+          "n": 7
+        },
+        "planning": {
+          "pre": 42.4375,
+          "post": 61.4,
+          "np": 16,
+          "nq": 5,
+          "cur": 61.4,
+          "n": 5
+        },
+        "collab": {
+          "pre": 43.375,
+          "post": 66.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 66.0,
+          "n": 2
+        },
+        "data": {
+          "pre": 36.5,
+          "post": 56.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 56.0,
+          "n": 3
+        },
+        "problem": {
+          "pre": 41.5,
+          "post": 63.25,
+          "np": 8,
+          "nq": 8,
+          "cur": 63.25,
+          "n": 8
+        },
+        "empathy": {
+          "pre": null,
+          "post": 57.0,
+          "np": 0,
+          "nq": 5,
+          "cur": 57.0,
+          "n": 5
+        }
+      }
+    },
+    {
+      "filters": {
+        "prog": "PRG-02"
+      },
+      "all": {
+        "n": 8,
+        "wp": 8,
+        "wq": 3,
+        "pairs": 3,
+        "aw": 5,
+        "done": 0,
+        "pre": 43.666666666666664,
+        "post": 59.0,
+        "chg": 15.333333333333334,
+        "prog": 64.375,
+        "cov": 38,
+        "pcov": 100
+      },
+      "byProgram": {
+        "PRG-02": {
+          "n": 8,
+          "wp": 8,
+          "wq": 3,
+          "pairs": 3,
+          "aw": 5,
+          "done": 0,
+          "pre": 43.666666666666664,
+          "post": 59.0,
+          "chg": 15.333333333333334,
+          "prog": 64.375,
+          "cov": 38,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        },
+        "D": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 43.0,
+          "post": 56.0,
+          "chg": 13.0,
+          "prog": 57.25,
+          "cov": 25,
+          "pcov": 100
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "planning": {
+          "pre": 43.5,
+          "post": 63.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 63.0,
+          "n": 3
+        },
+        "collab": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "data": {
+          "pre": 36.5,
+          "post": 56.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 56.0,
+          "n": 3
+        },
+        "problem": {
+          "pre": 41.5,
+          "post": 58.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 58.0,
+          "n": 3
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "coh": "C"
+      },
+      "all": {
+        "n": 4,
+        "wp": 4,
+        "wq": 2,
+        "pairs": 2,
+        "aw": 2,
+        "done": 0,
+        "pre": 44.0,
+        "post": 60.5,
+        "chg": 16.5,
+        "prog": 71.5,
+        "cov": 50,
+        "pcov": 100
+      },
+      "byProgram": {
+        "PRG-02": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 44.0,
+          "post": 60.5,
+          "chg": 16.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "planning": {
+          "pre": 44.25,
+          "post": 64.5,
+          "np": 4,
+          "nq": 2,
+          "cur": 64.5,
+          "n": 2
+        },
+        "collab": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "data": {
+          "pre": 37.25,
+          "post": 57.5,
+          "np": 4,
+          "nq": 2,
+          "cur": 57.5,
+          "n": 2
+        },
+        "problem": {
+          "pre": 42.25,
+          "post": 59.5,
+          "np": 4,
+          "nq": 2,
+          "cur": 59.5,
+          "n": 2
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "skill": "planning"
+      },
+      "all": {
+        "n": 19,
+        "wp": 16,
+        "wq": 5,
+        "pairs": 5,
+        "aw": 11,
+        "done": 0,
+        "pre": 44.8,
+        "post": 61.4,
+        "chg": 16.6,
+        "prog": 53.526315789473685,
+        "cov": 26,
+        "pcov": 84
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 42.0,
+          "post": 59.0,
+          "chg": 17.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        },
+        "PRG-02": {
+          "n": 8,
+          "wp": 8,
+          "wq": 3,
+          "pairs": 3,
+          "aw": 5,
+          "done": 0,
+          "pre": 46.666666666666664,
+          "post": 63.0,
+          "chg": 16.333333333333332,
+          "prog": 64.375,
+          "cov": 38,
+          "pcov": 100
+        },
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 45.0,
+          "post": 66.0,
+          "chg": 21.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 39.0,
+          "post": 52.0,
+          "chg": 13.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        },
+        "C": {
+          "n": 4,
+          "wp": 4,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 2,
+          "done": 0,
+          "pre": 47.0,
+          "post": 64.5,
+          "chg": 17.5,
+          "prog": 71.5,
+          "cov": 50,
+          "pcov": 100
+        },
+        "D": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 46.0,
+          "post": 60.0,
+          "chg": 14.0,
+          "prog": 57.25,
+          "cov": 25,
+          "pcov": 100
+        },
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 36.375,
+          "post": 55.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 55.0,
+          "n": 2
+        },
+        "planning": {
+          "pre": 42.4375,
+          "post": 61.4,
+          "np": 16,
+          "nq": 5,
+          "cur": 61.4,
+          "n": 5
+        },
+        "collab": {
+          "pre": 43.375,
+          "post": 66.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 66.0,
+          "n": 2
+        },
+        "data": {
+          "pre": 36.5,
+          "post": 56.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 56.0,
+          "n": 3
+        },
+        "problem": {
+          "pre": 41.5,
+          "post": 58.0,
+          "np": 8,
+          "nq": 3,
+          "cur": 58.0,
+          "n": 3
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "q": "leadership"
+      },
+      "all": {
+        "n": 8,
+        "wp": 8,
+        "wq": 2,
+        "pairs": 2,
+        "aw": 6,
+        "done": 0,
+        "pre": 41.0,
+        "post": 60.0,
+        "chg": 19.0,
+        "prog": 62.75,
+        "cov": 25,
+        "pcov": 100
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 41.0,
+          "post": 60.0,
+          "chg": 19.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 44.0,
+          "post": 67.0,
+          "chg": 23.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 38.0,
+          "post": 53.0,
+          "chg": 15.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 36.375,
+          "post": 55.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 55.0,
+          "n": 2
+        },
+        "planning": {
+          "pre": 41.375,
+          "post": 59.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 59.0,
+          "n": 2
+        },
+        "collab": {
+          "pre": 43.375,
+          "post": 66.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 66.0,
+          "n": 2
+        },
+        "data": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "dp": "d90",
+        "prog": "PRG-01",
+        "skill": "communication"
+      },
+      "all": {
+        "n": 8,
+        "wp": 8,
+        "wq": 2,
+        "pairs": 2,
+        "aw": 6,
+        "done": 0,
+        "pre": 37.0,
+        "post": 55.0,
+        "chg": 18.0,
+        "prog": 62.75,
+        "cov": 25,
+        "pcov": 100
+      },
+      "byProgram": {
+        "PRG-01": {
+          "n": 8,
+          "wp": 8,
+          "wq": 2,
+          "pairs": 2,
+          "aw": 6,
+          "done": 0,
+          "pre": 37.0,
+          "post": 55.0,
+          "chg": 18.0,
+          "prog": 62.75,
+          "cov": 25,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "A": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 40.0,
+          "post": 63.0,
+          "chg": 23.0,
+          "prog": 63.0,
+          "cov": 25,
+          "pcov": 100
+        },
+        "B": {
+          "n": 4,
+          "wp": 4,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 3,
+          "done": 0,
+          "pre": 34.0,
+          "post": 47.0,
+          "chg": 13.0,
+          "prog": 62.5,
+          "cov": 25,
+          "pcov": 100
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 36.375,
+          "post": 55.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 55.0,
+          "n": 2
+        },
+        "planning": {
+          "pre": 41.375,
+          "post": 59.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 59.0,
+          "n": 2
+        },
+        "collab": {
+          "pre": 43.375,
+          "post": 66.0,
+          "np": 8,
+          "nq": 2,
+          "cur": 66.0,
+          "n": 2
+        },
+        "data": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "q": "P-1009"
+      },
+      "all": {
+        "n": 2,
+        "wp": 2,
+        "wq": 1,
+        "pairs": 1,
+        "aw": 1,
+        "done": 1,
+        "pre": 42.0,
+        "post": 58.0,
+        "chg": 16.0,
+        "prog": 82.5,
+        "cov": 50,
+        "pcov": 100
+      },
+      "byProgram": {
+        "PRG-02": {
+          "n": 1,
+          "wp": 1,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 1,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 65.0,
+          "cov": 0,
+          "pcov": 100
+        },
+        "PRG-03": {
+          "n": 1,
+          "wp": 1,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 0,
+          "done": 1,
+          "pre": 42.0,
+          "post": 58.0,
+          "chg": 16.0,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        }
+      },
+      "byCohort": {
+        "C": {
+          "n": 1,
+          "wp": 1,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 1,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 65.0,
+          "cov": 0,
+          "pcov": 100
+        },
+        "E": {
+          "n": 1,
+          "wp": 1,
+          "wq": 1,
+          "pairs": 1,
+          "aw": 0,
+          "done": 1,
+          "pre": 42.0,
+          "post": 58.0,
+          "chg": 16.0,
+          "prog": 100.0,
+          "cov": 100,
+          "pcov": 100
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": 43.0,
+          "post": 57.0,
+          "np": 1,
+          "nq": 1,
+          "cur": 57.0,
+          "n": 1
+        },
+        "planning": {
+          "pre": 45.0,
+          "post": null,
+          "np": 1,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "collab": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "data": {
+          "pre": 38.0,
+          "post": null,
+          "np": 1,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": 44.0,
+          "post": 63.0,
+          "np": 2,
+          "nq": 1,
+          "cur": 63.0,
+          "n": 1
+        },
+        "empathy": {
+          "pre": 38.0,
+          "post": 54.0,
+          "np": 1,
+          "nq": 1,
+          "cur": 54.0,
+          "n": 1
+        }
+      }
+    },
+    {
+      "filters": {
+        "prog": "PRG-04"
+      },
+      "all": {
+        "n": 3,
+        "wp": 0,
+        "wq": 0,
+        "pairs": 0,
+        "aw": 0,
+        "done": 0,
+        "pre": null,
+        "post": null,
+        "chg": null,
+        "prog": 0.0,
+        "cov": 0,
+        "pcov": 0
+      },
+      "byProgram": {
+        "PRG-04": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "byCohort": {
+        "G": {
+          "n": 3,
+          "wp": 0,
+          "wq": 0,
+          "pairs": 0,
+          "aw": 0,
+          "done": 0,
+          "pre": null,
+          "post": null,
+          "chg": null,
+          "prog": 0.0,
+          "cov": 0,
+          "pcov": 0
+        }
+      },
+      "skillsPostBasis": {
+        "communication": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "planning": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "collab": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "data": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    },
+    {
+      "filters": {
+        "q": "zzz"
+      },
+      "all": {
+        "n": 0,
+        "wp": 0,
+        "wq": 0,
+        "pairs": 0,
+        "aw": 0,
+        "done": 0,
+        "pre": null,
+        "post": null,
+        "chg": null,
+        "prog": null,
+        "cov": null,
+        "pcov": null
+      },
+      "byProgram": {},
+      "byCohort": {},
+      "skillsPostBasis": {
+        "communication": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "planning": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "collab": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "data": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "problem": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        },
+        "empathy": {
+          "pre": null,
+          "post": null,
+          "np": 0,
+          "nq": 0,
+          "cur": null,
+          "n": 0
+        }
+      }
+    }
+  ]
+}
