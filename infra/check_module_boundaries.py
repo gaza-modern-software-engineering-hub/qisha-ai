@@ -2,7 +2,9 @@
 
 import argparse
 import ast
+import json
 from pathlib import Path
+import re
 
 ALLOWED_IMPORTS = {
     "m00": set(),
@@ -232,6 +234,102 @@ def scan_file(path, relative, project_names, graph):
     return check_source(tree, relative, project_names, graph)
 
 
+SQL_PART = re.compile(r"(?P<gone>--[^\n]*|/\*.*?\*/|\bCOMMENT\s+ON\s[^;']*'(?:[^']|'')*')|'(?P<literal>(?:[^']|'')*)'",
+                      re.DOTALL | re.IGNORECASE)
+
+
+def sql_text(source):
+    """SQL without comments. The text of a literal stays, because it may be a statement or part of one."""
+    return SQL_PART.sub(lambda part: " " if part["gone"] else f" {part['literal']} ", source).replace("\\.", ".")
+
+
+def code_text(tree):
+    """The string constants of a Python module, without its docstrings."""
+    documented = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    described = {id(node.body[0].value) for node in ast.walk(tree)
+                 if isinstance(node, documented) and node.body and isinstance(node.body[0], ast.Expr)}
+    return "\n".join(sql_text(node.value) for node in ast.walk(tree)
+                     if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in described)
+
+
+def scan_sql(project_root):
+    """Every use of another module's database object must be declared in the module map.
+
+    An object belongs to the module the map names, or else to the module in the name of the migration
+    that creates it. Files older than the rule are listed in cross_module_sql_before_rule: migrations
+    by name, because they never change, and code by object, so that the list can only shrink.
+
+    This reads text. It misses a name that is assembled from parts, one without its schema and one
+    behind a view or function of the same module; the grants of the database are the actual control.
+    """
+    path = project_root / "backend/qisha/architecture/module_map.json"
+    if not path.is_file():
+        return []
+    module_map = json.loads(path.read_text(encoding="utf-8"))
+    owners = {record: module for module, entry in module_map["modules"].items()
+              for record in entry["owned_logical_records"]}
+    owners.update({entry["identifier"]: entry["owner"] for entry in module_map["physical_storage"]})
+    before = module_map["cross_module_sql_before_rule"]
+    declared = {}
+    for entry in module_map["cross_module_sql_exceptions"]:
+        consumers, objects = declared.setdefault(entry["migration"], (set(), set()))
+        consumers.add(entry["consumer"])
+        objects.update(item["identifier"] for item in entry["objects"])
+
+    migrations = {file.relative_to(project_root).as_posix(): sql_text(file.read_text(encoding="utf-8-sig"))
+                  for file in sorted((project_root / "infra/local").glob("*.sql"))}
+    module_of = {name: found.group(1) if (found := re.match(r"\d+_(m\d\d)_", Path(name).name)) else None
+                 for name in migrations}
+    schemas = {identifier.split(".")[0] for identifier in owners if "." in identifier}
+    for text in migrations.values():
+        schemas.update(re.findall(r'CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)', text, re.IGNORECASE))
+    name = r'(?<![\w.])"?(' + "|".join(map(re.escape, sorted(schemas))) + r')"?\s*\.\s*"?([a-z_][a-z_0-9]*)'
+    made = re.compile(r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|FUNCTION|VIEW|TYPE|SEQUENCE|DOMAIN)\s+"
+                      r"(?:IF\s+NOT\s+EXISTS\s+)?" + name, re.IGNORECASE)
+    renamed = re.compile(r"ALTER\s+(?:TABLE|FUNCTION|VIEW|TYPE)\s+" + name + r"[^;]*?\sRENAME\s+TO\s+(\w+)",
+                         re.IGNORECASE)
+    created = {}
+    for file, text in migrations.items():
+        for schema, identifier in made.findall(text) + [(old[0], old[2]) for old in renamed.findall(text)]:
+            created.setdefault(f"{schema}.{identifier}".lower(), module_of[file])
+
+    def foreign(text, consumers):
+        used = {".".join(found).lower() for found in re.findall(name, text, re.IGNORECASE)}
+        return {item: owners.get(item, created.get(item)) for item in used
+                if (item in owners or item in created)
+                and owners.get(item, created.get(item)) not in consumers}
+
+    errors = []
+
+    def report(file, item, owner):
+        errors.append(f"CROSS_MODULE_SQL: {file} uses {item} ({owner or 'no recorded owner'}) without a declaration")
+
+    for file, text in migrations.items():
+        if file in before["migrations"]:
+            continue
+        consumers, objects = declared.get(file, ({module_of[file]}, set()))
+        for item, owner in sorted(foreign(text, consumers).items()):
+            if item not in objects:
+                report(file, item, owner)
+    for file in sorted(set(before["migrations"]) - set(migrations)):
+        errors.append(f"CROSS_MODULE_SQL: {file} is listed but does not exist")
+
+    for file in sorted((project_root / "backend").rglob("*.py")):
+        relative = file.relative_to(project_root).as_posix()
+        try:
+            tree = ast.parse(file.read_text(encoding="utf-8-sig"))
+        except (OSError, SyntaxError, UnicodeError):
+            continue  # the import scan reports it
+        # Code outside a module owns no object.
+        module = {file.relative_to(project_root / "backend").parts[2]} if "/modules/" in relative else set()
+        used, recorded = foreign(code_text(tree), module), set(before["code"].get(relative, ()))
+        for item in sorted(set(used) - recorded):
+            report(relative, item, used[item])
+        for item in sorted(recorded - set(used)):
+            errors.append(f"CROSS_MODULE_SQL: {relative} no longer uses {item}; remove it from the list")
+    return errors
+
+
 def find_cycle(graph):
     visited = set()
     active = []
@@ -279,6 +377,7 @@ def main():
         project_root = args.project_root or Path(__file__).resolve().parents[1]
         backend_root = project_root / "backend"
         graph, errors = scan(backend_root / "qisha" / "modules", backend_root, project_root)
+        errors += scan_sql(project_root)
         scope = "project source tree"
 
     cycle = find_cycle(graph)

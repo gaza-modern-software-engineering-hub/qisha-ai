@@ -2,15 +2,15 @@
 
 The adapter resolves the current M01 session on every decision, enforces
 CSRF on unsafe requests at construction, and delegates the scoped decision
-to the canonical M02 policy with the ``import`` assignment duty. Commit and
-the other state-creating import commands map to R10 CREATE, which the
-policy gates behind a fresh step-up. Cancel maps to UPDATE: R10 currently
-grants MEOfficer only CREATE/READ, so cancel stays denied until the
-I-09-vs-R10 contract conflict is resolved by the product owner; this
-adapter must not silently widen the policy to make cancel pass.
+to the canonical M02 policy with the ``import`` assignment duty. I-09 uses the creator's R10 CREATE lifecycle authority.
+Commit requires fresh step-up.
 """
 
 from qisha.modules.m01.contracts import RequestProof, SessionCheck
+from qisha.modules.m01.ports import postgres_csrf_proof
+
+from .http_request import session_id
+from .ports import ImportRequestRejected
 
 from . import policy
 
@@ -21,7 +21,7 @@ _ACTIONS = {
     "upload": policy.Action.CREATE,
     "validate": policy.Action.CREATE,
     "commit": policy.Action.CREATE,
-    "cancel": policy.Action.UPDATE,
+    "cancel": policy.Action.CREATE,
 }
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
 
@@ -35,12 +35,23 @@ def _header(headers, name):
 
 
 def _session_identifier(headers):
-    cookie = _header(headers, "cookie") or ""
-    for pair in cookie.split(";"):
-        name, separator, value = pair.strip().partition("=")
-        if separator and name == "__Host-qisha_session":
-            return value
-    return ""
+    return session_id(_header(headers, "cookie"))
+
+
+def bind_postgres_import_request(db, env, session_policy):
+    """Pin the browser proof to this transaction after tenant binding."""
+    proof = _session_identifier(env)
+    if not proof:
+        return False
+    if env.get("REQUEST_METHOD") in _UNSAFE:
+        headers = {name: _header(env, name) for name in (
+            "x-csrf-token", "origin", "referer", "sec-fetch-site",
+        )}
+        csrf = postgres_csrf_proof(headers, session_policy)
+        if not db.execute("SELECT app.int001_csrf_valid(%s,%s)", (proof, csrf)).fetchone()[0]:
+            return False
+    db.execute("SELECT set_config('qisha.import_session_proof', %s, true)", (proof,))
+    return True
 
 
 class ImportAccess:
@@ -69,7 +80,8 @@ class ImportAccess:
                 check = self._sessions.check_unsafe(self._identifier, proof,
                                                     allow_scoped=True)
             if check is not SessionCheck.ALLOWED:
-                raise PermissionError("unsafe import request rejected")
+                code = "csrf_rejected" if check is SessionCheck.CSRF_REJECTED else "unauthenticated"
+                raise ImportRequestRejected(code)
 
     def _principal(self):
         try:
@@ -91,8 +103,42 @@ class ImportAccess:
             principal = resolved
         return principal
 
+    def permit_quarantine_escalation(self, scope, case):
+        """Evaluate the scoped R11 READ and UPDATE cells for API-I-13."""
+        principal = self._principal()
+        program, cohort = scope.get("program_id"), scope.get("cohort_id")
+        if (principal is None or principal.role is not policy.Role.ME_OFFICER
+                or set(scope) != {"program_id", "cohort_id"} or not program or not cohort
+                or not self._sessions.role_covers(principal, (program, cohort, None))
+                or self._sessions.has_fresh_step_up(self._identifier) is not True):
+            return False
+        resource = policy.Resource(
+            principal.tenant_id, "R11", case, program, cohort, None, "open", "L2",
+        )
+        as_of = self._clock()
+        return all(policy.authorize(
+            principal=principal, resource=resource, action=action, purpose="API-I-13",
+            as_of=as_of, features=_FEATURES, assignments=self._assignments,
+            assignment_duty="me", grant=None, resolve_audit_reference=None,
+            fresh_step_up=True, authority_current=None, artifact_parties=None,
+            eligible_reviewers=None, record_event=self._record,
+        ).decision == policy.Decision.PERMIT for action in (policy.Action.READ, policy.Action.UPDATE))
+
     def permit(self, scope, action):
         """Return True only for a current, scoped, policy-permitted action."""
+        if action in ("quarantine", "case", "trainees"):
+            if not isinstance(scope, dict) or not scope.get("program_id") or not scope.get("cohort_id"):
+                return False
+            principal = self._principal()
+            roles = {
+                "quarantine": (policy.Role.ME_OFFICER, policy.Role.TRAINING_MANAGER),
+                "case": (policy.Role.ME_OFFICER,),
+                "trainees": (policy.Role.ME_OFFICER, policy.Role.TRAINING_MANAGER, policy.Role.TRAINER),
+            }
+            # Storage checks the canonical session and exact current duty again.
+            return (principal is not None and principal.role in roles[action]
+                    and self._sessions.role_covers(principal, (
+                        scope["program_id"], scope["cohort_id"], scope.get("group_id"))))
         mapped = _ACTIONS.get(action)
         if mapped is None or not isinstance(scope, dict):
             return False
@@ -116,11 +162,11 @@ class ImportAccess:
             principal=principal,
             resource=resource,
             action=mapped,
-            purpose="import",
+            purpose="import_discard" if action == "cancel" else "import",
             as_of=self._clock(),
             features=_FEATURES,
             assignments=self._assignments,
-            assignment_duty="import",
+            assignment_duty="me",
             grant=None,
             resolve_audit_reference=None,
             fresh_step_up=bool(

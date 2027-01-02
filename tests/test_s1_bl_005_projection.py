@@ -4,6 +4,7 @@ import unittest
 from fractions import Fraction
 
 from qisha.modules.m06.projection import project_metrics
+from test_s1_bl_026_engine import run
 
 RESULT = {"status": "OK", "E": 12, "K": 6, "V": 2, "A": 1,
           "improvement_pp": Fraction(10), "improvement_raw": None,
@@ -11,6 +12,10 @@ RESULT = {"status": "OK", "E": 12, "K": 6, "V": 2, "A": 1,
           "evidence_coverage_pct": Fraction(50, 3),
           "attainment_pct": Fraction(50), "mean_post_pct": Fraction(75),
           "mean_gap_pp": Fraction(5), "missing_or_insufficient": 10}
+FULL_RESULT = {**RESULT, "E": 25, "K": 10, "V": 15, "A": 5,
+               "pair_coverage_pct": Fraction(40),
+               "evidence_coverage_pct": Fraction(60),
+               "attainment_pct": Fraction(100, 3)}
 # Engine-consistent raw-only shape: V=A=0, pp None, raw carries value.
 RAW_RESULT = {**RESULT, "status": "RAW_UNITS_ONLY", "V": 0, "A": 0,
               "improvement_pp": None, "improvement_raw": Fraction(3),
@@ -50,11 +55,13 @@ class ProjectionTests(unittest.TestCase):
     def test_unavailable_is_text_not_zero(self):
         # Engine-consistent unavailable: raw improvement under an OK
         # normalized run with every cell released.
-        result = {**RESULT, "V": 10, "A": 8,
-                  "pair_coverage_pct": Fraction(0)}
+        result = {**FULL_RESULT, "improvement_pp": Fraction(0)}
         out = project_metrics(result)
         self.assertEqual(out["metrics"]["improvement_raw"],
                          {"state": "unavailable", "unit": "raw"})
+        self.assertEqual(out["metrics"]["improvement_pp"],
+                         {"state": "available", "exact": "0",
+                          "display": "0.00", "unit": "pp"})
 
     def test_coverages_separate(self):
         out = project_metrics(RESULT)
@@ -111,8 +118,8 @@ class ProjectionTests(unittest.TestCase):
             {**RESULT, "improvement_pp": None},
             # Mean post/gap unavailable despite released V implies
             # V=0 in the engine, hence withheld A is exactly zero.
-            {**RESULT, "V": 10, "A": 0, "mean_post_pct": None},
-            {**RESULT, "V": 10, "A": 0, "mean_gap_pp": None},
+            {**FULL_RESULT, "A": 0, "mean_post_pct": None},
+            {**FULL_RESULT, "A": 0, "mean_gap_pp": None},
         ]
         for result in shapes:
             assert_held(self, project_metrics(result))
@@ -132,21 +139,51 @@ class ProjectionTests(unittest.TestCase):
         # OK context with every cell at/above the floor releases in
         # full; OK with V/A withheld still releases E/K/improvement
         # (canonical REC5-M01 example shape).
-        full = {**RESULT, "V": 10, "A": 8,
-                "evidence_coverage_pct": Fraction(250, 3),
-                "attainment_pct": Fraction(80)}
-        out = project_metrics(full)
+        out = project_metrics(FULL_RESULT)
         self.assertEqual(out["status"], "OK")
         self.assertEqual(out["denominators"]["V"],
-                         {"n": 10, "state": "available"})
+                         {"n": 15, "state": "available"})
         self.assertEqual(out["metrics"]["attainment_pct"]["exact"],
-                         "80")
+                         "100/3")
         out = project_metrics(RESULT)
         self.assertEqual(out["status"], "OK")
         self.assertEqual(out["metrics"]["improvement_pp"]["state"],
                          "available")
         self.assertEqual(out["denominators"]["K"],
                          {"n": 6, "state": "available"})
+
+    def test_count_floor_and_complement_boundaries(self):
+        for e, v, expected in ((14, 10, {"state": "withheld"}),
+                               (15, 10, {"n": 5, "state": "available"})):
+            result = {**FULL_RESULT, "E": e, "K": 5, "V": v,
+                      "evidence_coverage_pct": Fraction(100 * v, e)}
+            out = project_metrics(result)
+            self.assertEqual(out["metrics"]["missing_or_insufficient"], expected)
+            if e == 14:
+                for key in ("evidence_coverage_pct", "attainment_pct",
+                            "mean_post_pct", "mean_gap_pp"):
+                    self.assertEqual(out["metrics"][key], expected)
+                self.assertEqual(out["denominators"]["V"], expected)
+        for k in (4, 22, 25):
+            out = project_metrics({**FULL_RESULT, "K": k})
+            self.assertEqual(out["denominators"]["K"], {"state": "withheld"})
+            self.assertEqual(out["metrics"]["pair_coverage_pct"], {"state": "withheld"})
+        for floor in (4, 5.0, float("nan")):
+            with self.assertRaisesRegex(ValueError, "floor_below_5_refused"):
+                project_metrics(FULL_RESULT, floor=floor)
+        assert_held(self, project_metrics(FULL_RESULT, floor=6))
+
+    def test_mean_and_gap_cannot_expose_withheld_attainment(self):
+        result = run([(f"p{i}", "10" if i < 5 else None,
+                       "0" if i < 10 else None) for i in range(15)])
+        self.assertEqual((result["V"], result["A"], result["mean_post_pct"]),
+                         (10, 0, Fraction(0)))
+        assert_held(self, project_metrics(result))
+        assert_held(self, project_metrics({**FULL_RESULT, "A": 12}))
+
+    def test_inconsistent_denominators_fail_closed(self):
+        for changes in ({"E": True}, {"K": 26}, {"V": -1}, {"A": 16}):
+            assert_held(self, project_metrics({**FULL_RESULT, **changes}))
 
     def test_negative_display_rounds_half_up_away_from_zero(self):
         # Regression: -1.005 must display -1.01 (sign-aware half-up),

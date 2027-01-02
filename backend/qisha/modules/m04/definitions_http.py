@@ -1,19 +1,19 @@
-"""Local L2 definition lifecycle (D-01 through D-10)."""
+"""Local L2 HTTP binding for W04-03 section 7.6 skill definitions (D-02 through D-06)."""
 
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from re import fullmatch
+from json import loads
 from threading import RLock
 from urllib.parse import parse_qs
-from json import loads
 from uuid import uuid4
 
 from qisha.modules.m02.ports import create_skill_definition_access
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
-from .measurement import check_links, overlaps, snapshot, validate
+from .measurement import check_links, overlaps, raw_snapshot, snapshot, validate
 from .skill_definition import (
     content_text,
     Rejected, Skill, canonical, fingerprint, identifier, scope_json,
@@ -21,12 +21,13 @@ from .skill_definition import (
 )
 
 
-_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies)"
+_ROUTE = (r"/api/v1/definitions/(skills|instruments|skill-maps|targets|attempt-policies|rubrics|assessment-occurrences)"
           r"(?:/([^/]+)(?:/(submit|approve|reject|retire|new-version|versions))?)?")
 
 
 def serializer(kind):
     return content_text if kind == "skills" else lambda value: validate(kind, value)
+
 _PROBLEMS = {
     "malformed_request": (400, "Invalid request", "طلب غير صالح"),
     "unauthenticated": (401, "Authentication required", "المصادقة مطلوبة"),
@@ -53,6 +54,10 @@ class _StoreUnavailable(Exception):
 
 
 class _StoreForbidden(Exception):
+    pass
+
+
+class _DenialAuditUnavailable(_StoreUnavailable):
     pass
 
 
@@ -104,14 +109,33 @@ def _validate_scopes(scopes):
 
 
 class _MemoryDefinitionStore:
-    def __init__(self):
+    def __init__(self, reason_codes):
         self.skills = {}
         self.natural_keys = set()
         self.replays = {}
+        self.justifications = {}
+        self.approval_times = {}
+        self.reason_codes = frozenset(reason_codes)
+
+    def reason_allowed(self, status, code, *, kind="skills"):
+        if kind != "skills":
+            raise _StoreUnavailable
+        if not any(operation == status for operation, _ in self.reason_codes):
+            raise _StoreUnavailable
+        return (status, code) in self.reason_codes
 
     @contextmanager
     def request(self, actor):
         yield
+
+    def rubric_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
+
+    def rubric_approver_independent(self, skill, approver_id):
+        return False  # no identity registry in memory
+
+    def occurrence_approvable(self, skill):
+        return False  # no synthetic registry or activation in memory: rubrics stay closed
 
     def rows(self, tenant, kind):
         return [s for s in self.skills.values() if s.tenant_id == tenant and s.kind == kind]
@@ -119,12 +143,15 @@ class _MemoryDefinitionStore:
     def get(self, tenant_id, skill_id):
         return self.skills.get((tenant_id, skill_id))
 
+    def approval_time(self, tenant_id, definition_id):
+        return self.approval_times.get((tenant_id, definition_id))
+
     def replay(self, key, now):
-        self.replays = {
-            entry_key: value for entry_key, value in self.replays.items()
-            if value[2] > now
-        }
-        return self.replays.get(key)
+        receipt = self.replays.get(key)
+        if receipt is None:
+            return None
+        digest, resource_id, expires_at = receipt
+        return digest, resource_id, expires_at <= now
 
     def has_natural_key(self, key):
         return key in self.natural_keys
@@ -139,18 +166,22 @@ class _MemoryDefinitionStore:
         self.replays[replay_key] = (request_digest, skill.id, expires_at)
         return "saved"
 
-    def update(self, previous, updated, event, append_audit):
+    def update(self, previous, updated, event, append_audit, *, reason_note):
         current = self.get(previous.tenant_id, previous.id)
         if current is None or current.version != previous.version:
             return "conflict"
         if not append_audit(event):
             return "unavailable"
+        if event.justification_ref is not None:
+            self.justifications[(updated.tenant_id, event.justification_ref)] = reason_note
+        if updated.status == "approved":
+            self.approval_times[(updated.tenant_id, updated.id)] = event.occurred_at
         self.skills[(updated.tenant_id, updated.id)] = updated
         return "saved"
 
 
 class _DefinitionsHandler:
-    def __init__(self, *, access, scopes, clock, record_audit, replay_ttl, store=None):
+    def __init__(self, *, access, scopes, clock, record_audit, replay_ttl, store=None, reason_codes=()):
         if replay_ttl.total_seconds() <= 0:
             raise ValueError("Replay TTL must be positive")
         if not callable(clock) or not callable(record_audit):
@@ -161,7 +192,7 @@ class _DefinitionsHandler:
         self._record_audit = record_audit
         self._replay_ttl = replay_ttl
         self._lock = RLock()
-        self._store = store or _MemoryDefinitionStore()
+        self._store = store if store is not None else _MemoryDefinitionStore(reason_codes)
 
     def __call__(self, method, path, headers, body=None):
         request_id = str(uuid4())
@@ -173,58 +204,82 @@ class _DefinitionsHandler:
         if not match:
             return _problem("not_found", headers, request_id)
         kind, resource_id, subpath = match.groups()
-        if resource_id and not identifier(resource_id):
-            return _problem("not_found", headers, request_id)
+        collection = resource_id is None
+        if not collection:
+            resource_id = identifier(resource_id)
+            if resource_id is None:
+                return _problem("not_found", headers, request_id)
 
         write = method not in ("GET", "HEAD")
-        with self._access.session(headers, write=write) as (actor, auth_failure):
-            if auth_failure:
-                return _problem(auth_failure, headers, request_id)
-            try:
-                with self._lock, self._store.request(actor):
-                    if not resource_id and method == "GET" and body is None:
-                        return self._list(kind, query, actor, headers, request_id)
-                    if not resource_id:
-                        return self._handle_collection(
-                            method, query, headers, body, actor, request_id, kind,
-                        )
-                    return self._handle_item(
-                        method, resource_id, subpath, query, headers, body, actor, request_id, kind,
+        response = None
+        try:
+            with self._access.session(headers, write=write) as (actor, auth_failure):
+                if auth_failure == "csrf_rejected" and actor is not None:
+                    action = ("C" if collection or subpath == "new-version" else
+                              "A" if subpath in ("approve", "reject", "retire") else "U")
+                    response = self._deny(
+                        auth_failure, actor, self._clock(), action, headers, request_id,
+                          definition_kind=kind,
                     )
-            except _StoreForbidden:
-                return _problem("forbidden", headers, request_id)
-            except _StoreUnavailable:
-                return _problem("unavailable", headers, request_id)
+                elif auth_failure:
+                    return _problem(auth_failure, headers, request_id)
+                else:
+                    with self._lock, self._store.request(actor):
+                        if collection and method == "GET" and body is None:
+                            response = self._list(kind, query, actor, headers, request_id)
+                        elif collection:
+                            response = self._handle_collection(
+                                method, query, headers, body, actor, request_id, kind,
+                            )
+                        else:
+                            response = self._handle_item(
+                                method, resource_id, subpath, query, headers, body, actor, request_id, kind,
+                            )
+            return response
+        except _StoreForbidden:
+            return _problem("forbidden", headers, request_id)
+        except _DenialAuditUnavailable:
+            # A sink outage must not distinguish hidden resources from absent ones.
+            if response is not None and response[0] == 404:
+                return response
+            return _problem("unavailable", headers, request_id)
+        except _StoreUnavailable:
+            return _problem("unavailable", headers, request_id)
 
     def _append_audit(self, event):
         return self._record_audit(event) is not False
 
-    def _record_write(self, event, actor, skill, action):
+    def _record_write(self, event, actor, skill, action, *, review_operation="detail"):
         if not self._append_audit(event):
             return False
-        self._check_publication(actor, skill, action)
+        self._check_publication(actor, skill, action, review_operation=review_operation)
         return True
 
-    def _check_publication(self, actor, skill, action):
-        if self._access.publication_failure(
+    def _check_publication(self, actor, skill, action, *, after_approval=False, review_operation="detail"):
+        fault = self._access.publication_failure(
             actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=action, now=self._clock(),
-        ):
+            after_approval=after_approval, review_operation=review_operation,
+        )
+        if fault == "unavailable":
+            raise _StoreUnavailable
+        if fault:
             raise _StoreForbidden
 
     def _event(
         self, kind, actor, now, action, *, request_id, skill=None,
-        reason=None, previous=None, coi_result=None, definition_kind="skills",
+        reason=None, previous=None, coi_result=None, has_justification=False, definition_kind="skills",
     ):
+        event_id = str(uuid4())
         return AuditEvent(
-            event_id=str(uuid4()),
+            event_id=event_id,
             occurred_at=now,
             event_type=kind,
             tenant_id=actor.tenant_id,
             actor_id=actor.user_id,
             actor_role=actor.active_role.value,
-            resource_type=self._access.resource_type((skill or previous).kind) if skill or previous else self._access.resource_type(definition_kind),
-            resource_id=(skill or previous).id if skill or previous else None,
+            resource_type=self._access.resource_type((skill or previous).kind if skill or previous else definition_kind),
+            resource_id=skill.id if skill else None,
             action=action,
             outcome=(
                 AuditOutcome.DENIED if kind == "definition.write_denied"
@@ -236,6 +291,7 @@ class _DefinitionsHandler:
             before_reference=f"{previous.id}:{previous.version}" if previous else None,
             after_reference=f"{skill.id}:{skill.version}" if skill and action != "R" else None,
             coi_result=coi_result,
+            justification_ref=event_id if has_justification else None,
         )
 
     def _deny(self, code, actor, now, action, headers, request_id, *, skill=None, errors=(), definition_kind="skills"):
@@ -248,35 +304,81 @@ class _DefinitionsHandler:
             return _problem("unavailable", headers, request_id)
         return _problem(code, headers, request_id, errors=errors)
 
-    def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None):
-        """Internal import port. Never expose source content to the caller."""
+    def import_snapshot(self, headers, target_id, policy_id, as_of, *, destination=None,
+                        import_fields=False, definition_bundle=False, instrument_id=None):
+        """Resolve approved versions and optionally project typed T-08 fields internally."""
         headers = self._access.normalize_headers(headers)
-        if headers is None or not identifier(target_id) or not identifier(policy_id):
+        raw_request = target_id is None and identifier(instrument_id)
+        normalized_request = identifier(target_id) and instrument_id is None
+        if headers is None or not (raw_request or normalized_request) or not identifier(policy_id):
             raise Rejected("malformed_request")
-        with self._access.session(headers, write=False) as (actor, failure):
-            if failure:
-                raise Rejected(failure)
-            with self._lock, self._store.request(actor):
-                def read(key):
-                    row = self._store.get(actor.tenant_id, key)
-                    if row is None or (actor.tenant_id, *row.scope) not in self._scopes:
-                        raise Rejected("not_found")
-                    fault = self._access.fault(
-                        actor, kind=row.kind, scope=row.scope, definition_id=row.id,
-                        state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
-                    )
-                    if fault:
-                        raise Rejected("unavailable" if fault == "unavailable" else "not_found")
-                    return row
+        try:
+            with self._access.session(headers, write=False) as (actor, failure):
+                if failure:
+                    raise Rejected(failure)
+                with self._lock, self._store.request(actor):
+                    def read(key):
+                        row = self._store.get(actor.tenant_id, key)
+                        if row is None:
+                            raise Rejected("not_found")
+                        row_scope = (actor.tenant_id, *row.scope)
+                        effective = row_scope if destination is None else destination
+                        inherited = (len(effective) == 4 and effective[:3] == row_scope[:3]
+                                     and row.scope[2] is None and effective[3] is not None)
+                        if (row_scope not in self._scopes or effective not in self._scopes
+                                or (effective != row_scope and not inherited)):
+                            raise Rejected("not_found")
+                        fault = self._access.fault(
+                            actor, kind=row.kind, scope=effective[1:], definition_id=row.id,
+                            state=row.status, drafter=row.drafted_by, action="R", now=self._clock(),
+                            review_operation="snapshot",
+                        )
+                        if fault:
+                            raise Rejected("unavailable" if fault == "unavailable" else "not_found")
+                        return row
 
-                try:
-                    versions = snapshot(target_id, policy_id, as_of, read)
-                    if destination is not None and destination != (actor.tenant_id, *read(target_id).scope):
-                        raise PermissionError
-                    return versions
-                except Rejected as error:
-                    rejection = error
-            raise rejection
+                    try:
+                        versions = (raw_snapshot(instrument_id, policy_id, as_of, read) if raw_request
+                                    else snapshot(target_id, policy_id, as_of, read))
+                        if definition_bundle:
+                            if destination is None:
+                                raise Rejected("not_found")
+                            rows = {kind: read(ref["id"]) for kind, ref in versions.items()}
+                            policy_time = self._store.approval_time(actor.tenant_id, policy_id)
+                            if policy_time is None:
+                                raise Rejected("unavailable")
+                            instrument = rows["instruments"]
+                            return {"scope": destination, "versions": versions,
+                                    "content": {kind: row.content for kind, row in rows.items()},
+                                    "instrument": (instrument.code, instrument.def_version),
+                                    "policy_approved_at": policy_time,
+                                    "definition_scope": (actor.tenant_id, *rows["instruments" if raw_request else "targets"].scope),
+                                    **({"measurement_mode": "raw_units"} if raw_request else {})}
+                        if not import_fields:
+                            return versions
+                        if destination is None:
+                            raise Rejected("not_found")
+                        instrument = read(versions["instruments"]["id"])
+                        content = loads(instrument.content)
+                        if raw_request:
+                            return versions, {
+                                "instrument": [instrument.code, instrument.def_version],
+                                "items": [item["item_version_id"] for item in content["items"]],
+                                "bounds": None, "raw_unit": content["raw_unit"],
+                                "measurement_mode": "raw_units",
+                            }
+                        return versions, {
+                            "instrument": [instrument.code, instrument.def_version],
+                            "items": [item["item_version_id"] for item in content["items"]],
+                            "bounds": [content["scale_l"], content["scale_u"]],
+                        }
+                    except Rejected as error:
+                        rejection = error
+                raise rejection
+        except _StoreUnavailable:
+            raise Rejected("unavailable") from None
+        except _StoreForbidden:
+            raise Rejected("not_found") from None
 
     def _list(self, kind, query, actor, headers, request_id, source=None):
         try:
@@ -322,7 +424,7 @@ class _DefinitionsHandler:
                 continue
             fault = self._access.fault(
                 actor, kind=kind, scope=row.scope, definition_id=row.id, state=row.status,
-                drafter=row.drafted_by, action="R", now=self._clock(),
+                drafter=row.drafted_by, action="R", now=self._clock(), review_operation="list",
             )
             if fault == "unavailable":
                 return _problem(fault, headers, request_id)
@@ -385,7 +487,7 @@ class _DefinitionsHandler:
             return _problem(create_fault, headers, request_id)
 
         request_digest = sha256(canonical({
-            "kind": kind, "source": source.id if source else None,
+            **({"kind": kind, "source": source.id if source else None} if kind != "skills" or source else {}),
             "code": validated["code"],
             "namespace": validated["namespace"],
             "def_version": validated["def_version"],
@@ -402,15 +504,24 @@ class _DefinitionsHandler:
             now = self._clock()
             existing_replay = self._store.replay(replay_key, now)
             if existing_replay is not None:
-                stored_digest, stored_id, _ = existing_replay
+                stored_digest, stored_id, expired = existing_replay
                 if stored_digest != request_digest:
                     return self._deny("idempotency_key_reused", actor, now, "C", headers, request_id, definition_kind=kind)
+                if expired:
+                    return self._deny("state_conflict", actor, now, "C", headers, request_id,
+                                      definition_kind=kind)
                 skill = self._store.get(actor.tenant_id, stored_id)
-                if skill is None:
+                if (skill is None or skill.kind != kind or skill.scope != scope
+                        or skill.drafted_by != actor.user_id
+                        or skill.supersedes_id != (source.id if source else None)):
                     return _problem("unavailable", headers, request_id)
+                # The matched receipt authenticates the submitted draft content.
+                skill = replace(skill, content=validated["content"], version=1, status="draft",
+                                approved_by=None, content_sha256=None)
+                replay_action = "C" if kind == "instruments" else "R"
                 pub_fault = self._access.publication_failure(
                     actor, kind=kind, scope=scope, definition_id=skill.id, state="draft",
-                    drafter=skill.drafted_by, action="C", now=now,
+                    drafter=skill.drafted_by, action=replay_action, now=now,
                 )
                 if pub_fault:
                     return _problem(pub_fault, headers, request_id)
@@ -419,11 +530,7 @@ class _DefinitionsHandler:
                 )
                 if not self._append_audit(event):
                     return _problem("unavailable", headers, request_id)
-                self._check_publication(actor, replace(skill, status="draft"), "C")
-                if kind == "instruments":
-                    # C permits the original draft response only, never a later reviewer's data.
-                    skill = replace(skill, version=1, status="draft", approved_by=None,
-                                    content_sha256=None, content=validated["content"])
+                self._check_publication(actor, skill, replay_action)
                 return _json(201, skill.projection(request_id), etag=skill.etag, replay=True)
 
             if self._store.has_natural_key(natural_key):
@@ -490,13 +597,20 @@ class _DefinitionsHandler:
             return self._handle_collection(method, query, headers, successor, actor, request_id, kind, skill)
 
         now = self._clock()
+        decision = method == "POST" and subpath in ("approve", "reject", "retire")
+        # Skill D-06 preserves the D-03 visibility check under its shared legacy grant.
+        decision_visibility = decision and (
+            kind in ("instruments", "attempt-policies", "assessment-occurrences")
+            or (skill.scope[2] is not None and (kind != "skills" or subpath != "approve"))
+        )
+        visibility_operation = subpath if decision_visibility or not decision else "detail"
         visibility = self._access.fault(
             actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
             drafter=skill.drafted_by, action=(
-                "A" if kind in ("instruments", "attempt-policies") and subpath in ("approve", "reject", "retire")
+                "A" if decision_visibility
                 else "U" if kind == "instruments" and (subpath == "submit" or method == "PATCH")
                 else "R"
-            ), now=now,
+            ), now=now, review_operation=visibility_operation or "detail",
         )
         if visibility:
             if visibility in ("reauth_required", "separation_of_duties", "definition_immutable",
@@ -546,7 +660,7 @@ class _DefinitionsHandler:
             now = self._clock()
             fault = self._access.fault(
                 actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=now,
+                drafter=skill.drafted_by, action=action, now=now, review_operation=subpath,
             )
             if action == "U" and fault in ("definition_immutable", "state_conflict"):
                 # Authorize role/scope/drafter before exposing precondition or state errors.
@@ -569,7 +683,7 @@ class _DefinitionsHandler:
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
-                    reason_code = validate_decision_payload(body)
+                    reason_code, reason_note = validate_decision_payload(body)
                 except Rejected as error:
                     return self._deny(
                         error.code, actor, now, action, headers, request_id,
@@ -592,7 +706,7 @@ class _DefinitionsHandler:
                     code = "definition_immutable" if skill.status in ("approved", "retired") else "state_conflict"
                     return self._deny(code, actor, now, action, headers, request_id, skill=skill)
                 try:
-                    reason_code = validate_decision_payload(body)
+                    reason_code, reason_note = validate_decision_payload(body)
                 except Rejected as error:
                     return self._deny(
                         error.code, actor, now, action, headers, request_id,
@@ -612,9 +726,21 @@ class _DefinitionsHandler:
                         skill=skill, errors=error.errors,
                     )
                 reason_code = None
+                reason_note = None
                 updated = replace(skill, version=skill.version + 1, content=new_content)
                 event_type = "definition.draft_updated"
 
+            pub_fault = self._access.publication_failure(
+                actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
+                drafter=skill.drafted_by, action=action, now=self._clock(), review_operation=subpath,
+            )
+            if pub_fault:
+                return _problem(pub_fault, headers, request_id)
+            if reason_code is not None and not self._store.reason_allowed(updated.status, reason_code, kind=skill.kind):
+                return self._deny(
+                    "validation_failed", actor, now, action, headers, request_id, skill=skill,
+                    errors=[{"pointer": "/reason/code", "code": "invalid_value"}],
+                )
             if subpath in ("submit", "approve"):
                 try:
                     check_links(skill, self._store.get)
@@ -623,39 +749,39 @@ class _DefinitionsHandler:
                 except Rejected as error:
                     return self._deny(error.code, actor, now, action, headers, request_id,
                                       skill=skill, errors=error.errors)
-                if (subpath == "approve" and skill.kind == "targets"
-                        and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind))):
+                if subpath == "approve" and (
+                        (skill.kind in ("targets", "rubrics")
+                         and overlaps(skill, self._store.rows(actor.tenant_id, skill.kind)))
+                        or (skill.kind == "rubrics" and not self._store.rubric_approvable(skill))
+                        or (skill.kind == "assessment-occurrences"
+                            and not self._store.occurrence_approvable(skill))):
                     return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
-
-            pub_fault = self._access.publication_failure(
-                actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=self._clock(),
-            )
-            if pub_fault:
-                return _problem(pub_fault, headers, request_id)
+                if (subpath == "approve" and skill.kind == "rubrics"
+                        and not self._store.rubric_approver_independent(skill, actor.user_id)):
+                    return self._deny("separation_of_duties", actor, now, action, headers, request_id, skill=skill)
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,
                 skill=updated, reason=reason_code, previous=skill,
+                has_justification=reason_note is not None,
             )
             post_fault = self._access.publication_failure(
                 actor, kind=skill.kind, scope=skill.scope, definition_id=skill.id, state=skill.status,
-                drafter=skill.drafted_by, action=action, now=self._clock(),
+                drafter=skill.drafted_by, action=action, now=self._clock(), review_operation=subpath,
             )
             if post_fault:
                 return self._deny(post_fault, actor, self._clock(), action, headers, request_id, skill=skill)
             result = self._store.update(
                 skill, updated, event,
-                lambda item: self._record_write(item, actor, skill, action),
+                lambda item: self._record_write(item, actor, skill, action, review_operation=subpath),
+                reason_note=reason_note,
             )
             if result == "unavailable":
                 return _problem("unavailable", headers, request_id)
-            if result == "overlap":
-                return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
             if result != "saved":
                 return self._deny(
                     "precondition_failed", actor, now, action, headers, request_id, skill=skill,
                 )
-            self._check_publication(actor, skill, action)
+            self._check_publication(actor, skill, action, after_approval=action == "A", review_operation=subpath)
             return _json(200, updated.projection(request_id), etag=updated.etag)
 
 
@@ -668,8 +794,9 @@ def create_definitions_handler(
     record_audit,
     replay_ttl=timedelta(minutes=5),
     store=None,
+    reason_codes=(),
 ):
-    """Compose the scoped L2 M04 definition handler (API-D-01 through D-10)."""
+    """Compose the scoped L2 M04 skill definition handler (API-D-02 through D-06)."""
     access = create_skill_definition_access(
         sessions=sessions, assignments=assignments, record_event=record_audit,
     )
@@ -680,4 +807,5 @@ def create_definitions_handler(
         record_audit=record_audit,
         replay_ttl=replay_ttl,
         store=store,
+        reason_codes=reason_codes,
     )

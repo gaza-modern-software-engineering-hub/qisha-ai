@@ -1,35 +1,17 @@
-# S2-BL-006 quality report
-Rule catalog and deterministic drafts (M08, API-D-02/D-06 rules
-kind, API-C-01..04): versioned rules, independent approval with
-approver != drafter, immutable approved snapshot with
-content_sha256, closed metric schema (no demographic fields),
-causal/certification/predictive wording refused. Generation from a
-current run only; unapproved rules never execute; deterministic
-draft id and draft_sha256 for identical inputs; coded abstentions
-for insufficient coverage, unavailable or incomplete evidence and
-no match. Drafts carry evidence links, denominator, coverage,
-instrument and rule versions, period, limitations and claim type.
-Feedback evidence links a theme aggregate only under an affirmative
-M11 history-aware proof (C-SUP-09), otherwise it is refused and
-no_feedback_evidence can be recorded; response/label identifiers
-never enter the visible projection. Per W04-03 P10, rule drafting,
-approval, generation and evidence linking commit atomically with
-their M12 events; audit failure rolls back with 503 and a failed
-mutation leaves no success event. Disposable PostgreSQL 18.7
-execution PASS (tests/test_s2_bl_006_postgres.py, 2/2 as non-owner
-qisha_app: RLS isolation, SoD check, approved-rule immutability,
-deterministic draft uniqueness, audit-failure rollback; cluster
-cleaned). Canonical M01/M02 composition binding and the M11 proof
-provider remain deployment gates; institutional rule content is
-deferred per OD-20 and no institutional rules are assumed.
-Generation references a server-loaded current run by id only
-(caller-supplied metrics are refused); API-C-04 ME C:S vs R16
-READ-only is a documented conflict, handled by requiring R16 READ
-plus the ME actor without inventing a policy cell.
-The production binder's run_loader must supply a disclosure-cleared
-run at the same privacy level (FR-046/C-SUP-09); draft evidence
-values inherit that clearance. API-C-02 assigned_to filtering
-arrives with reviewer assignment in BL-008.
-Direct app-role writes remain binder-trust defense-in-depth items
-(content_sha256 recomputation and M11 proof presence are enforced
-by the service/binder path, not recomputed in SQL).
+# S2-BL-006 recommendation foundation
+
+This change integrates Card 26 on current main. Migration 018 follows the accepted sequence through PR37.
+
+## Reference behavior
+
+The standalone synthetic reference validates closed metric conditions and checks restricted wording at drafting, approval, and generation. Approval requires an independent actor and the step-up condition in the authorization callback. Generation checks the loaded run's tenant, program, cohort, current status, L2 classification, and M06 manifest identity. It uses the latest approved version for each rule code, verifies its snapshot hash, and records descriptive evidence or a coded abstention. Scoped reads and replay checks use the same lock as mutation and receipt publication. An audit failure in the reference removes the draft and receipt.
+
+The Product Owner decision `PR38-PO-functional-approval` authorizes scoped MEOfficer CREATE through API-C-04 only. The private controlled overlay aligns the R16 matrix, API-C-04, OpenAPI, and AC-018. Formal successor publication remains pending. R16 READ is preserved.
+
+The durable evidence command checks the current M01/M02 actor, CSRF proof, and exact M03 assignment inside its transaction. The command loads the recommendation and approved M07 taxonomy from storage, then requires an affirmative M11 attestation for the exact manual release and current history. PR37's withheld response supplies no proof. A proven link, or an explicit `no_feedback_evidence` marker, is stored separately from the immutable draft. The command requires a numeric If-Match and principal-scoped Idempotency-Key, then commits the link, receipt and M12 event together. OD-20 institutional content remains deferred and AC-247 keeps NLP off.
+
+## Activation and acceptance
+
+- Production routing still requires an approved tenant-bound transaction provider, authoritative history-aware M11 proof and a recommendation read projection using the same evidence version. Full-generation composition still needs canonical session and approval authority, disclosure-cleared M06 provenance, and durable generation/replay with canonical M12. Migration 018 keeps direct application-role access closed.
+- The standalone transport uses reference envelopes. Seal-compatible request and response shapes, including the generation JobRef, remain activation work. Reviewer assignment filtering depends on BL-008.
+- Card 26's AC-013/014/015/018 and applicable S2 checkpoints remain subject to their official acceptance gates, including independent human review by two qualified reviewers, one the module owner.

@@ -11,6 +11,14 @@ from datetime import datetime
 from typing import Optional, Protocol, Sequence
 
 
+class ImportRequestRejected(PermissionError):
+    """M01 rejected authentication or verification of an unsafe import request."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 class RosterAuthorityUnavailable(Exception):
     """Roster preflight could not verify current authority."""
 
@@ -58,6 +66,12 @@ def create_skill_definition_access(*, sessions, assignments, record_event):
     )
 
 
+def create_canonical_skill_definition_access(**bindings):
+    from .skill_definition_access import CanonicalSkillDefinitionAccess
+
+    return CanonicalSkillDefinitionAccess(**bindings)
+
+
 def postgres_current_session(sql, proof):
     """Resolve the actor for an existing PostgreSQL transaction."""
     from .postgres_authority import current_session
@@ -93,6 +107,12 @@ def create_postgres_teach_results_handler(**bindings):
     return PostgresTeachResultsHandler(**bindings)
 
 
+def bind_postgres_import_request(db, env, session_policy):
+    from .import_access import bind_postgres_import_request as bind
+
+    return bind(db, env, session_policy)
+
+
 def import_access(headers, sessions, assignments, clock, record_event,
                   resolve_principal, resolve_review):
     """Construct the M01/M02 R10 policy adapter for S1-BL-025 imports."""
@@ -106,3 +126,77 @@ def create_canonical_roster_access(**bindings):
     from .roster_canonical_adapter import CanonicalRosterAccess
 
     return CanonicalRosterAccess(**bindings)
+
+
+def create_postgres_feedback_authority(**bindings):
+    from .recommendation_access import create_postgres_feedback_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_coordination_authority(**bindings):
+    from .recommendation_access import create_postgres_coordination_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_audit_authority(*, staff_reader, record_event):
+    """Compose R24 audit authorization with current M03 facts and durable audit."""
+    from .audit_access import PostgresAuditAuthority
+
+    return PostgresAuditAuthority(staff_reader, record_event)
+
+
+def read_postgres_aggregate_inputs(sql, session_proof, requests):
+    """Read only canonically authorized R13 input evidence."""
+    from .aggregation_access import read_aggregate_inputs
+    return read_aggregate_inputs(sql, session_proof, requests)
+
+
+def resolve_postgres_aggregate_sources(sql, proof, csrf, components):
+    from .aggregation_access import resolve_aggregate_sources
+    return resolve_aggregate_sources(sql, proof, csrf, components)
+
+
+def commit_postgres_aggregate(sql, proof, csrf, key, request, requests):
+    from .aggregation_access import commit_aggregate
+    return commit_aggregate(sql, proof, csrf, key, request, requests)
+
+
+def postgres_staff_person(sql, *, tenant_id, account_id):
+    """Read the opaque institutional identity through M01."""
+    from .review_access import postgres_staff_person as resolve_staff_person
+
+    return resolve_staff_person(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def postgres_staff_party(sql, *, tenant_id, account_id):
+    """Read the last verified institutional identity of a non-acting party through M01."""
+    from .review_access import postgres_staff_party as resolve_staff_party
+
+    return resolve_staff_party(sql, tenant_id=tenant_id, account_id=account_id)
+
+
+def run_audited_command(connect, credentials, command, **options):
+    """Run a command that commits one denial in place of its writes when refused."""
+    from .refusal import run_audited
+
+    return run_audited(connect, credentials, command, **options)
+
+
+def create_postgres_followup_authority(**bindings):
+    from .followup_access import create_postgres_followup_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_review_authority(**bindings):
+    from .review_access import create_postgres_review_authority as create
+
+    return create(**bindings)
+
+
+def create_postgres_loop_authority(**bindings):
+    from .loop_access import create_postgres_loop_authority as create
+
+    return create(**bindings)

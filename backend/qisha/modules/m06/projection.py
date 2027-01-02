@@ -1,46 +1,23 @@
-"""S1-BL-005 safe aggregate results projection (REC5-M01/REC6-M01).
+"""Internal S1-BL-005 aggregate candidates for REC5-M01 and REC6-M01.
 
-E/K/V/A appear exclusively in ``denominators`` as CountCells. A count
-below the disclosure floor (5) is ``{"state": "withheld"}`` only, and
-every metric whose semantic denominator is withheld is withheld too —
-no value, reason, or alternate count may reconstruct it.
-``missing_or_insufficient`` (E-V) releases only when both E and V
-release and the difference itself meets the floor. Unavailable
-metrics carry a typed state, never 0. Exact values are
-server-computed; display is server-rounded sign-aware half-up to two
-decimals; AR/EN share identical numbers and units, labels differ.
-
-REC6-M01: a functional status whose meaning encodes a withheld cell
-(``RAW_UNITS_ONLY``/``NO_APPROVED_TARGET`` force V=A=0, ``*_ZERO``
-force their cell to 0) cannot be safely released, and neither can
-the related metric pattern (a released raw improvement signals the
-raw-only context). Without an affirmative M11 disclosure proof the
-containing aggregate projection is therefore held in full — every
-denominator and metric slot is ``{"state": "withheld"}`` — rather
-than emitting a different status or a partial release from which
-V/A could be reconstructed. Definitional zeros get no exemption.
-This is the aggregate surface only: internal engine values are never
-mutated, and the separately authorized own-access context is a
-different surface that this projection does not govern.
+Publication requires canonical authorization and affirmative M11 proof
+over the joint release and relevant history.
 """
 from fractions import Fraction
 
+from .engine import _hidden_count_cells
+
 FLOOR = 5
+COUNT_KEYS = ("E", "K", "V", "A")
 CATALOGUE = {  # metric -> (unit, numerator cell, denominator cell)
     "improvement_pp": ("pp", None, "K"),
     "improvement_raw": ("raw", None, "K"),
-    "pair_coverage_pct": ("%", "K", "E"),
-    "evidence_coverage_pct": ("%", "V", "E"),
-    "attainment_pct": ("%", "A", "V"),
-    "mean_post_pct": ("%", None, "V"),
+    "pair_coverage_pct": ("pct", "K", "E"),
+    "evidence_coverage_pct": ("pct", "V", "E"),
+    "attainment_pct": ("pct", "A", "V"),
+    "mean_post_pct": ("pct", None, "V"),
     "mean_gap_pp": ("pp", None, "V"),
 }
-# Every cell each status forces to exactly zero (REC6-M01).
-STATUS_CELLS = {"E_ZERO": ("E", "K", "V", "A"), "K_ZERO": ("K",),
-                "V_ZERO": ("V", "A"), "A_ZERO": ("A",),
-                "NO_APPROVED_TARGET": ("V", "A"),
-                "RAW_UNITS_ONLY": ("V", "A")}
-KNOWN_STATUSES = frozenset(STATUS_CELLS) | {"OK"}
 LABELS = {
     "en": {"improvement_pp": "Mean paired change",
            "attainment_pct": "Attainment",
@@ -66,69 +43,54 @@ def _held(language):
     metrics["missing_or_insufficient"] = {"state": "withheld"}
     return {"status": "withheld",
             "denominators": {key: {"state": "withheld"}
-                             for key in ("E", "K", "V", "A")},
+                             for key in COUNT_KEYS},
             "metrics": metrics,
             "labels": LABELS.get(language, LABELS["en"])}
 
 
 def project_metrics(result, *, language="en", floor=FLOOR):
-    if floor < 5:
+    if type(floor) is not int or floor < FLOOR:
         raise ValueError("floor_below_5_refused")
-    denominators = {}
-    released = {}
-    for key in ("E", "K", "V", "A"):
-        n = result.get(key)
-        if isinstance(n, int) and not isinstance(n, bool) \
-                and n >= floor:
-            denominators[key] = {"n": n, "state": "available"}
-            released[key] = True
-        else:
-            denominators[key] = {"state": "withheld"}
-            released[key] = False
-    status = result.get("status")
-    implicated = STATUS_CELLS.get(status, ()) \
-        if isinstance(status, str) else ()
-    # Hold the containing projection when the required context status
-    # cannot be safely released (it encodes any withheld cell as
-    # exactly zero), when the status is unknown, or when a related
-    # metric pattern signals the raw-only/no-target context
-    # (definitional V=A=0) while V or A is withheld: a released raw
-    # improvement, an unavailable pp improvement despite released K,
-    # unavailable evidence coverage despite released E and V, or an
-    # unavailable mean post/gap despite released V (each is None in
-    # the engine only when a definitional zero follows).
-    va_withheld = not released["V"] or not released["A"]
-    if not isinstance(status, str) or status not in KNOWN_STATUSES \
-            or any(not released[cell] for cell in implicated) \
-            or (result.get("improvement_raw") is not None
-                and va_withheld) \
-            or (result.get("improvement_pp") is None
-                and released["K"] and va_withheld) \
-            or (result.get("evidence_coverage_pct") is None
-                and released["E"] and released["V"]
-                and not released["A"]) \
-            or ((result.get("mean_post_pct") is None
-                 or result.get("mean_gap_pp") is None)
-                and released["V"] and not released["A"]):
+    counts = {key: result.get(key) for key in COUNT_KEYS}
+    if any(type(n) is not int or n < 0 for n in counts.values()):
         return _held(language)
+    E, K, V, A = (counts[key] for key in COUNT_KEYS)
+    if K > E or not A <= V <= E or result.get("status") != "OK":
+        return _held(language)
+
+    hidden = _hidden_count_cells(counts, floor)
+    released = set(COUNT_KEYS) - hidden
+    va_withheld = bool({"V", "A"} & hidden)
+    # Exact means and gaps can imply a hidden A. Raw-only metrics can
+    # also encode hidden V and A even when the supplied status says OK.
+    if ("V" in released and "A" in hidden
+            or va_withheld and result.get("improvement_raw") is not None
+            or va_withheld and "K" in released
+            and result.get("improvement_pp") is None):
+        return _held(language)
+
+    denominators = {
+        key: {"n": counts[key], "state": "available"} if key in released
+        else {"state": "withheld"}
+        for key in COUNT_KEYS
+    }
     metrics = {}
     for key, (unit, numerator, denominator) in CATALOGUE.items():
         value = result.get(key)
-        if not released[denominator] or (
-                numerator and not released[numerator]):
+        if denominator in hidden or numerator in hidden:
             metrics[key] = {"state": "withheld"}
         elif value is None:
             metrics[key] = {"state": "unavailable", "unit": unit}
         else:
-            metrics[key] = {"exact": str(value), "unit": unit,
-                            "display": _display(Fraction(value)),
+            exact = Fraction(value)
+            metrics[key] = {"exact": str(exact), "unit": unit,
+                            "display": _display(exact),
                             "state": "available"}
-    if released["E"] and released["V"] and \
-            result["E"] - result["V"] >= floor:
+    if {"E", "V"} <= released:
         metrics["missing_or_insufficient"] = {
-            "n": result["E"] - result["V"], "state": "available"}
+            "n": E - V, "state": "available"}
     else:
         metrics["missing_or_insufficient"] = {"state": "withheld"}
-    return {"status": status,
+    return {"status": "OK",
             "denominators": denominators, "metrics": metrics,
             "labels": LABELS.get(language, LABELS["en"])}

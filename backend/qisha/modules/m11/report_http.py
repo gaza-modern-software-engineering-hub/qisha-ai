@@ -1,138 +1,134 @@
-"""API-RP-01/02/03 and API-M-07 HTTP surface (no export in S2)."""
-
+"""API-RP-01/02/03 on the current session. Exports (API-RP-04/05) are in export_http."""
 import json
 import re
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs
+from uuid import UUID
 
-from .report import ReportError, ReportService
+from qisha.modules.m02.ports import postgres_request_context
+from .report_postgres import ReportService
+from .results_http import _Refused, problem_app
 
-
-_MESSAGES = {
-    "unauthenticated": ("Unauthenticated", "غير مصادق"),
-    "forbidden": ("Forbidden", "ممنوع"),
-    "not_found": ("Not found", "غير موجود"),
-    "conflict": ("Conflict", "تعارض"),
-    "validation_failed": ("Validation failed", "فشل التحقق"),
-    "unavailable": ("Service unavailable", "الخدمة غير متاحة"),
-    "method_not_allowed": ("Method not allowed", "الطريقة غير مسموحة"),
-}
-_STATUSES = {
-    401: "401 Unauthorized", 403: "403 Forbidden",
-    404: "404 Not Found", 409: "409 Conflict",
-    422: "422 Unprocessable Entity",
-    503: "503 Service Unavailable",
-}
+_ROOT = "/api/v1/reports"
+_PATH = re.compile(re.escape(_ROOT) + r"(?:/([^/]+))?\Z")
+_SCOPE = {"program_id", "cohort_id", "group_id"}
+_MAX_BODY = 16 * 1024
+_REFUSALS = {"unauthenticated": 401, "forbidden": 403, "csrf_rejected": 403,
+             "not_found": 404, "idempotency_key_reused": 409}
 
 
-def create_report_app(source, *, resolve_principal, permit, proof_key,
-                      disclosure_proof, commit_report,
-                      commit_reproduction, check_unsafe):
-    service = ReportService(
-        source, permit=permit, proof_key=proof_key,
-        disclosure_proof=disclosure_proof,
-        commit_report=commit_report,
-        commit_reproduction=commit_reproduction)
+def _invalid():
+    return _Refused(422, "validation_failed")
 
-    def respond(sr, status, payload, language):
-        sr(status, [("content-type", "application/json"),
-                    ("cache-control", "no-store"),
-                    ("content-language", language),
-                    ("vary", "Accept-Language")])
-        return [json.dumps(payload, ensure_ascii=False).encode()]
 
-    def error(sr, status, code, language):
-        en, ar = _MESSAGES[code]
-        return respond(sr, _STATUSES[status], {"error": {
-            "code": code,
-            "message": ar if language == "ar" else en}}, language)
+def _uuid(value):
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise _invalid() from None
 
-    def app(environ, sr):
-        if not isinstance(environ, dict):
-            environ = {}
-        query = parse_qs(environ.get("QUERY_STRING", ""),
-                         keep_blank_values=True) \
-            if isinstance(environ.get("QUERY_STRING", ""), str) else {}
-        language_values = query.get("language", ["en"])
-        language = language_values[0] \
-            if len(language_values) == 1 \
-            and language_values[0] in {"ar", "en"} else None
-        if language is None or set(query) - {
-                "language", "limit", "cursor"}:
-            return error(sr, 422, "validation_failed", "en")
-        method = environ.get("REQUEST_METHOD")
-        path = environ.get("PATH_INFO", "")
-        try:
-            principal = resolve_principal(environ)
-        except Exception:
-            principal = None
-        try:
-            if path == "/api/v1/reports" and method == "POST":
-                if not callable(check_unsafe) \
-                        or check_unsafe(environ, principal) is not True:
-                    return error(sr, 403, "forbidden", language)
-                length = environ.get("CONTENT_LENGTH") or "0"
-                try:
-                    size = int(length)
-                except (TypeError, ValueError):
-                    size = -1
-                if size < 0 or size > 65536:
-                    return error(sr, 422, "validation_failed", language)
-                raw = environ["wsgi.input"].read(size)
-                try:
-                    body = json.loads(raw.decode())
-                except Exception:
-                    return error(sr, 422, "validation_failed", language)
-                if isinstance(body, dict):
-                    body.setdefault("language", language)
-                result = service.create(
-                    principal, body,
-                    idempotency_key=environ.get(
-                        "HTTP_IDEMPOTENCY_KEY"))
-                return respond(sr, "201 Created", result, language)
-            if path == "/api/v1/reports" and method == "GET":
-                limit_values = query.get("limit", ["50"])
-                cursor_values = query.get("cursor", [None])
-                if len(limit_values) != 1 or len(cursor_values) != 1:
-                    return error(sr, 422, "validation_failed", language)
-                try:
-                    limit = int(limit_values[0])
-                except (TypeError, ValueError):
-                    return error(sr, 422, "validation_failed", language)
-                return respond(
-                    sr, "200 OK",
-                    service.list_reports(
-                        principal, limit=limit,
-                        cursor=cursor_values[0]),
-                    language)
-            match = re.fullmatch(r"/api/v1/reports/([^/]+)", path)
-            if match and method == "GET":
-                report_id = unquote(match.group(1))
-                if "/" in report_id or "\\" in report_id:
-                    return error(sr, 404, "not_found", language)
-                return respond(
-                    sr, "200 OK",
-                    service.get_report(principal, report_id), language)
-            match = re.fullmatch(
-                r"/api/v1/calculation-runs/([^/]+)/reproduce", path)
-            if match and method == "POST":
-                if not callable(check_unsafe) \
-                        or check_unsafe(environ, principal) is not True:
-                    return error(sr, 403, "forbidden", language)
-                run_id = unquote(match.group(1))
-                result = service.reproduce(
-                    principal, run_id,
-                    idempotency_key=environ.get(
-                        "HTTP_IDEMPOTENCY_KEY"))
-                return respond(sr, "202 Accepted", result, language)
-            if path.startswith("/api/v1/reports") \
-                    or path.endswith("/reproduce"):
-                return error(sr, 422, "validation_failed", language) \
-                    if method not in {"GET", "POST"} else error(
-                        sr, 404, "not_found", language)
-            return error(sr, 404, "not_found", language)
-        except ReportError as exc:
-            return error(sr, exc.status, exc.code, language)
-        except Exception:
-            return error(sr, 503, "unavailable", language)
 
-    return app
+def _object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate_field")
+    return value
+
+
+def _body(environ):
+    if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise _Refused(415, "unsupported_media_type")
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        if length > _MAX_BODY:
+            raise _Refused(413, "payload_too_large")
+        raw = environ["wsgi.input"].read(length) if length > 0 else b""
+        if not raw or len(raw) != length:
+            raise ValueError
+        return json.loads(raw, object_pairs_hook=_object)
+    except (ValueError, RecursionError):
+        raise _Refused(400, "malformed_request") from None
+
+
+def _requested_scope(body):
+    """The exact scope a refused body names, if it names one."""
+    try:
+        scope = body["scope"]
+        return {key: str(UUID(scope[key])) for key in _SCOPE}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _create_request(body):
+    """The caller chooses a report and a scope, never a number, a proof or a run.
+
+    Refused until their evidence can be proved: scopes or breakdowns that join several groups.
+    """
+    loop = type(body) is dict and body.get("report_type") == "decision_loop"
+    if (type(body) is not dict or set(body) - ({"recommendation_id"} if loop else set()) != {"report_type", "scope"}
+            or not loop and body["report_type"] != "cohort_summary"
+            or type(body["scope"]) is not dict or set(body["scope"]) != _SCOPE):
+        raise _invalid()
+    return {**body, "scope": {key: _uuid(value) for key, value in body["scope"].items()},
+            **({"recommendation_id": _uuid(body["recommendation_id"])} if "recommendation_id" in body else {})}
+
+
+def _page(environ):
+    query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+    if not set(query) <= {"limit", "cursor"} or any(len(value) != 1 for value in query.values()):
+        raise _invalid()
+    try:
+        limit = int(query.get("limit", ["50"])[0])
+    except ValueError:
+        raise _invalid() from None
+    if not 1 <= limit <= 200:
+        raise _invalid()
+    return limit, _uuid(query["cursor"][0]) if "cursor" in query else None
+
+
+def create_reports_app(*, open_application, session_policy, authorize_traces=None):
+    service = ReportService(open_application=open_application, authorize_traces=authorize_traces)
+
+    def authorize(proof, csrf, scope=None):
+        refusal = service.authorize(proof, csrf, scope)
+        if refusal:
+            raise _Refused(_REFUSALS[refusal], refusal)
+
+    def dispatch(environ):
+        match = _PATH.match(environ.get("PATH_INFO", ""))
+        if not match:
+            raise _Refused(404, "not_found")
+        report_id, method = match.group(1), environ.get("REQUEST_METHOD")
+        if method not in (("GET",) if report_id else ("GET", "POST")):
+            raise _Refused(405, "method_not_allowed")
+        headers = {key[5:].replace("_", "-").lower(): value
+                   for key, value in environ.items() if key.startswith("HTTP_")}
+        normalized, proof, csrf, _ = postgres_request_context(headers, session_policy)
+        if normalized is None or not proof:
+            raise _Refused(401, "unauthenticated")
+        if method == "POST":
+            # Session, CSRF and role come before the body; the scope comes before its schema.
+            authorize(proof, csrf)
+            body = _body(environ)
+            try:
+                request = _create_request(body)
+                key = _uuid(normalized.get("idempotency-key"))
+            except _Refused:
+                scope = _requested_scope(body)
+                if scope is not None:
+                    authorize(proof, csrf, scope)
+                raise
+            outcome = service.generate(proof, csrf, key, request)
+        elif report_id is None:
+            limit, cursor = _page(environ)
+            outcome = service.list(proof, limit=limit, after=cursor)
+        elif environ.get("QUERY_STRING"):
+            raise _invalid()
+        else:
+            outcome = service.read(proof, report_id)
+        # The transaction has committed, including any denial audit.
+        if outcome.refusal:
+            raise _Refused(_REFUSALS[outcome.refusal], outcome.refusal)
+        return (201 if method == "POST" else 200, outcome.payload,
+                (("Idempotent-Replayed", "true"),) if outcome.replayed else ())
+
+    return problem_app(dispatch, "reports_request_failed")

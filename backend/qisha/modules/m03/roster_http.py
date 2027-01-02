@@ -460,10 +460,10 @@ class _RosterHandler:
             coi_result=None,
         )
 
-    def roster_snapshot(self, scope, *, actor=None):
+    def roster_snapshot(self, scope, *, actor=None, import_memberships=False):
         """Return the frozen snapshot for a server-authorized measurement scope."""
         key = roster_scope_key(scope)
-        if key is None:
+        if key is None or (import_memberships and actor is None):
             return None
         tenant_id, program_id, cohort_id, group_id, roster_id = key
         if actor is not None and actor.tenant_id != tenant_id:
@@ -484,7 +484,8 @@ class _RosterHandler:
                 return {
                     "scope": dict(zip(ROSTER_SCOPE_FIELDS, key)), "status": roster.status,
                     "memberships": tuple(
-                        {"trainee_in_program_id": member["trainee_in_program_id"], "eligible": member["eligible"]}
+                        dict({"trainee_in_program_id": member["trainee_in_program_id"], "eligible": member["eligible"]},
+                             **({"trainee_pseudo_id": member["trainee_pseudo_id"]} if import_memberships else {}))
                         for member in roster.members.values()
                     ),
                 }

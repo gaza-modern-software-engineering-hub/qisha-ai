@@ -1,83 +1,98 @@
-"""API-PP-01/02, API-M-09, API-AU-03 HTTP surface.
+"""API-PP-01: a trainee reads their own program Passport.
 
-No download, share, public-link, or certificate route exists.
+The database authorizes the session, resolves the bound trainee and derives the
+seven dimensions from committed runs. The request carries no identifier. There
+is no staff view, competency decision, download or share operation here.
 """
 import json
-from urllib.parse import parse_qs, unquote
+import logging
+import secrets
 
-from .passport import PassportError, PassportService
+from psycopg.rows import tuple_row
 
-_MESSAGES = {
-    "unauthenticated": ("Unauthenticated", "غير مصادق"),
-    "forbidden": ("Forbidden", "ممنوع"),
-    "not_found": ("Not found", "غير موجود"),
-    "validation_failed": ("Validation failed", "فشل التحقق"),
-    "unavailable": ("Service unavailable", "الخدمة غير متاحة"),
-    "method_not_allowed": ("Method not allowed", "الطريقة غير مسموحة"),
+from qisha.modules.m02.ports import postgres_request_context
+
+_log = logging.getLogger(__name__)
+_PATH = "/api/v1/me/passport"
+_DIMENSIONS = ["attendance", "completion", "learning_improvement", "threshold_attainment",
+               "evidence_sufficiency", "reviewed_practical_competency", "institutional_certification"]
+_NOTICE = {
+    "ar": "هذا السجل ليس شهادة؛ الشهادات تصدرها المؤسسة.",
+    "en": "This record is not a certificate; certificates are issued by your institution.",
 }
-_STATUSES = {
-    401: "401 Unauthorized", 403: "403 Forbidden",
-    404: "404 Not Found", 405: "405 Method Not Allowed",
-    422: "422 Unprocessable Entity",
-    503: "503 Service Unavailable",
+_PROBLEMS = {
+    "unknown_parameter": ("400 Bad Request", "Unknown parameter", "معامل غير معروف"),
+    "unauthenticated": ("401 Unauthorized", "Authentication required", "المصادقة مطلوبة"),
+    "forbidden": ("403 Forbidden", "Access denied", "الوصول مرفوض"),
+    "not_found": ("404 Not Found", "Not found", "غير موجود"),
+    "method_not_allowed": ("405 Method Not Allowed", "Method not allowed", "الطريقة غير مسموحة"),
+    "unavailable": ("503 Service Unavailable", "Service unavailable", "الخدمة غير متاحة"),
 }
 
 
-def create_passport_app(source, *, resolve_principal, permit,
-                        record_event):
-    service = PassportService(
-        source, permit=permit, record_event=record_event)
+class _Refused(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
-    def respond(sr, status, payload, language):
-        sr(status, [("content-type", "application/json"),
-                    ("cache-control", "no-store"),
-                    ("content-language", language),
-                    ("vary", "Accept-Language")])
-        return [json.dumps(payload, ensure_ascii=False).encode()]
 
-    def error(sr, status, code, language):
-        en, ar = _MESSAGES[code]
-        return respond(sr, _STATUSES[status], {"error": {
-            "code": code,
-            "message": ar if language == "ar" else en}}, language)
+def create_passport_app(*, open_application, session_policy):
+    if not callable(open_application):
+        raise ValueError("application_transaction_required")
 
-    def app(environ, sr):
-        if not isinstance(environ, dict):
-            environ = {}
-        query = parse_qs(environ.get("QUERY_STRING", ""),
-                         keep_blank_values=True) \
-            if isinstance(environ.get("QUERY_STRING", ""), str) else {}
-        values = query.get("language", ["en"])
-        language = values[0] if len(values) == 1 \
-            and values[0] in {"ar", "en"} else None
-        if language is None or set(query) - {"language"}:
-            return error(sr, 422, "validation_failed", "en")
+    def dispatch(environ, request_id):
+        if environ.get("PATH_INFO") != _PATH:
+            raise _Refused("not_found")
         if environ.get("REQUEST_METHOD") != "GET":
-            return error(sr, 405, "method_not_allowed", language)
+            raise _Refused("method_not_allowed")
+        headers, proof, _, policy_version = postgres_request_context(
+            {key[5:].replace("_", "-").lower(): value
+             for key, value in environ.items() if key.startswith("HTTP_")}, session_policy)
+        if headers is None or not proof:
+            raise _Refused("unauthenticated")
+        if environ.get("QUERY_STRING"):
+            raise _Refused("unknown_parameter")
+        # The transaction commits before a refusal is raised, so its audit event persists.
+        with open_application(proof) as sql, sql.cursor(row_factory=tuple_row) as cursor:
+            record, synthetic = cursor.execute(
+                "SELECT app.m10_own_passport(%s), app.m10_synthetic_label()", (proof,)).fetchone()
+        if "code" in record:
+            raise _Refused(record["code"])
+        if any([item["dimension"] for item in skill["dimensions"]] != _DIMENSIONS
+               for skill in record["skills"]):
+            raise ValueError("incomplete_passport")
+        return {
+            "trainee_pseudo_id": record["trainee_pseudo_id"], "program": record["program"],
+            "not_a_certificate_notice": _NOTICE, "skills": record["skills"],
+            "projection": "P-OWN", "download_available": False,
+            "meta": {"privacy_level": "L2", "synthetic": synthetic, "request_id": request_id,
+                     "policy_version": policy_version}}
+
+    def app(environ, start_response):
+        request_id = environ.get("qisha.request_id") or secrets.token_hex(16)
+        language = environ.get("HTTP_ACCEPT_LANGUAGE", "").split(",", 1)[0].split(";", 1)[0]
+        arabic = language.strip().lower().split("-", 1)[0] == "ar"
+        extra = []
         try:
-            principal = resolve_principal(environ)
-        except Exception:
-            principal = None
-        if not isinstance(principal, dict):
-            return error(sr, 401, "unauthenticated", language)
-        path = environ.get("PATH_INFO", "")
-        try:
-            if path == "/api/v1/me/passport":
-                payload = service.own(principal, language)
-            elif path == "/api/v1/me/results":
-                payload = service.own_results(principal, language)
-            elif path == "/api/v1/me/activity":
-                payload = service.own_activity(principal)
-            elif path.startswith("/api/v1/passports/"):
-                ident = unquote(path[len("/api/v1/passports/"):])
-                if not ident or "/" in ident or "\\" in ident:
-                    raise PassportError(404, "not_found")
-                payload = service.institutional(
-                    principal, ident, language)
+            payload = dispatch(environ, request_id)
+            status, content_type = "200 OK", "application/json"
+        except Exception as error:
+            if isinstance(error, _Refused):
+                code = error.code
             else:
-                raise PassportError(404, "not_found")
-        except PassportError as exc:
-            return error(sr, exc.status, exc.code, language)
-        return respond(sr, "200 OK", payload, language)
+                _log.error("passport_request_failed type=%s", type(error).__name__)
+                code = "unavailable"
+            status, *titles = _PROBLEMS[code]
+            content_type = "application/problem+json"
+            payload = {"type": "urn:qisha:problem:" + code, "title": titles[arabic],
+                       "status": int(status[:3]), "code": code, "request_id": request_id}
+            if code == "method_not_allowed":
+                extra = [("Allow", "GET")]
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        start_response(status, [
+            ("Content-Type", content_type + "; charset=utf-8"), ("Cache-Control", "no-store"),
+            ("Content-Language", "ar" if arabic else "en"), ("Vary", "Accept-Language"),
+            ("Content-Length", str(len(data))), ("X-Request-Id", request_id), *extra])
+        return [data]
 
     return app

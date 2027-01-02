@@ -1,237 +1,129 @@
-"""S2-BL-008: independent review, COI, escalation, re-review."""
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 import unittest
 
-from qisha.modules.m08.recommendations import (
-    InMemoryRecommendationStore, RecommendationService,
-)
-from qisha.modules.m09.review import ReviewError, ReviewService
-from tests.test_s2_bl_006_recommendations import (
-    EX, ME, NOW, RULE, RUN, permit,
+from qisha.modules.m01.contracts import Role
+from qisha.modules.m09.review import (
+    ReviewAuthority, ReviewContext, ReviewDelegation, ReviewDenied, Reviewer,
+    ReviewerAssignment, ReviewScope, ReviewVersion, independent_reviewers, validate_review,
 )
 
-TM = {"tenant_id": "t1", "user_id": "tm1", "role": "TrainingManager"}
-REVIEWER = {"tenant_id": "t1", "user_id": "ex2",
-            "role": "ExpertApprover", "step_up": True}
-TRAINER = {"tenant_id": "t1", "user_id": "tr1", "role": "Trainer",
-           "cohort_ids": ["c1"]}
-RUNS = {"run1": RUN}
 
+class ReviewPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 1, 1, tzinfo=UTC)
+        self.scope = ReviewScope("tenant", "program", "cohort", "recommendation")
+        self.reviewer = Reviewer("independent-person", "review-user", Role.TRAINING_MANAGER)
+        self.version = ReviewVersion(7, 2, "a" * 64, "b" * 64)
+        self.assignment = ReviewerAssignment(self.scope, 2, self.reviewer)
+        self.context = ReviewContext(
+            self.scope, "pending_review", self.version, self.assignment,
+            "drafter-person", "requester-person", frozenset({"trainer-a", "trainer-b"}),
+            frozenset({self.reviewer}),
+        )
+        self.grant = ReviewDelegation(
+            "grant", self.reviewer, self.scope,
+            self.now - timedelta(hours=1), self.now + timedelta(hours=1), None,
+        )
+        self.authority = ReviewAuthority(
+            self.scope, self.reviewer, "session", 4, "session", 4,
+            self.now + timedelta(minutes=1), self.grant,
+        )
 
-def make():
-    store = InMemoryRecommendationStore()
-    events = []
-    recs = RecommendationService(
-        store, permit=permit, record_event=events.append,
-        clock=lambda: NOW, history_proof=lambda *a: True,
-        run_loader=lambda p, rid: RUNS.get(rid))
-    rule = recs.create_rule(ME, dict(RULE), idempotency_key="r1")
-    recs.approve_rule(EX, rule["id"], reason="ok", if_match='"1"')
-    draft = recs.generate(ME, {"run_id": "run1"},
-                          idempotency_key="g1")["drafts"][0]
-    reviews = ReviewService(
-        store, permit=permit, record_event=events.append,
-        clock=lambda: NOW,
-        cohort_trainer=lambda cohort_id: "tr1",
-        eligible_reviewers=lambda rec: {"ex2", "tm1"})
-    return recs, reviews, store, events, draft
+    def evaluate(self, **overrides):
+        args = dict(
+            context=self.context, session_proof="opaque-proof",
+            if_match='"7"', presented_version=self.version, decision="accept",
+            reason={"code": "approved_fixture_reason"}, modified_text=None, now=self.now,
+            authorize=self.authorize,
+            validate_content=lambda decision, reason, text: reason == {"code": "approved_fixture_reason"},
+        )
+        return validate_review(**(args | overrides))
 
+    def authorize(self, proof, scope, version, now):
+        self.assertEqual((proof, scope, version, now),
+                         ("opaque-proof", self.scope, self.version, self.now))
+        return self.authority
 
-class ReviewTests(unittest.TestCase):
-    def test_assign_and_accept_with_reason(self):
-        _, reviews, _, events, draft = make()
-        assigned = reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
-             "cohort_trainer_id": "tr1"},
-            if_match='"1"')
-        self.assertEqual(assigned["state"], "pending_review")
-        decided = reviews.decide(
-            REVIEWER, draft["id"],
-            {"decision": "accept", "reason": "Evidence is sound.",
-             "draft_sha256": draft["draft_sha256"],
-             "step_up": True},
-            if_match=f'"{assigned["version"]}"')
-        self.assertEqual(decided["state"], "accepted")
-        audit = [e for e in events if e["action"] == "review.decided"]
-        self.assertNotIn("Evidence is sound", str(audit))
+    def denied(self, expected, **overrides):
+        with self.assertRaises(ReviewDenied) as caught:
+            self.evaluate(**overrides)
+        self.assertEqual(caught.exception.code, expected)
 
-    def test_coi_parties_refused_and_pending_reviewer(self):
-        _, reviews, _, _, draft = make()
-        for reviewer_id in ("me1", "tr1"):
-            with self.assertRaises(ReviewError) as ctx:
-                reviews.assign(
-                    TM, draft["id"],
-                    {"reviewer_id": reviewer_id,
-                     "reviewer_role": "ExpertApprover",
-                     "cohort_trainer_id": "tr1"},
-                    if_match='"1"')
-            self.assertEqual(ctx.exception.status, 422)
-        pending = reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": None, "cohort_trainer_id": "tr1"},
-            if_match='"1"')
-        self.assertEqual(pending["state"], "pending_reviewer")
-        self.assertTrue(pending["escalation_id"])
-
-    def test_reason_and_hash_and_stepup_required(self):
-        _, reviews, _, _, draft = make()
-        assigned = reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
-             "cohort_trainer_id": "tr1"}, if_match='"1"')
-        for body in (
-                {"decision": "reject", "reason": "",
-                 "draft_sha256": draft["draft_sha256"],
-                 "step_up": True},
-                {"decision": "accept", "reason": "ok",
-                 "draft_sha256": "0" * 64, "step_up": True},
-                {"decision": "modify", "reason": "ok",
-                 "draft_sha256": draft["draft_sha256"],
-                 "step_up": True}):
-            with self.assertRaises(ReviewError):
-                reviews.decide(REVIEWER, draft["id"], body,
-                               if_match=f'"{assigned["version"]}"')
-        with self.assertRaises(ReviewError):
-            reviews.decide(
-                {**REVIEWER, "step_up": False}, draft["id"],
-                {"decision": "accept", "reason": "ok",
-                 "draft_sha256": draft["draft_sha256"]},
-                if_match=f'"{assigned["version"]}"')
-
-    def test_escalation_and_rereview_preserves_decision(self):
-        _, reviews, store, _, draft = make()
-        esc = reviews.escalate(
-            ME, draft["id"], {"reason_code": "reviewer_disagreement"},
-            idempotency_key="e1")
-        self.assertEqual(esc["state"], "open")
-        assigned = reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
-             "cohort_trainer_id": "tr1"}, if_match='"1"')
-        reviews.decide(
-            REVIEWER, draft["id"],
-            {"decision": "accept", "reason": "sound",
-             "draft_sha256": draft["draft_sha256"], "step_up": True},
-            if_match=f'"{assigned["version"]}"')
-        marked = reviews.mark_needs_re_review(
-            ME, draft["id"], {"correction_ref": "corr-1"})
-        self.assertEqual(marked["state"], "needs_re_review")
-        self.assertEqual(len(store.reviews), 1)
-
-    def test_escalation_assign_guards_and_assigned_to(self):
-        recs, reviews, store, _, draft = make()
-        esc = reviews.escalate(
-            ME, draft["id"], {"reason_code": "reviewer_disagreement"},
-            idempotency_key="e9")
-        for reviewer_id in ("ex2", "stranger", "me1", "tr1"):
-            with self.assertRaises(ReviewError):
-                reviews.assign_escalation(
-                    REVIEWER, esc["id"],
-                    {"reviewer_id": reviewer_id}, if_match='"1"')
-        reviews.assign_escalation(
-            REVIEWER, esc["id"], {"reviewer_id": "tm1"},
-            if_match='"1"')
+    def test_accept_modify_reject(self):
+        self.assertEqual(self.evaluate(), "accepted")
+        self.assertEqual(self.evaluate(decision="reject"), "rejected")
         self.assertEqual(
-            len(recs.list_recommendations(TM, assigned_to="me")), 1)
-        self.assertEqual(
-            recs.list_recommendations(REVIEWER, assigned_to="me"),
-            [])
-        self.assertEqual(
-            recs.list_recommendations(TM, assigned_to="tm1"), [])
+            self.evaluate(decision="modify", modified_text={"ar": "مراجعة", "en": "Review"}),
+            "modified",
+        )
 
+    def test_conflict_applies_across_roles_and_accounts(self):
+        for person in ("drafter-person", "requester-person", "trainer-a", "trainer-b"):
+            with self.subTest(person=person):
+                alternate_account = Reviewer(person, "other-user", Role.EXPERT_APPROVER)
+                context = replace(self.context, eligible_reviewers=frozenset({alternate_account}))
+                self.assertEqual(independent_reviewers(context), frozenset())
+                assignment = ReviewerAssignment(self.scope, 2, alternate_account)
+                self.denied("review_forbidden", context=replace(context, assignment=assignment),
+                            authorize=lambda *_: replace(self.authority, reviewer=alternate_account))
 
-    def test_escalation_actor_and_stale_if_match(self):
-        _, reviews, _, _, draft = make()
-        esc = reviews.escalate(
-            ME, draft["id"], {"reason_code": "reviewer_disagreement"},
-            idempotency_key="e10")
-        with self.assertRaises(ReviewError) as ctx:
-            reviews.assign_escalation(
-                ME, esc["id"], {"reviewer_id": "tm1"},
-                if_match='"1"')
-        self.assertEqual(ctx.exception.status, 403)
-        reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
-             "cohort_trainer_id": "tr1"}, if_match='"1"')
-        with self.assertRaises(ReviewError):
-            reviews.assign(
-                TM, draft["id"],
-                {"reviewer_id": "tm1",
-                 "reviewer_role": "TrainingManager",
-                 "cohort_trainer_id": "tr1"}, if_match='"1"')
+    def test_missing_roster_is_distinct_from_authoritative_empty_roster(self):
+        self.assertEqual(independent_reviewers(replace(self.context, eligible_reviewers=frozenset())), frozenset())
+        self.denied("review_authority_unavailable",
+                    context=replace(self.context, eligible_reviewers=None))
 
+    def test_revoked_expired_or_missing_delegation_denies(self):
+        for grant in (None, replace(self.grant, revoked_at=self.now),
+                      replace(self.grant, valid_until=self.now),
+                      replace(self.grant, valid_from=self.now + timedelta(seconds=1)),
+                      replace(self.grant, scope=replace(self.scope, cohort_id="other"))):
+            with self.subTest(grant=grant):
+                self.denied("review_forbidden", authorize=lambda *_: replace(self.authority, delegation=grant))
 
-    def test_stranger_cannot_escalate_or_mark(self):
-        _, reviews, _, _, draft = make()
-        stranger = {"tenant_id": "t1", "user_id": "me99",
-                    "role": "MEOfficer"}
-        with self.assertRaises(ReviewError) as ctx:
-            reviews.escalate(
-                stranger, draft["id"],
-                {"reason_code": "reviewer_disagreement"},
-                idempotency_key="e11")
-        self.assertEqual(ctx.exception.status, 403)
+    def test_exact_authority_scope_and_current_assignment_required(self):
+        for field in ("tenant_id", "program_id", "cohort_id", "recommendation_id"):
+            with self.subTest(field=field):
+                scope = replace(self.scope, **{field: "other"})
+                self.denied("review_forbidden", authorize=lambda *_: replace(self.authority, scope=scope))
+        self.denied("review_forbidden", context=replace(self.context, assignment=None))
+        self.denied("review_forbidden",
+                    context=replace(self.context, assignment=replace(self.assignment, scope=scope)))
+        self.denied("review_forbidden", authorize=lambda *_: None)
 
+    def test_step_up_is_bound_to_session_epoch_and_freshness(self):
+        for authority in (replace(self.authority, step_up_session_id="other"),
+                          replace(self.authority, step_up_epoch=3),
+                          replace(self.authority, step_up_valid_until=self.now)):
+            with self.subTest(authority=authority):
+                self.denied("step_up_required", authorize=lambda *_: authority)
+        self.denied("review_authority_unavailable", session_proof=None)
 
-    def test_expert_lists_escalations(self):
-        _, reviews, _, _, draft = make()
-        reviews.escalate(
-            ME, draft["id"], {"reason_code": "reviewer_disagreement"},
-            idempotency_key="e12")
-        self.assertEqual(len(reviews.list_escalations(REVIEWER)), 1)
+    def test_strong_version_draft_evidence_and_cycle_must_all_match(self):
+        for tag in ('W/"7"', "7", '"07"', '"6"', '"7", "8"', f'"{self.version.draft_sha256}"'):
+            with self.subTest(tag=tag):
+                self.denied("version_conflict", if_match=tag)
+        for stale in (replace(self.version, draft_sha256="c" * 64),
+                      replace(self.version, evidence_sha256="c" * 64),
+                      replace(self.version, cycle=1)):
+            with self.subTest(stale=stale):
+                self.denied("version_conflict", presented_version=stale)
+        self.denied("version_conflict",
+                    context=replace(self.context, assignment=replace(self.assignment, cycle=1)))
 
-    def test_delegation_expiry_and_audit_failure_block(self):
-        recs, reviews, store, events, draft = make()
-        reviews.assign(
-            {"tenant_id": "t1", "user_id": "tm9",
-             "role": "TrainingManager"}, draft["id"],
-            {"reviewer_id": "tm1", "reviewer_role": "TrainingManager",
-             "cohort_trainer_id": "tr1"}, if_match='"1"')
-        # Expired/absent delegated-review grant blocks TM decision.
-        with self.assertRaises(ReviewError) as ctx:
-            reviews.decide(
-                {**TM, "step_up": True}, draft["id"],
-                {"decision": "accept", "reason": "ok",
-                 "draft_sha256": draft["draft_sha256"]},
-                if_match='"2"')
-        self.assertEqual(ctx.exception.status, 403)
-        # Audit failure rolls the decision back with 503.
-        def failing(event):
-            raise RuntimeError("audit down")
-        reviews._record = failing
-        with self.assertRaises(ReviewError) as ctx:
-            reviews.decide(
-                {**TM, "step_up": True,
-                 "grants": ["DELEGATED_REVIEW"]}, draft["id"],
-                {"decision": "accept", "reason": "ok",
-                 "draft_sha256": draft["draft_sha256"]},
-                if_match='"2"')
-        self.assertEqual(ctx.exception.status, 503)
-        self.assertEqual(
-            store.recommendations[draft["id"]].state,
-            "pending_review")
-        self.assertEqual(store.reviews, {})
+    def test_terminal_abstention_cannot_be_reviewed(self):
+        self.denied("state_conflict", context=replace(self.context, state="abstained"))
 
-    def test_mark_re_review_audit_failure_rolls_back(self):
-        _, reviews, store, _, draft = make()
-        reviews.assign(
-            TM, draft["id"],
-            {"reviewer_id": "ex2", "reviewer_role": "ExpertApprover",
-             "cohort_trainer_id": "tr1"}, if_match='"1"')
-        reviews.decide(
-            REVIEWER, draft["id"],
-            {"decision": "accept", "reason": "ok",
-             "draft_sha256": draft["draft_sha256"]}, if_match='"2"')
-        rec = store.recommendations[draft["id"]]
-        before = (rec.state, rec.version, rec.review_cycle,
-                  len(store.status_events))
-        reviews._record = lambda event: (_ for _ in ()).throw(
-            RuntimeError("audit down"))
-        with self.assertRaises(ReviewError) as ctx:
-            reviews.mark_needs_re_review(
-                ME, draft["id"], {"correction_ref": "corr-1"})
-        self.assertEqual(ctx.exception.status, 503)
-        self.assertEqual(
-            (rec.state, rec.version, rec.review_cycle,
-             len(store.status_events)), before)
+    def test_reason_and_bilingual_content_checked_by_approved_provider(self):
+        self.denied("invalid_request", reason={"note": "missing code"})
+        self.denied("invalid_request", decision="modify", modified_text={"en": "Review"})
+        self.denied("invalid_review_content", reason={"code": "unapproved"})
+        self.denied("review_content_unavailable", validate_content=None)
+        self.denied("invalid_review_content", decision="modify",
+                    modified_text={"ar": "مراجعة", "en": "Review"},
+                    validate_content=lambda *_: False)
+
+    def test_org_admin_role_does_not_confer_an_ordinary_review(self):
+        admin = Reviewer("admin-person", "admin-user", Role.ORG_ADMIN)
+        context = replace(self.context, eligible_reviewers=frozenset({admin}))
+        self.denied("review_authority_unavailable", context=context)

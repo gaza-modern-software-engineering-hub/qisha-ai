@@ -1,38 +1,50 @@
-"""Exercise the BL004 HTTP fixture and the scoped M03 snapshot port."""
+"""Secure import destination uses authoritative definition and roster projections."""
 import unittest
 from datetime import date
 from types import SimpleNamespace
 from uuid import uuid4
 
-import test_s1_bl_004_snapshot as support
+from qisha.modules.m05.composition import destination_snapshot
 
 
 class ImportScopeTests(unittest.TestCase):
     def test_destination(self):
-        from qisha.modules.m05.destination import resolve_destination
-        fixture = support.LifecycleTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
-        content = fixture.target()
-        target = fixture.approved("targets", content)
-        policy = fixture.approved("attempt-policies", {
-            "selection_rule": "first_valid", "instrument_version_id": content["instrument_version_id"],
-        })
-        c = fixture.c
-        headers = {"Cookie": f"__Host-qisha_session={fixture.me.identifier}"}
-        scope = dict(tenant_id=c.tenant_id, program_id=c.program_id, cohort_id=c.cohort_id,
-                     group_id=c.group_id, roster_version_id=str(uuid4()))
-        actor = SimpleNamespace(tenant_id=c.tenant_id)
+        scope = {key: str(uuid4()) for key in (
+            "tenant_id", "program_id", "cohort_id", "group_id", "roster_version_id",
+        )}
+        target, policy, member = (str(uuid4()) for _ in range(3))
+        versions = {"targets": {"id": target}, "attempt-policies": {"id": policy}}
+        authority = tuple(scope[field] for field in ("tenant_id", "program_id", "cohort_id", "group_id"))
+        actor = SimpleNamespace(tenant_id=scope["tenant_id"])
         roster = {"scope": scope, "status": "frozen", "memberships": (
-            {"trainee_in_program_id": str(uuid4()), "eligible": True},)}
+            {"trainee_in_program_id": member, "trainee_pseudo_id": "SYN-L2-913", "eligible": True},
+        )}
+        context = {"occurrences": {"post": "reference"}, "assessors": [], "separator": "."}
+
+        def definitions(headers, target_id, policy_id, as_of, *, destination, import_fields):
+            if destination != authority:
+                raise PermissionError
+            self.assertEqual((target, policy, True), (target_id, policy_id, import_fields))
+            return versions, {"instrument": ["approved", "v1"], "items": [], "bounds": [0, "10.5"]}
+
         def resolve(destination):
-            return resolve_destination(actor, destination, c.route.import_snapshot,
-                                       lambda *args, **kwargs: roster, headers, target["id"],
-                                       policy["id"], date(2030, 1, 1))
-        self.assertEqual(resolve(scope)[0]["targets"]["id"], target["id"])
+            return destination_snapshot(
+                actor, destination, definitions, lambda *args, **kwargs: roster,
+                {}, target, policy, date(2030, 1, 1),
+                resolve_assessment_context=lambda *args: context,
+            )
+
+        result = resolve(scope)
+        self.assertEqual(result["versions"], versions)
+        self.assertEqual(result["validation"]["eligible"], {"SYN-L2-913": member})
+        self.assertEqual(result["validation"]["bounds"], [0, "10.5"])
         for field in scope:
             with self.subTest(field=field), self.assertRaises(PermissionError):
                 resolve(dict(scope, **{field: str(uuid4())}))
+        context["bounds"] = [0, 999]
+        with self.assertRaises(PermissionError):
+            resolve(scope)
+        del context["bounds"]
         roster["status"] = "draft"
         with self.assertRaises(PermissionError):
             resolve(scope)

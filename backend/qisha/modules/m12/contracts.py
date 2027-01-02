@@ -51,6 +51,7 @@ class AuditEvent:
     after_reference: str | None
     coi_result: str | None
     versions: tuple[str, ...] = ()
+    justification_ref: str | None = None
 
     def __post_init__(self):
         if not _token(self.event_id) or not _token(self.event_type):
@@ -68,7 +69,7 @@ class AuditEvent:
         for value in (self.tenant_id, self.actor_id, self.actor_role, self.resource_type,
                       self.resource_id, self.reason_code, self.policy_version,
                       self.reference, self.before_reference, self.after_reference,
-                      self.coi_result):
+                      self.coi_result, self.justification_ref):
             if value is not None and not _token(value):
                 raise ValueError("Audit references must be printable, whitespace-free identifiers")
         versions = tuple(self.versions)

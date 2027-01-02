@@ -16,7 +16,7 @@ from secrets import compare_digest, token_urlsafe
 from threading import RLock
 from urllib.parse import urlsplit
 
-from qisha.modules.m01.contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck
+from qisha.modules.m01.contracts import RequestProof, Role, SENSITIVE_ROLES, SessionCheck, TenantLabel
 from qisha.modules.m01.recovery_proof import LocalRecoveryProofs
 from qisha.modules.m12.contracts import AuditEvent, AuditOutcome
 
@@ -239,6 +239,16 @@ class SessionResolution:
 
 
 @dataclass(frozen=True)
+class SessionDescription:
+    """The public projection of one currently active session."""
+
+    identity: Identity
+    available_roles: tuple[Role, ...]
+    tenant_label: TenantLabel
+    csrf_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
 class _Session:
     csrf_digest: bytes = field(repr=False)
     issued_at: datetime
@@ -277,7 +287,7 @@ class SessionService:
 
     def __init__(self, *, policy, clock, current_identity, authenticate,
                  reauthenticate_identity, verify_factor, record_event,
-                 assigned_roles=None, assigned_role_scopes=None):
+                 assigned_roles=None, assigned_role_scopes=None, tenant_label=None):
         if not isinstance(policy, SessionPolicy):
             raise ValueError("A complete session policy is required")
         if not callable(record_event):
@@ -293,9 +303,14 @@ class SessionService:
         self._record_event = record_event
         self._assigned_roles = assigned_roles
         self._assigned_role_scopes = assigned_role_scopes
+        self._tenant_label = tenant_label
         self._pre_sessions = {}
         self._sessions = {}
         self._lock = RLock()
+
+    @property
+    def policy(self):
+        return self._policy
 
     @property
     def scoped_roles_enabled(self):
@@ -566,6 +581,29 @@ class SessionService:
     def current(self, identifier, *, allow_scoped=False):
         """Convenience accessor; resolve() is the typed contract."""
         return self.resolve(identifier, allow_scoped=allow_scoped).identity
+
+    def describe(self, identifier, csrf_token):
+        """Project current authority and recover only a matching synchronizer token."""
+        with self._lock:
+            key, record, status = self._inspect_locked(identifier, self._clock(), allow_scoped=True)
+            if status is not SessionStatus.ACTIVE:
+                return None
+            identity = record.identity
+            roles = self._roles(identity) if self._assigned_roles is not None else {identity.role}
+            if self.scoped_roles_enabled:
+                roles = {
+                    role for role in roles if self._role_evidence(replace(identity, role=role))
+                }
+            label = self._tenant_label(identity.tenant_id) if self._tenant_label is not None else None
+            if not isinstance(label, TenantLabel):
+                raise OSError("Tenant privacy classification unavailable")
+            _, current, status = self._inspect_locked(identifier, self._clock(), allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or current is not record or identity.role not in roles:
+                return None
+            self._sessions[key] = replace(record, seen_at=self._clock())
+            recovered = (csrf_token if isinstance(csrf_token, str) and 0 < len(csrf_token) <= 256
+                         and compare_digest(record.csrf_digest, _digest(csrf_token)) else None)
+            return SessionDescription(identity, tuple(sorted(roles, key=lambda role: role.value)), label, recovered)
 
     def recovery_proof_store(self, records):
         """Bind server-owned L2 proof contexts to the protected M01 adapter."""
@@ -903,6 +941,26 @@ class SessionService:
             return bool(status is SessionStatus.ACTIVE and record is not None
                         and self._fresh_step_up(record, self._clock()))
 
+    def logout(self, identifier, proof):
+        """Validate and revoke the current browser session under one lock."""
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return "unauthenticated"
+            if not self._valid_proof(record, proof):
+                return "csrf_rejected"
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED, action="auth.logout",
+                identity=record.identity, reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                raise OSError("Logout audit unavailable")
+            del self._sessions[key]
+            return "revoked"
+
     def revoke_session(self, identifier, *, actor=None):
         if actor is not None and not isinstance(actor, Identity):
             raise ValueError("A revocation actor must be a current identity")
@@ -924,6 +982,38 @@ class SessionService:
                 session_reference=self._reference(identifier),
             ))
             return True
+
+    def revoke_others(self, identifier, proof=None):
+        """S-08: revoke all other sessions of the caller, keep current.
+
+        Requires an active session, valid CSRF proof and fresh step-up.
+        Returns the number revoked, or None when those checks fail.
+        Idempotent: a repeat call revokes zero and still succeeds.
+        """
+        with self._lock:
+            now = self._clock()
+            key, record, status = self._inspect_locked(
+                identifier, now, allow_scoped=True)
+            if status is not SessionStatus.ACTIVE or record is None:
+                return None
+            if not self._valid_proof(record, proof) or not self._fresh_step_up(record, now):
+                return None
+            identity = record.identity
+            others = [k for k, r in self._sessions.items()
+                      if k != key and r.identity is not None
+                      and (r.identity.tenant_id, r.identity.user_id)
+                      == (identity.tenant_id, identity.user_id)]
+            if not self._emit(self._event(
+                now=now, event_type=AuthEventType.SESSION,
+                outcome=AuditOutcome.SUCCEEDED,
+                action="auth.sessions_revoked", identity=identity,
+                reason_code=AuthReasonCode.SESSION_REVOKED,
+                session_reference=self._reference(identifier),
+            )):
+                raise OSError("Revocation audit unavailable")
+            for other in others:
+                self._sessions.pop(other, None)
+            return len(others)
 
     def revoke_account(self, tenant_id, user_id, *, actor=None):
         return self._revoke_identity_sessions(tenant_id, user_id, actor, "revoke_account")

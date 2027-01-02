@@ -106,10 +106,10 @@ These checks cover tracked-path policy and selected credential patterns. The own
 ## How We Build
 
 <p align="center">
-  <img src="assets/readme/qisha-engineering-workflow.png" alt="Engineering sequence. Explore, specify, write tests, implement, verify, refactor, then request human review through a scoped pull request." width="980">
+  <img src="assets/readme/qisha-engineering-workflow.png" alt="Engineering sequence. Explore, specify, write tests, implement, verify, refactor, then obtain independent specialist review through a scoped pull request." width="980">
 </p>
 
-Start with a scoped specification and acceptance tests. Use AI-assisted development (vibe coding) within that scope, review generated changes and evidence, and submit a focused pull request for human review. Keep private specifications and real training records outside Git.
+Start with a scoped specification and acceptance tests. Use AI-assisted development (vibe coding) within that scope, review generated changes and evidence, and submit a focused pull request for independent specialist review under [the engineering operating model](ENGINEERING.md). The historical workflow illustration predates this operating model. Keep private specifications and real training records outside Git.
 
 **Team responsibilities.** The three team roles are Full Stack, NLP and ML. Within the team, Ahmed handles product ownership, DevOps and QA.
 

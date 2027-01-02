@@ -12,14 +12,12 @@ BEGIN
     END IF;
 END $$;
 SET ROLE qisha_f05_03_owner;
-ALTER TABLE "import".import_batch
-    ADD COLUMN created_seq bigint GENERATED ALWAYS AS IDENTITY;
 ALTER TABLE "import".record_status_event
     ADD COLUMN reason_code text CHECK (reason_code ~ '^(IMP|EX)-[A-Z0-9-]+$'),
     ADD COLUMN provenance text NOT NULL DEFAULT 'validation'
         CHECK (provenance IN ('validation','commit','correction','quarantine'));
 CREATE TABLE "import".quarantine_case (
-    tenant_id uuid, batch_id uuid,
+    tenant_id uuid NOT NULL, batch_id uuid NOT NULL,
     id uuid NOT NULL DEFAULT gen_random_uuid(),
     conceptual_key_sha256 text NOT NULL
         CHECK (conceptual_key_sha256 ~ '^[a-f0-9]{64}$'),
@@ -30,13 +28,15 @@ CREATE TABLE "import".quarantine_case (
     created_version bigint NOT NULL,
     PRIMARY KEY (tenant_id,id),
     UNIQUE (tenant_id,batch_id,conceptual_key_sha256,created_version),
+    UNIQUE (tenant_id,id,batch_id),
     CHECK ((state='resolved') = (decision IS NOT NULL)),
     FOREIGN KEY (tenant_id,batch_id) REFERENCES "import".import_batch
 );
 CREATE TABLE "import".quarantine_case_record (
-    tenant_id uuid, case_id uuid, batch_id uuid, row_locator integer,
+    tenant_id uuid, case_id uuid, batch_id uuid NOT NULL, row_locator integer,
     PRIMARY KEY (tenant_id,case_id,row_locator),
-    FOREIGN KEY (tenant_id,case_id) REFERENCES "import".quarantine_case,
+    FOREIGN KEY (tenant_id,case_id,batch_id)
+        REFERENCES "import".quarantine_case (tenant_id,id,batch_id),
     FOREIGN KEY (tenant_id,batch_id,row_locator)
         REFERENCES "import".source_record
 );
@@ -56,8 +56,12 @@ GRANT SELECT,DELETE ON "import".record_status_event TO qisha_worker;
 CREATE POLICY leased_cases ON "import".quarantine_case TO qisha_worker
     USING ((tenant_id,batch_id) IN
         (SELECT tenant_id,id FROM "import".import_batch WHERE state='validating'))
-    WITH CHECK ((tenant_id,batch_id) IN
-        (SELECT tenant_id,id FROM "import".import_batch WHERE state='validating'));
+    WITH CHECK (state='open' AND version=1 AND (tenant_id,batch_id,created_version) IN
+        (SELECT tenant_id,id,version + 1 FROM "import".import_batch WHERE state='validating'));
+CREATE POLICY commit_case_records ON "import".quarantine_case_record
+    FOR SELECT TO qisha_worker
+    USING ((tenant_id,batch_id) IN
+        (SELECT tenant_id,id FROM "import".import_batch WHERE state='commit_pending'));
 CREATE POLICY leased_case_records ON "import".quarantine_case_record
     TO qisha_worker
     USING ((tenant_id,batch_id) IN
@@ -89,4 +93,27 @@ CREATE CONSTRAINT TRIGGER fence_status_delete
     AFTER DELETE ON "import".record_status_event
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     EXECUTE FUNCTION "import".fence();
+CREATE FUNCTION app.status_read_role(program uuid, cohort uuid, operation text,
+                                     tenant uuid, actor uuid) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT s.active_role
+    FROM app.lock_int001_session(current_setting('qisha.import_session_proof', true)) s
+    WHERE s.tenant_id=tenant AND s.user_id=actor AND s.group_id IS NULL
+      AND (s.program_id IS NULL OR s.program_id=program)
+      AND (s.cohort_id IS NULL OR s.cohort_id=cohort)
+      AND EXISTS (
+          SELECT FROM app.int001_staff_assignments(current_setting('qisha.import_session_proof', true)) a
+          WHERE (a.tenant_id,a.user_id,a.program_id,a.cohort_id)
+                  = (tenant,actor,program,cohort)
+            AND a.group_id IS NULL
+            AND CASE s.active_role
+                  WHEN 'MEOfficer' THEN a.duty='me' AND operation IN ('quarantine','case','trainees')
+                  WHEN 'TrainingManager' THEN a.duty='manager' AND operation IN ('quarantine','trainees')
+                  WHEN 'Trainer' THEN a.duty='trainer' AND operation='trainees'
+                  ELSE false
+                END
+      )
+$$;
+REVOKE ALL ON FUNCTION app.status_read_role(uuid,uuid,text,uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION app.status_read_role(uuid,uuid,text,uuid,uuid) TO qisha_app;
 RESET ROLE;

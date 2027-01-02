@@ -55,6 +55,20 @@ class PostgresStaffAssignmentReader:
         )
 
 
+    def lock_current_manager_assignment(self, *, tenant_id, user_id, program_id, cohort_id):
+        """Hold the exact manager duty against revocation through the private transaction."""
+        with self._sql.cursor(row_factory=tuple_row) as cursor:
+            cursor.execute("""
+                SELECT id FROM core.staff_assignment
+                WHERE (tenant_id, user_id, program_id, cohort_id) = (%s, %s, %s, %s)
+                  AND duty = 'manager' AND group_id IS NULL AND revoked_at IS NULL
+                  AND validity @> clock_timestamp()
+                ORDER BY id
+                FOR SHARE
+                """, (tenant_id, user_id, program_id, cohort_id))
+            return bool(cursor.fetchall())
+
+
 class _PostgresCohortStaffHandler:
     def __init__(self, dsn, port, resolve_db_proof, session_policy, record_denial, clock, cursor_key, replay_ttl):
         self.dsn = dsn

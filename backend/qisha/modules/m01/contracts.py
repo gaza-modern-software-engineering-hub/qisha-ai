@@ -64,3 +64,17 @@ class RequestProof:
     origin: str | None
     referer: str | None = field(repr=False)
     fetch_site: str | None
+
+@dataclass(frozen=True)
+class TenantLabel:
+    """W04 privacy classification for the session's own tenant."""
+
+    privacy_level: str
+    synthetic: bool
+    display_name: str | None = None
+
+    def __post_init__(self):
+        if self.privacy_level not in ("L1", "L2", "L3") or type(self.synthetic) is not bool:
+            raise ValueError("Invalid tenant privacy classification")
+        if self.display_name is not None and not isinstance(self.display_name, str):
+            raise ValueError("Invalid tenant display name")

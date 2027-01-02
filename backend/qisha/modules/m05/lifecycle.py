@@ -1,6 +1,6 @@
 """Pure import decisions. Call inside an authorized, locked transaction."""
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from json import dumps
 from uuid import uuid4
@@ -23,6 +23,7 @@ class Finding:
     value: tuple | str | None
     status: str = "accepted"
     reason: str | None = None
+    column: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

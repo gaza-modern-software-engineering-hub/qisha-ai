@@ -1,131 +1,139 @@
+"""HTTP contract coverage for the scoped M12 audit endpoints."""
+import json
 import unittest
+from datetime import UTC, datetime
+from unittest.mock import Mock
+from uuid import uuid4
 
-from qisha.modules.m12.audit_read import AuditReadService
+from qisha.modules.m12.audit_http import create_audit_app
 from qisha.modules.m12.audit_read import ReviewError
 
-EVENTS = [
-    {"id": "e1", "tenant_id": "t1", "cohort_id": "c1",
-     "action": "review.decided", "resource_type": "review",
-     "resource_ref": "r1", "actor_id": "ex", "occurred_at": "x",
-     "chain_seq": 1, "prev_hash": None, "event_hash": "h1",
-     "secret_value": "nope"},
-    {"id": "e2", "tenant_id": "t1", "cohort_id": "c1",
-     "action": "import.committed", "resource_type": "import",
-     "resource_ref": "b1", "actor_id": "me", "occurred_at": "y",
-     "chain_seq": 2, "prev_hash": None, "event_hash": "h2"},
-    {"id": "e3", "tenant_id": "t2", "cohort_id": "c1",
-     "action": "review.decided", "resource_type": "review",
-     "resource_ref": "r2", "actor_id": "ex", "occurred_at": "z",
-     "chain_seq": 1, "prev_hash": None, "event_hash": "h9"},
-]
-OA = {"tenant_id": "t1", "user_id": "oa", "role": "OrgAdmin"}
-TM = {"tenant_id": "t1", "user_id": "tm", "role": "TrainingManager"}
-ME = {"tenant_id": "t1", "user_id": "me", "role": "MEOfficer"}
+
+AUDIT_PATH = "/api/v1/audit-events"
+CHAIN_PATH = "/api/v1/audit/chain-status"
 
 
-import hashlib
-import json as _json
-_prev = "0" * 64
-for _e in EVENTS[:2]:
-    _e["prev_hash"] = _prev
-    _canonical = _json.dumps(
-        [_e["tenant_id"], _e["id"], _e["action"], _e["actor_id"],
-         _e["resource_ref"], _e.get("outcome"),
-         _e.get("reason_code")],
-        separators=(",", ":"), sort_keys=True)
-    _e["event_hash"] = hashlib.sha256(
-        bytes.fromhex(_prev) + _canonical.encode()).hexdigest()
-    _prev = _e["event_hash"]
+class AuditReadHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.event_id = str(uuid4())
+        self.proof = str(uuid4())
+        self.event = {
+            "event_id": self.event_id,
+            "occurred_at": "2026-12-22T09:00:00Z",
+            "action": "import.batch_created",
+            "outcome": "allowed",
+        }
+        self.service = Mock()
+        self.service.list_events.return_value = {
+            "data": [self.event],
+            "page": {"next_cursor": None, "has_more": False},
+            "meta": {"privacy_level": "L2", "synthetic": True, "request_id": str(uuid4())},
+        }
+        self.service.get_event.return_value = self.event
+        self.service.chain_status.return_value = {"verification": "not_run"}
+        self.resolve = Mock(return_value=self.proof)
+        self.app = create_audit_app(self.service, resolve_principal=self.resolve)
 
-
-def make():
-    return AuditReadService(EVENTS, permit=lambda p, r, a, s: True)
-
-
-class AuditReadTests(unittest.TestCase):
-    def test_scoped_categories_no_values(self):
-        svc = make()
-        self.assertEqual([e["id"] for e in svc.list_events(TM)],
-                         ["e1"])
-        self.assertEqual([e["id"] for e in svc.list_events(ME)],
-                         ["e2"])
-        self.assertEqual(len(svc.list_events(OA)), 2)
-        self.assertNotIn("secret_value",
-                         svc.list_events(OA)[0])
-
-    def test_cross_tenant_hidden(self):
-        with self.assertRaises(ReviewError):
-            make().get_event(OA, "e3")
-
-    def test_tamper_and_unchained_and_permit(self):
-        svc = make()
-        tampered = [dict(e) for e in EVENTS]
-        tampered[1]["event_hash"] = "f" * 64
-        bad = AuditReadService(tampered,
-                               permit=lambda p, r, a, s: True)
-        self.assertFalse(bad.chain_status(OA)["valid"])
-        with_unchained = EVENTS + [{
-            "id": "e9", "tenant_id": "t1", "action": "definition.x",
-            "chain_seq": 99, "event_hash": None}]
-        ok = AuditReadService(with_unchained,
-                              permit=lambda p, r, a, s: True)
-        self.assertTrue(ok.chain_status(OA)["valid"])
-        denied = AuditReadService(EVENTS,
-                                  permit=lambda p, r, a, s: "yes")
-        self.assertEqual(denied.list_events(OA), [])
-
-    def test_db_shaped_row(self):
-        import hashlib as _h, json as _j
-        row = {"id": "db1", "tenant_id": "t1",
-               "action": "import.committed", "actor_id": "me",
-               "resource_id": "batch-1", "chain_seq": 41,
-               "prev_hash": "0" * 64, "outcome": "succeeded",
-               "reason_code": None}
-        canon = _j.dumps(["t1", "db1", "import.committed", "me",
-                          "batch-1", "succeeded", None],
-                         separators=(",", ":"), sort_keys=True)
-        row["event_hash"] = _h.sha256(
-            bytes.fromhex("0" * 64) + canon.encode()).hexdigest()
-        svc = AuditReadService([row],
-                               permit=lambda p, r, a, s: True)
-        items = svc.list_events(OA, resource_ref="batch-1")
-        self.assertEqual(items[0]["resource_ref"], "batch-1")
-        self.assertTrue(svc.chain_status(OA)["valid"])
-
-    def test_http_encoded_time_filter(self):
-        from qisha.modules.m12.audit_http import create_audit_app
-        events = [dict(EVENTS[0],
-                       occurred_at="2026-12-20T12:30:00Z")]
-        svc = AuditReadService(events,
-                               permit=lambda p, r, a, s: True)
-        app = create_audit_app(svc,
-                               resolve_principal=lambda e: OA)
+    def response(self, path=AUDIT_PATH, *, method="GET", query="", language="en"):
         captured = {}
-        body = app({"REQUEST_METHOD": "GET",
-                    "PATH_INFO": "/api/v1/audit-events",
-                    "QUERY_STRING":
-                    "from=2026-12-20T12%3A00%3A00Z&"
-                    "to=2026-12-20T12%3A59%3A00Z"},
-                   lambda s, h: captured.update(status=s))
-        import json as _j
-        items = _j.loads(b"".join(body))["items"]
-        self.assertEqual(len(items), 1)
-        for qs in ("to=garbage", "to="):
-            body = app({"REQUEST_METHOD": "GET",
-                        "PATH_INFO": "/api/v1/audit-events",
-                        "QUERY_STRING": qs},
-                       lambda s, h: captured.update(status=s))
-            self.assertTrue(
-                captured["status"].startswith("422"), qs)
+        environ = {
+            "PATH_INFO": path, "REQUEST_METHOD": method,
+            "QUERY_STRING": query, "HTTP_ACCEPT_LANGUAGE": language,
+        }
+        body = self.app(environ, lambda status, headers:
+                        captured.update(status=int(status.split()[0]), headers=dict(headers)))
+        return captured["status"], {key.lower(): value for key, value in captured["headers"].items()}, json.loads(b"".join(body))
 
-    def test_chain_status_oa_only(self):
-        svc = make()
-        status = svc.chain_status(OA)
-        self.assertTrue(status["valid"])
-        self.assertEqual(status["head_hash"], EVENTS[1]["event_hash"])
-        with self.assertRaises(ReviewError):
-            svc.chain_status(TM)
+    def test_list_uses_contract_envelope_and_default_limit(self):
+        status, headers, body = self.response()
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(body, self.service.list_events.return_value)
+        args, kwargs = self.service.list_events.call_args
+        self.assertEqual(args, (self.proof,))
+        self.assertEqual(kwargs["limit"], 50)
 
+    def test_all_list_filters_are_parsed_and_bound(self):
+        query = ("resource_type=R10&resource_ref=" + self.event_id +
+                 "&action=import.batch_created&from=2026-12-22T08%3A00%3A00%2B01%3A00"
+                 "&to=2026-12-22T09%3A00%3A00Z&limit=1&cursor=opaque")
+        self.assertEqual(self.response(query=query)[0], 200)
+        kwargs = self.service.list_events.call_args.kwargs
+        self.assertEqual(kwargs["resource_type"], "R10")
+        self.assertEqual(kwargs["resource_ref"], self.event_id)
+        self.assertEqual(kwargs["action"], "import.batch_created")
+        self.assertEqual(kwargs["limit"], 1)
+        self.assertEqual(kwargs["cursor"], "opaque")
+        self.assertEqual(kwargs["from_time"], datetime(2026, 12, 22, 7, tzinfo=UTC))
+        self.assertEqual(kwargs["to_time"], datetime(2026, 12, 22, 9, tzinfo=UTC))
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_invalid_or_ambiguous_filter_never_queries_storage(self):
+        for query in (
+            "limit=0", "limit=201", "limit=1&limit=2", "limit=%ZZ", "offset=1",
+            "from=2026-12-22", "from=2026-12-22T08%3A00%3A00",
+            "from=2026-12-22T08%3A00%3A00%2B01%3A90",
+            "from=2026-12-23T08%3A00%3A00Z&to=2026-12-22T08%3A00%3A00Z",
+        ):
+            with self.subTest(query=query):
+                status, headers, body = self.response(query=query)
+                self.assertIn(status, (400, 422))
+                self.assertIn(body["code"], ("unknown_parameter", "malformed_request", "validation_failed"))
+                self.assertEqual(headers["cache-control"], "no-store")
+        self.service.list_events.assert_not_called()
+
+    def test_detail_has_exact_direct_projection_and_no_filters(self):
+        route = f"{AUDIT_PATH}/{self.event_id}"
+        self.assertEqual(self.response(route)[::2], (200, self.event))
+        self.service.get_event.assert_called_once_with(self.proof, self.event_id)
+        self.assertEqual(self.response(route, query="limit=1")[0], 400)
+        self.assertEqual(self.response(CHAIN_PATH, query="limit=1")[0], 400)
+        self.service.chain_status.assert_not_called()
+
+    def test_chain_status_has_no_content_envelope(self):
+        self.assertEqual(self.response(CHAIN_PATH)[::2], (200, {"verification": "not_run"}))
+        self.service.chain_status.assert_called_once_with(self.proof)
+
+    def test_missing_session_cannot_reach_service(self):
+        self.resolve.return_value = None
+        status, headers, body = self.response()
+        self.assertEqual((status, body["code"]), (401, "unauthenticated"))
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.service.list_events.assert_not_called()
+
+    def test_writes_are_refused_and_do_not_read_chronology(self):
+        for method in ("PUT", "POST", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                status, headers, body = self.response(method=method)
+                self.assertEqual((status, body["code"]), (405, "method_not_allowed"))
+                self.assertEqual(headers["cache-control"], "no-store")
+        self.service.list_events.assert_not_called()
+
+    def test_errors_are_localized_sanitized_and_not_cached(self):
+        self.service.get_event.side_effect = ReviewError(404, "not_found")
+        route = f"{AUDIT_PATH}/{self.event_id}"
+        replies = [self.response(route, language=language) for language in ("en", "ar")]
+        for status, headers, body in replies:
+            self.assertEqual(status, 404)
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertIn("application/problem+json", headers["content-type"])
+            self.assertNotIn("etag", headers)
+            self.assertEqual(set(body), {"type", "title", "status", "code", "request_id"})
+            self.assertNotIn(self.event_id, json.dumps(body))
+        self.assertNotEqual(replies[0][2]["title"], replies[1][2]["title"])
+
+    def test_detail_rate_limit_uses_route_template_and_audits_denial(self):
+        limiter = Mock(return_value=15)
+        self.app = create_audit_app(self.service, resolve_principal=self.resolve, retry_after=limiter)
+        status, headers, body = self.response(f"{AUDIT_PATH}/{self.event_id}")
+        self.assertEqual((status, body["code"]), (429, "rate_limited"))
+        self.assertEqual(headers["retry-after"], "15")
+        self.assertEqual(headers["cache-control"], "no-store")
+        request, route, session = limiter.call_args.args
+        self.assertEqual(request["PATH_INFO"], f"{AUDIT_PATH}/{self.event_id}")
+        self.assertEqual(route, ("GET", f"{AUDIT_PATH}/{{id}}"))
+        self.assertIsNone(session)
+        self.service.get_event.assert_not_called()
+        self.service.deny.assert_called_once_with(self.proof, "rate_limited")
+        limiter.reset_mock()
+        self.assertEqual(self.response(CHAIN_PATH)[0], 200)
+        limiter.assert_not_called()
