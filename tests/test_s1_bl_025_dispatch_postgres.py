@@ -1,12 +1,17 @@
 """W04-05 section 10: import jobs run through the dispatcher and worker logins."""
 import os
 import signal
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from json import loads
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread, Timer
 from time import monotonic, sleep
+from unittest import mock
 from uuid import uuid4
 
 import test_s1_bl_025_postgres as imports
@@ -52,7 +57,7 @@ class DispatchTests(unittest.TestCase):
 
     def reap(self):
         return self.call("SELECT e.job_id::text,r.outcome FROM app.expired_jobs() e, "
-                         "LATERAL app.reap_expired_job(e.job_id) r")
+                         "LATERAL app.reap_expired_job(e.tenant_id,e.job_id) r")
 
     def due(self, job):
         self.db.rows(pg.ADMIN, f"UPDATE core.job SET run_after=clock_timestamp() WHERE id='{job}'")
@@ -65,12 +70,15 @@ class DispatchTests(unittest.TestCase):
     def state(self, batch):
         return self.db.rows(pg.ADMIN, f"SELECT state FROM \"import\".import_batch WHERE id='{batch}'")[0]
 
-    def short_lease(self, interval="1500 milliseconds"):
-        def define(value):
-            self.db.rows(pg.ADMIN, "CREATE OR REPLACE FUNCTION f05_03_private.lease_duration() RETURNS interval "
-                                   f"LANGUAGE sql STABLE SET search_path = pg_catalog AS $$ SELECT interval '{value}' $$;")
-        self.addCleanup(define, "12 seconds")
-        define(interval)
+    def short_lease(self, interval="1500 milliseconds", limit=None):
+        def define(name, value):
+            self.db.rows(pg.ADMIN, f"CREATE OR REPLACE FUNCTION f05_03_private.{name}() RETURNS interval "
+                                   f"LANGUAGE sql STABLE SET search_path = pg_catalog AS $$ SELECT {value} $$;")
+        self.addCleanup(define, "lease_duration", "interval '12 seconds'")
+        define("lease_duration", f"interval '{interval}'")
+        if limit:
+            self.addCleanup(define, "execution_limit", "f05_03_private.lease_duration() * 50")
+            define("execution_limit", f"interval '{limit}'")
 
     def validate(self, db, batch, rows):
         from qisha.modules.m05.lifecycle import Finding
@@ -163,7 +171,7 @@ class DispatchTests(unittest.TestCase):
         for user in (pg.APP, pg.WORKER):
             self.denied(user, "SELECT * FROM app.claim_next_job(%s)", b"0" * 32)
             self.denied(user, "SELECT * FROM app.expired_jobs()")
-            self.denied(user, "SELECT * FROM app.reap_expired_job(%s)", str(uuid4()))
+            self.denied(user, "SELECT * FROM app.reap_expired_job(%s,%s)", pg.TENANT_A, str(uuid4()))
         for function in ("app.heartbeat_job('x')", "app.report_job_failure('x','non_retryable')"):
             for user in (pg.APP, DISPATCHER):
                 self.denied(user, "SELECT " + function)
@@ -265,6 +273,172 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((len(self.runs), self.f.job(job)), (2, "succeeded|1|3|"))
         self.assertNotIn("SYN-L2", str(logs.output))
 
+    def test_a_hung_job_is_stopped_and_the_next_job_runs(self):
+        released = Event()
+        self.addCleanup(released.set)
+
+        def query(db):
+            db.execute("SELECT pg_sleep(600)")
+
+        def locked(db):
+            with db.transaction():
+                db.execute("SELECT 1")
+                while True:
+                    sleep(0.01)
+
+        def deaf(db):
+            released.wait()
+        for number, (hang, outcome) in enumerate(((query, "stopped"), (locked, "stopped"), (deaf, "abandoned"))):
+            with self.subTest(hang.__name__):
+                self.short_lease("900 milliseconds", "2 seconds")
+                _, stuck = self.requested(f"stuck-{number}", b"pseudo_id\nSYN-L2-96%d\n" % number)
+                batch, job = self.requested(f"next-{number}", b"pseudo_id\nSYN-L2-97%d\n" % number)
+
+                def perform(db, proof, target):
+                    return hang(db) if target == stuck else self.perform(db, proof, target)
+                with self.assertLogs("qisha.modules.m00.dispatch", "WARNING") as logs:
+                    self.process(lambda: self.state(batch) == "validated", perform)
+                self.assertEqual(self.f.job(job), "succeeded|0|3|")
+                self.assertIn(f"qisha.job.{outcome} job={stuck}", str(logs.output))
+                # Nothing of a hung job is left in the database: no session, no lock, no transaction.
+                self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM pg_stat_activity WHERE usename="
+                                                        f"'{pg.WORKER}'"), ["0"])
+                self.db.rows(pg.ADMIN, f"UPDATE core.job SET run_after='infinity' WHERE id='{stuck}' AND state='ready'")
+                self.assertRegex(self.f.job(stuck), r"^(ready|leased)\|[12]\|3\|")
+                self.f.crash(stuck)
+
+    def test_a_job_that_cannot_be_closed_is_escalated(self):
+        _, job = self.requested()
+        self.claim()
+        self.db.rows(pg.ADMIN, f"UPDATE core.job SET attempts=2 WHERE id='{job}'")
+        self.f.crash(job)
+        self.db.rows(pg.ADMIN, f"""
+            CREATE FUNCTION f05_03_test.refuse() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'SYN-L2-913 refused'; END $$;
+            CREATE TRIGGER aa_refuse AFTER UPDATE ON core.job FOR EACH ROW
+                WHEN (NEW.id='{job}') EXECUTE FUNCTION f05_03_test.refuse()""")
+        self.addCleanup(self.db.rows, pg.ADMIN, "DROP FUNCTION f05_03_test.refuse() CASCADE")
+        with mock.patch("qisha.modules.m00.dispatch._ESCALATE_SECONDS", 1), \
+                self.assertLogs("qisha.modules.m00.dispatch", "WARNING") as logs:
+            self.process(lambda: any(record.levelname == "ERROR" for record in logs.records))
+        self.assertEqual(logs.records[0].levelname, "WARNING")
+        errors = [record.getMessage() for record in logs.records if record.levelname == "ERROR"]
+        self.assertEqual(errors, [f"qisha.job.close_failing job={job} error=RaiseException"])
+        self.assertNotIn("SYN-L2", str(logs.output))
+
+    def test_a_process_claims_only_the_types_it_performs(self):
+        _, job = self.requested()
+        claim = "SELECT job_id::text FROM app.claim_next_job(%s,%s::text[])"
+        for types in ([], ["import.commit"], ["calc.run", "calc.recompute_stale"]):
+            self.assertEqual(self.call(claim, b"0" * 32, types), [])
+        self.assertEqual(self.f.job(job), "ready|0|3|")
+        self.assertEqual(self.call(claim, b"0" * 32, ["import.commit", "import.validate"]), [(job,)])
+
+    def test_an_expired_job_is_reaped_in_its_own_tenant_only(self):
+        _, job = self.requested()
+        self.claim()
+        self.f.crash(job)
+        self.assertEqual(self.call("SELECT tenant_id::text,job_id::text FROM app.expired_jobs()"), [(pg.TENANT_A, job)])
+        reap = "SELECT outcome FROM app.reap_expired_job(%s,%s)"
+        self.assertEqual(self.call(reap, pg.TENANT_B, job), [])
+        self.assertEqual(self.f.job(job), "leased|0|3|")
+        self.assertEqual(self.call(reap, pg.TENANT_A, job), [("ready",)])
+
+    def test_a_defect_of_the_batch_fails_the_job_at_once(self):
+        from qisha.modules.m05.worker import perform
+        from qisha.modules.m06.ports import ingest_committed
+
+        def refuse(*_):
+            raise PermissionError
+        cases = {
+            "a lost row": dict(validate=lambda db, batch, rows: (self.validate(db, batch, rows)[0][1:], {"s": 1})),
+            "no snapshot": dict(validate=lambda db, batch, rows: (self.validate(db, batch, rows)[0], {})),
+            "an unverifiable destination": dict(verify_destination=refuse),
+        }
+        for number, (name, options) in enumerate(cases.items()):
+            with self.subTest(name):
+                scope = {**self.f.scope, "tenant_id": pg.TENANT_A}
+                batch = self.f.store.create(self.f.scope, self.f.template["id"], f"defect-{number}",
+                                            destination={"scope": scope, "validation": dict.fromkeys(
+                                                ("eligible", "instrument", "occurrences", "items", "assessors",
+                                                 "bounds"))})
+                self.f.upload(batch, b"pseudo_id\nSYN-L2-98%d\n" % number)
+                job = self.f.command(batch, "validate", 2, key=f"defect-{number}")
+
+                def run(db, proof, target):
+                    return perform(db, proof, target, lambda *args: True, options.get("validate", self.validate),
+                                   ingest_committed, self.f.audit,
+                                   verify_destination=options.get("verify_destination"))
+                with self.assertLogs("qisha.modules.m00.dispatch", "ERROR"):
+                    self.process(lambda: self.state(batch) == "staged", run)
+                self.assertEqual(self.f.job(job), "failed|1|3|non_retryable")
+        self.assertEqual({row.split("|")[1] for row in self.f.failures()}, {"validation_unavailable"})
+        self.f.verify_chain()
+
+    def command(self, arguments, until, settings, timeout=30):
+        """Start a worker command, wait for the condition, ask it to stop; return its status and log."""
+        windows = os.name == "nt"
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(path for path in sys.path if path), **settings}
+        process = subprocess.Popen([sys.executable, "-B", *arguments], env=environment, stderr=subprocess.PIPE,
+                                   text=True, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0)
+        try:
+            deadline = monotonic() + timeout
+            while process.poll() is None and not until() and monotonic() < deadline:
+                sleep(0.1)
+            if process.poll() is None:
+                process.send_signal(signal.CTRL_BREAK_EVENT if windows else signal.SIGTERM)
+            _, log = process.communicate(timeout=timeout)
+        finally:
+            process.kill()
+        return process.returncode, log
+
+    def test_the_worker_command_runs_until_it_is_asked_to_stop(self):
+        command = ["-m", "qisha.composition"]
+        dsn = f"host=127.0.0.1 port={self.db.port} dbname={pg.DATABASE} user="
+        settings = {"QISHA_DISPATCHER_DSN": dsn + DISPATCHER, "QISHA_WORKER_DSN": dsn + pg.WORKER}
+        for missing in settings:
+            status, log = self.command(command, lambda: False, {**settings, missing: ""})
+            self.assertEqual((status, log.strip()), (2, "missing settings: " + missing))
+            broken = "host=127.0.0.1 user=x password=SYN-SECRET-7 dbname"
+            status, log = self.command(command, lambda: False, {**settings, missing: broken})
+            self.assertEqual((status, log.strip()), (2, "unreadable settings: " + missing))
+        batch, job = self.requested()
+
+        def connected():
+            return self.db.rows(pg.ADMIN, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%claim_next_job%' "
+                                          f"AND usename='{DISPATCHER}'") == ["1"]
+        # Without an import binding the command leaves the import to a process that has one.
+        status, log = self.command(command, connected, settings)
+        self.assertEqual((status, self.f.job(job)), (0, "ready|0|3|"), log)
+        self.assertIn("qisha.worker.started imports=left", log)
+        with TemporaryDirectory() as directory:
+            deployment = Path(directory) / "deployment.py"
+            deployment.write_text("""
+import os
+import sys
+
+from qisha.composition import worker_main
+from qisha.modules.m05.lifecycle import Finding
+from qisha.modules.m05.worker import perform
+from qisha.modules.m06.ports import ingest_committed
+from qisha.modules.m12.ports import append_import_event
+
+
+def bind_imports():
+    def validate(db, batch, rows):
+        return [Finding(row["pseudo_id"], "1") for row in rows], {"synthetic": "snapshot"}
+
+    def run_worker(db, proof, job, current):
+        return perform(db, proof, job, current, validate, ingest_committed, append_import_event)
+    return run_worker, lambda *args: True
+
+
+sys.exit(worker_main(os.environ, bind_imports=bind_imports))
+""", encoding="utf-8")
+            status, log = self.command([str(deployment)], lambda: self.state(batch) == "validated", settings)
+        self.assertEqual((status, self.f.job(job)), (0, "succeeded|0|3|"), log)
+        self.assertNotIn("SYN-L2", log)
+
     def test_deterministic_error_fails_without_retry(self):
         batch, job = self.requested()
 
@@ -320,11 +494,11 @@ class DispatchTests(unittest.TestCase):
                     SET LOCAL SESSION AUTHORIZATION {DISPATCHER};
                 """)
                 if state is None:
-                    self.assertEqual(db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r").fetchone(), ("dead",))
+                    self.assertEqual(db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.tenant_id,e.job_id) r").fetchone(), ("dead",))
                 else:
                     import psycopg
                     with self.assertRaises(psycopg.Error) as error:
-                        db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r")
+                        db.execute("SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.tenant_id,e.job_id) r")
                     self.assertEqual(error.exception.sqlstate, state)
 
     def test_reaper_yields_to_a_cancellation_in_progress(self):
@@ -335,7 +509,7 @@ class DispatchTests(unittest.TestCase):
         with self.f.connect() as db, db.transaction():
             self.f.authority(db, self.f.scope, "cancel")
             db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
-            self.denied(DISPATCHER, "SELECT * FROM app.reap_expired_job(%s)", job, state="55P03")
+            self.denied(DISPATCHER, "SELECT * FROM app.reap_expired_job(%s,%s)", pg.TENANT_A, job, state="55P03")
         self.f.command(batch, "cancel", 3, key="cancel")
         self.assertEqual((self.reap(), self.f.job(job)), ([], "cancelled|2|3|"))
 
@@ -367,6 +541,12 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(self.request(path, store)[0], 404)
             self.assertEqual(self.db.rows(pg.ADMIN, "SELECT count(*) FROM audit.audit_event WHERE "
                                           f"event_type='import.denied' AND actor_id='{user}'"), ["1"])
+        # A job from before jobs had a type is still the actor's own job.
+        denials = "SELECT count(*) FROM audit.audit_event WHERE event_type='import.denied'"
+        before = self.db.rows(pg.ADMIN, denials)
+        self.db.rows(pg.ADMIN, f"UPDATE core.job SET type=NULL WHERE id='{job}'")
+        self.assertEqual(self.request(path), (200, dict(expected, type=None, state="succeeded", attempts=1)))
+        self.assertEqual(self.db.rows(pg.ADMIN, denials), before)
         self.assertEqual(self.request("/api/v1/jobs/" + str(uuid4()))[0], 404)
         self.assertEqual(self.request("/api/v1/jobs/" + job.upper())[0], 404)
 
@@ -458,7 +638,7 @@ class DispatchTests(unittest.TestCase):
         self.f.crash(job)
         with self.open(DISPATCHER) as db, db.transaction():
             with self.assertRaises(psycopg.errors.FeatureNotSupported), db.transaction():
-                db.execute("SELECT * FROM app.reap_expired_job(%s)", (job,))
+                db.execute("SELECT * FROM app.reap_expired_job(%s,%s)", (pg.TENANT_A, job))
         self.assertEqual((self.f.job(job), self.state(batch)), ("leased|2|3|", "validating"))
         self.assertEqual(self.reap(), [(job, "dead")])
 
@@ -499,15 +679,18 @@ class DispatchTests(unittest.TestCase):
         batch, first = self.requested("three", b"pseudo_id\nSYN-L2-915\n")
         self.process(lambda: self.state(batch) == "validated")
         job = self.f.command(batch, "validate", 4, key="again")
+        shape = self.f.shape()
         self.f.reapply("055_m00_job_dispatch.sql", """
             ALTER POLICY enqueue_import ON core.job
                 WITH CHECK (tenant_id=app.current_tenant() AND app.import_actor() IS NOT NULL AND state='ready');
-            DROP FUNCTION app.claim_next_job(bytea), app.expired_jobs(), app.reap_expired_job(uuid),
+            DROP FUNCTION app.claim_next_job(bytea,text[]), app.expired_jobs(), app.reap_expired_job(uuid,uuid),
                 app.heartbeat_job(text),
                 app.report_job_failure(text,text), app.import_job_status(uuid),
                 f05_03_private.lock_current_lease(text);
             ALTER TABLE core.job DROP COLUMN type;
         """)
+        self.f.reapply("072_m00_job_scope.sql", "")
+        self.f.assert_shape(shape)
         types = dict(row.split("|") for row in self.db.rows(pg.ADMIN, "SELECT id,type FROM core.job"))
         # Once a batch requested a commit, the type of its earlier jobs is ambiguous.
         self.assertEqual([types[item] for item in (commit, stopped, first, job, old)],

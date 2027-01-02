@@ -131,6 +131,9 @@ class _MemoryDefinitionStore:
     def rubric_approvable(self, skill):
         return False  # no synthetic registry or activation in memory: rubrics stay closed
 
+    def rubric_approver_independent(self, skill, approver_id):
+        return False  # no identity registry in memory
+
     def occurrence_approvable(self, skill):
         return False  # no synthetic registry or activation in memory: rubrics stay closed
 
@@ -753,6 +756,9 @@ class _DefinitionsHandler:
                         or (skill.kind == "assessment-occurrences"
                             and not self._store.occurrence_approvable(skill))):
                     return self._deny("state_conflict", actor, now, action, headers, request_id, skill=skill)
+                if (subpath == "approve" and skill.kind == "rubrics"
+                        and not self._store.rubric_approver_independent(skill, actor.user_id)):
+                    return self._deny("separation_of_duties", actor, now, action, headers, request_id, skill=skill)
             event = self._event(
                 event_type, actor, now, action, request_id=request_id,
                 skill=updated, reason=reason_code, previous=skill,

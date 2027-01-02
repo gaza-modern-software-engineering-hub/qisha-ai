@@ -214,7 +214,7 @@ class DecisionLoopApplication:
         return self._run(credentials, "R18", "R", command)
 
     def read_recommendation(self, credentials, identifier):
-        """Return an undecided draft and the entity tag that the caller's next command takes."""
+        """Return an undecided draft, or one that needs a new review, and its entity tag."""
         def command(sql, attempt):
             target = _resource(identifier)
             found = self._accept(sql.execute("SELECT app.m09_read_recommendation(%s, %s)", (
@@ -222,14 +222,16 @@ class DecisionLoopApplication:
             attempt.resource_id = target
             if self._authorize(sql, credentials, "API-C-03", found, target) is not True:
                 raise ReviewError(404, "not_found")
-            evidence = found["evidence"]
+            evidence = found.get("evidence")
+            if evidence is None:  # Its result changed, so only the state is shown.
+                return found["body"], found["etag"]
             metrics = {name: exact_metric(name, value) for name, value in sorted(evidence["metrics"].items())}
             return {**found["body"], "evidence": {**evidence, "metrics": metrics}}, found["etag"]
 
         return self._run(credentials, "R16", "R", command)
 
     def list_recommendations(self, credentials, *, state=None, assigned=False, cohort=None, cursor=None, limit=50):
-        """Return one page of undecided drafts in identifier order. The cursor is the last identifier."""
+        """Return one page of undecided drafts, and of those whose result changed, in identifier order."""
         def command(sql, _attempt):
             if state is not None and state not in DRAFT_STATES:
                 raise _invalid()
@@ -238,8 +240,13 @@ class DecisionLoopApplication:
             scopes = self._accept(sql.execute("SELECT app.m09_recommendation_scopes(%s, %s)", (
                 proof, within)).fetchone()[0])["scopes"]
             scopes = [scope for scope in scopes if self._authorize(sql, credentials, "API-C-02", scope) is True]
-            return _page(self._accept(sql.execute("SELECT app.m09_list_recommendations(%s, %s, %s, %s, %s, %s)", (
-                proof, Jsonb(scopes), state, assigned, after, limit + 1)).fetchone()[0])["data"], limit)
+            found = self._accept(sql.execute("SELECT app.m09_list_recommendations(%s, %s, %s, %s, %s, %s)", (
+                proof, Jsonb(scopes), state, assigned, after, limit + 1)).fetchone()[0])
+            page = _page(found["data"], limit)
+            if found.get("after") and not page["page"]["has_more"]:
+                # The scan stopped at its bound, so the next page starts after the last draft examined.
+                page["page"] = {"has_more": True, "next_cursor": _encode(found["after"])}
+            return page
 
         return self._run(credentials, "R16", "R", command)
 

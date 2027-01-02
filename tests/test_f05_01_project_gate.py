@@ -174,6 +174,68 @@ class ProjectGateTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("ML_NLP_IMPORT", output)
 
+    def test_undeclared_cross_module_sql_is_rejected(self):
+        read = "CREATE FUNCTION app.m06_read() RETURNS uuid LANGUAGE sql AS $$ SELECT id FROM %s $$;"
+        declared = {"consumer": "m06", "migration": "infra/local/002_m06_new.sql",
+                    "objects": [{"identifier": "core.roster_version", "owner": "m03", "access": "read"}]}
+        module = "backend/qisha/modules/m06/read.py"
+        cases = {
+            "own object": (read % "measure.run", "", {}, None),
+            "object of the same migration": ("CREATE TABLE measure.extra (id uuid);" + read % "measure.extra", "", {}, None),
+            "undeclared": (read % "core.roster_version", "", {}, "002_m06_new.sql uses core.roster_version (m03)"),
+            "declared": (read % "core.roster_version", "", {"cross_module_sql_exceptions": [declared]}, None),
+            "in a comment": ("-- core.roster_version\n" + read % "measure.run", "", {}, None),
+            "after a literal with dashes": ("SELECT '--'; " + read % "core.roster_version", "", {}, "uses core.roster_version (m03)"),
+            "in a dynamic statement": ("DO $$ BEGIN EXECUTE 'SELECT id FROM core.roster_version'; END $$;", "", {},
+                                       "uses core.roster_version (m03)"),
+            "in a rewritten definition": (r"SELECT regexp_replace('', 'FROM core\.roster_version', '');", "", {},
+                                          "uses core.roster_version (m03)"),
+            "in other letters and spaces": (read % 'CORE . "roster_version"', "", {}, "uses core.roster_version (m03)"),
+            "in the text of a comment": ("COMMENT ON TABLE measure.run IS 'Not core.roster_version; it''s apart';", "", {}, None),
+            "in a block comment": ("/* core.roster_version, isn't it */" + read % "measure.run", "", {}, None),
+            "in small letters in code": (read % "measure.run", 'Q = "select id from core.roster_version"', {},
+                                         "m06/read.py uses core.roster_version (m03)"),
+            "in a docstring": (read % "measure.run", '"""Select from core.roster_version elsewhere."""', {}, None),
+            "owner from its migration": (read % "core.cohort_note", "", {}, "uses core.cohort_note (m03)"),
+            "object without an owner": (read % "core.older", "", {}, "uses core.older (no recorded owner)"),
+            "new use in code": (read % "measure.run", 'Q = "SELECT id FROM core.roster_version"', {},
+                                "m06/read.py uses core.roster_version (m03)"),
+            "recorded use in code": (read % "measure.run", 'Q = "SELECT id FROM core.roster_version"',
+                                     {"code": {module: ["core.roster_version"]}}, None),
+            "recorded use that is gone": (read % "measure.run", "", {"code": {module: ["core.roster_version"]}},
+                                          "m06/read.py no longer uses core.roster_version"),
+        }
+        for name, (migration, code, extra, expected) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                scaffold(root)
+                write_fixture(root, module, code)
+                write_fixture(root, "infra/local/000_base.sql", "CREATE TABLE core.older (id uuid);")
+                write_fixture(root, "infra/local/001_m03_notes.sql", "CREATE TABLE core.cohort_note (id uuid);")
+                write_fixture(root, "infra/local/002_m06_new.sql", migration)
+                write_fixture(root, "backend/qisha/architecture/module_map.json", json.dumps({
+                    "modules": {"m03": {"owned_logical_records": ["core.roster_version"]},
+                                "m06": {"owned_logical_records": ["measure.run"]}},
+                    "physical_storage": [],
+                    "cross_module_sql_exceptions": extra.get("cross_module_sql_exceptions", []),
+                    "cross_module_sql_before_rule": {"migrations": ["infra/local/000_base.sql"],
+                                                     "code": extra.get("code", {})}}))
+                status, output = run_checker("--project-root", str(root))
+                self.assertEqual(status, 1 if expected else 0, output)
+                self.assertIn(expected or "PASS", output)
+
+    def test_sql_outside_the_modules_is_rejected_as_well(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scaffold(root)
+            write_fixture(root, "backend/qisha/composition.py", 'Q = "SELECT id FROM core.roster_version"')
+            write_fixture(root, "backend/qisha/architecture/module_map.json", json.dumps({
+                "modules": {"m03": {"owned_logical_records": ["core.roster_version"]}}, "physical_storage": [],
+                "cross_module_sql_exceptions": [], "cross_module_sql_before_rule": {"migrations": [], "code": {}}}))
+            status, output = run_checker("--project-root", str(root))
+        self.assertEqual(status, 1, output)
+        self.assertIn("backend/qisha/composition.py uses core.roster_version (m03)", output)
+
     def test_map_records_limits_of_architecture_evidence(self):
         path = REPO / "backend/qisha/architecture/module_map.json"
         module_map = json.loads(path.read_text(encoding="utf-8"))

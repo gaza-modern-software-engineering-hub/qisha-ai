@@ -482,6 +482,16 @@ class SkillDefinitionRegressionTests(unittest.TestCase):
             self.request("GET", f"/api/v1/definitions/unknown/{uuid4()}", actor=self.trainer),
             404, "not_found",
         )
+        # The content of recommendation rules is deferred to an institution, so no route writes one.
+        for method, path in (("POST", ""), ("GET", ""), ("GET", f"/{uuid4()}"), ("PATCH", f"/{uuid4()}"),
+                             ("POST", f"/{uuid4()}/submit"), ("POST", f"/{uuid4()}/approve")):
+            for actor in (self.trainer, self.reviewer):
+                with self.subTest(method=method, path=path):
+                    self.assert_problem(
+                        self.request(method, "/api/v1/definitions/recommendation-rules" + path, actor=actor,
+                                     body=DRAFT if method != "GET" else None, key=str(uuid4())),
+                        404, "not_found",
+                    )
 
     def test_concurrent_patch_with_same_etag_returns_one_success_and_one_412(self):
         path, etag, _ = self.create_draft()

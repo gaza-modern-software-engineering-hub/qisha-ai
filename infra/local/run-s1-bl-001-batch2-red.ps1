@@ -226,6 +226,9 @@ try {
     if ($Imports) { $schema += @('-f', 'infra/local/050_m10_passport_derivation.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/053_m10_competency.sql', '-f', 'infra/local/053_m10_competency_decisions.sql') }
     if ($Imports) { $schema += @('-f', 'infra/local/059_m10_passport_competency.sql') }
+    if ($Imports) { $schema += @('-f', 'infra/local/062_m06_observation_lineage.sql', '-f', 'infra/local/063_m05_batch_commit_record.sql',
+        '-f', 'infra/local/064_m10_passport_lineage.sql', '-f', 'infra/local/070_m14_retention_scope.sql',
+        '-f', 'infra/local/071_m11_export_history.sql', '-f', 'infra/local/072_m00_job_scope.sql') }
     if ($Triage) { $schema += @('-f', 'infra/local/017_s2_bl_015_feedback_triage.sql') }
     if ($Recommendations) { $schema += @('-f', 'infra/local/018_s2_bl_006_recommendations.sql',
                                              '-f', 'infra/local/019_s2_bl_007_abstention.sql',
@@ -245,7 +248,13 @@ try {
                        '-f', 'infra/local/044_m09_review_cycle_transitions.sql',
                        '-f', 'infra/local/056_m09_followup_application.sql',
                        '-f', 'infra/local/057_m09_loop_application.sql',
-                       '-f', 'infra/local/058_m11_decision_loop_report.sql')
+                       '-f', 'infra/local/058_m11_decision_loop_report.sql',
+                       '-f', 'infra/local/065_m05_source_correction.sql',
+                       '-f', 'infra/local/066_m09_re_review.sql',
+                       '-f', 'infra/local/067_m06_run_request.sql',
+                       '-f', 'infra/local/068_m10_appeals.sql',
+                       '-f', 'infra/local/069_m10_staff_identity.sql',
+                       '-f', 'infra/local/073_m09_review_independence.sql')
         "Migration arguments: $($successor -join ' ')" | Tee-Object -FilePath $log -Append
         Invoke-CheckedNative $psql ($connection + $successor) | Out-Null
     }
@@ -322,18 +331,22 @@ try {
         $expectedCounts = @{}
         if ($Recommendations) { $expectedCounts['test_s2_bl_006_postgres'] = 8 }
         if ($Recommendations) { $expectedCounts['test_s2_bl_007_postgres'] = 5 }
+        if ($Recommendations) { $expectedCounts['test_s2_bl_014_corrections_postgres'] = 18 }
+        if ($Recommendations) { $expectedCounts['test_s2_bl_014_re_review_postgres'] = 10 }
+        if ($Recommendations) { $expectedCounts['test_s2_bl_014_run_request_postgres'] = 9 }
+        if ($Recommendations) { $expectedCounts['test_s2_bl_014_appeals_postgres'] = 10 }
         if ($Triage) {
             $expectedCounts['test_s2_bl_015_postgres'] = 8
         }
         if ($Imports -and ($Full -or -not $Triage)) {
             $expectedCounts['test_s1_bl_003_statuses'] = 5
             $expectedCounts['test_s1_bl_025_postgres'] = 33
-            $expectedCounts['test_s1_bl_025_dispatch_postgres'] = 23
+            $expectedCounts['test_s1_bl_025_dispatch_postgres'] = 29
             $expectedCounts['test_s1_bl_027_aggregate_command_postgres'] = 2
-            $expectedCounts['test_s1_bl_027_passport_postgres'] = 21
+            $expectedCounts['test_s1_bl_027_passport_postgres'] = 24
             $expectedCounts['test_s1_bl_027_persisted_source_postgres'] = 14
             $expectedCounts['test_s1_bl_027_release_ledger_postgres'] = 36
-            $expectedCounts['test_s1_bl_027_report_export_postgres'] = 20
+            $expectedCounts['test_s1_bl_027_report_export_postgres'] = 22
             $expectedCounts['test_s1_bl_027_report_snapshot_postgres'] = 22
             $expectedCounts['test_s1_bl_027_storage_postgres'] = 2
         }

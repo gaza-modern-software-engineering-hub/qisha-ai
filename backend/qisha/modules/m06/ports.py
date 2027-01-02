@@ -98,3 +98,27 @@ def measured_run_evidence(run):
     if proof["match"] is not True or proof["state"] != "current":
         raise ValueError("current_run_unavailable")
     return run.versions["definitions"], proof["result"], measured_span(run)
+
+
+def perform_recompute(db, proof, job):
+    """Handler of calc.recompute_stale for the leased job process."""
+    from .recompute import perform_recompute as perform
+    return perform(db, proof, job)
+
+
+def perform_run(db, proof, job):
+    """Handler of calc.run for the leased job process."""
+    from .run import perform_run as perform
+    return perform(db, proof, job)
+
+
+def create_runs_app(**bindings):
+    """API-M-01 for the M&E officer of the scope."""
+    from .runs_http import create_runs_app as create
+    return create(**bindings)
+
+
+def create_run_operation(*, open_application):
+    """The status of a run for the caller who requested it."""
+    from .runs_http import create_run_operation as create
+    return create(open_application=open_application)

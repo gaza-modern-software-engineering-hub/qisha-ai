@@ -20,6 +20,9 @@ def save_run(db, scope, batch, run):
         raise ValueError("invalid_calculation_evidence")
 
     payload = run.storage_payload()
+    # A correction approved since the inputs were read would leave this run current with the old value.
+    # The lock is the one that an approval holds, so the revision cannot move before this insert commits.
+    db.execute("SELECT pg_advisory_xact_lock_shared(measure.batch_lock_key(%s))", (batch,))
     row = db.execute("""
         INSERT INTO measure.calculation_run
             (tenant_id, program_id, cohort_id, group_id, roster_version_id, id,
@@ -37,11 +40,13 @@ def save_run(db, scope, batch, run):
           AND b.destination->'scope'->>'roster_version_id' = r.id::text
           AND b.destination_digest = %s
           AND b.validation->'snapshot'->>'destination_digest' = b.destination_digest
+          AND (SELECT coalesce(max(v.revision), 0) FROM measure.observation_version v
+               WHERE (v.tenant_id, v.batch_id) = (b.tenant_id, b.id)) = %s
         ON CONFLICT (tenant_id, id) DO NOTHING
         RETURNING id
         """, (run.id, payload["manifest_sha256"], payload["snapshot_payload"],
               payload["result_payload"], *key, batch,
-              run.source["destination_sha256"])).fetchone()
+              run.source["destination_sha256"], run.observation_revision)).fetchone()
     if row is not None:
         return run
     existing = load_run(db, scope, run.id)

@@ -10,7 +10,8 @@ from uuid import uuid4
 
 import support_competency as fixtures
 
-POSTGRES = os.environ.get("QISHA_BL025_POSTGRES") == "1"
+# A person comes only from the staff identity registry, which the -Recommendations migrations hold.
+POSTGRES = os.environ.get("QISHA_BL025_POSTGRES") == os.environ.get("QISHA_BL010_PG") == "1"
 if POSTGRES:
     import psycopg
     from psycopg.types.json import Jsonb
@@ -251,6 +252,8 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
         self.addCleanup(self.h.doCleanups)
         self.h.setUp()
         self.close_environment()
+        self.persons = fixtures.StaffRegistry(self.h.fixture.connect, self.h.tenant_id)
+        self.people = {name: self.persons.bind(identity.user_id) for name, identity in self.h.identities.items()}
         self.trainer = self.h.trainer
         self.reviewer = self.h.step_up(self.h.reviewer)
         self.me = self.h.sign_in("me")
@@ -367,6 +370,42 @@ class RubricLifecyclePostgresTests(unittest.TestCase):
             self.admin("""INSERT INTO defs.rubric_activation (tenant_id, rubric_id, content_sha256,
                     authority_reference) SELECT tenant_id, id, content_sha256, 'TEST-ONLY'
                     FROM defs.skill_version WHERE id = %s""", (identifier,))
+
+    def test_a_second_account_of_the_drafter_cannot_approve(self):
+        self.register_synthetic()
+        path, etag, identifier = self.draft("rubrics", "SYN-A", fixtures.fixture_a(*self.sources()))
+        etag = self.submit(path, etag)[1]["etag"]
+        reviewer = self.h.identities["reviewer"].user_id
+        for operation, person in (("correct", self.people["trainer"]), ("revoke", self.people["trainer"])):
+            with self.subTest(operation):
+                self.persons.bind(reviewer, person, operation)
+                status, _, body = self.approve(path, etag)
+                self.assertEqual((status, body["code"]), (403, "separation_of_duties"), body)
+                self.assertEqual(self.admin("SELECT status FROM defs.skill_version WHERE id = %s", (identifier,)),
+                                 ("submitted",))
+        self.assertEqual(self.admin("""SELECT count(*) FROM audit.audit_event WHERE tenant_id = %s
+            AND event_type = 'definition.write_denied' AND outcome = 'denied'
+            AND reason_code = 'separation_of_duties'""", (self.h.tenant_id,)), (2,))
+        # Storage refuses it too, whoever writes the row.
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.admin("""UPDATE defs.skill_version SET status = 'approved', version = version + 1, approved_by = %s,
+                content_sha256 = encode(sha256(convert_to(content_canonical, 'UTF8')), 'hex') WHERE id = %s""",
+                       (reviewer, identifier))
+
+    def test_every_kind_of_approved_definition_is_frozen_whoever_writes_it(self):
+        self.register_synthetic()
+        self.approved("rubrics", "SYN-A", fixtures.fixture_a(*self.sources()))
+        approved, = self.admin("""SELECT jsonb_object_agg(kind, id) FROM (SELECT DISTINCT ON (kind) kind, id
+            FROM defs.skill_version WHERE tenant_id = %s AND status = 'approved') v""", (self.h.tenant_id,))
+        self.assertLessEqual({"skills", "instruments", "rubrics"}, set(approved))
+        changed = "content = content || '{\"title_en\": \"changed\"}', version = version + 1"
+        for kind, identifier in approved.items():
+            for change in (changed, changed + ", status = 'retired'", "approved_by = drafted_by, version = version + 1",
+                           "content_sha256 = repeat('0', 64), version = version + 1, status = 'retired'"):
+                with self.subTest(kind, change=change), self.assertRaises(psycopg.errors.CheckViolation):
+                    self.admin(f"UPDATE defs.skill_version SET {change} WHERE id = %s", (identifier,))
+            with self.subTest(kind), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                self.admin("DELETE FROM defs.skill_version WHERE id = %s", (identifier,))
 
     def test_binary_and_offset_scale_rubrics_are_approved(self):
         self.register_synthetic()

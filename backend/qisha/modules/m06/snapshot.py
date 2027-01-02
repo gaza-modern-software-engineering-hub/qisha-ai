@@ -3,6 +3,7 @@
 The caller supplies an authorized transaction and trusted M03/M04 snapshots.
 The committed destination is the fence for the roster and definition versions.
 """
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from json import dumps, loads
@@ -29,6 +30,21 @@ def create_committed_run(db, batch, *, scope, roster, definitions, applicability
     inputs, source_digest = _resolve_committed(
         db, batch, scope, roster, definitions, applicability,
     )
+    # The caller's lock still holds here, so this is the revision that the inputs were read with.
+    revision, = db.execute("""SELECT coalesce(max(v.revision),0) FROM measure.observation_version v
+        WHERE (v.tenant_id,v.batch_id)=(%s,%s)""", (scope["tenant_id"], batch)).fetchone()
+    return replace(_pinned_run(inputs, batch, source_digest, scope, definitions), observation_revision=revision)
+
+
+def create_run(batch, destination, digest, validated, rows, *, scope, roster, definitions):
+    """Pin a run from rows that the caller read under its own authority: (cells, record id, row locator)."""
+    key, eligible = _eligible(scope, roster, definitions)
+    inputs, source_digest = _resolve(destination, digest, validated, rows, key=key, scope=scope, eligible=eligible,
+                                     definitions=definitions, applicability=None)
+    return _pinned_run(inputs, batch, source_digest, scope, definitions)
+
+
+def _pinned_run(inputs, batch, source_digest, scope, definitions):
     return CalculationRun.create(snapshot={
         **inputs,
         "scope": scope,
@@ -43,7 +59,8 @@ def create_committed_run(db, batch, *, scope, roster, definitions, applicability
     })
 
 
-def _resolve_committed(db, batch, scope, roster, definitions, applicability):
+def _eligible(scope, roster, definitions):
+    """Return the scope key and the eligible members by pseudonym, or refuse the snapshots."""
     key = roster_scope_key(scope)
     if (key is None or roster.get("status") != "frozen"
             or roster_scope_key(roster.get("scope")) != key
@@ -60,12 +77,18 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
                 or eligible.setdefault(pseudo, (subject, member["eligible"]))
                 != (subject, member["eligible"])):
             raise ValueError("inconsistent_roster_membership")
-    eligible = {pseudo: subject for pseudo, (subject, allowed) in eligible.items() if allowed}
+    return key, {pseudo: subject for pseudo, (subject, allowed) in eligible.items() if allowed}
 
+
+def _resolve_committed(db, batch, scope, roster, definitions, applicability):
+    key, eligible = _eligible(scope, roster, definitions)
+    # Shared with the approval of a correction, which marks the saved runs of this batch stale. Hold
+    # it until the run is saved, so that a run cannot be missed by a concurrent approval.
+    db.execute("SELECT pg_advisory_xact_lock_shared(measure.batch_lock_key(%s))", (batch,))
     rows = db.execute("""
         SELECT b.destination, b.destination_digest,
                b.validation->'snapshot'->>'destination_digest',
-               sr.cells, sr.id::text, o.row_locator
+               coalesce(latest.cells, sr.cells), sr.id::text, o.row_locator
         FROM "import".import_batch b
         LEFT JOIN measurement.observation o
           ON (o.tenant_id,o.batch_id)=(b.tenant_id,b.id)
@@ -74,13 +97,22 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
         LEFT JOIN "import".source_record sr
           ON (sr.tenant_id,sr.batch_id,sr.row_locator)
            = (o.tenant_id,o.batch_id,o.row_locator)
+        LEFT JOIN LATERAL (
+            SELECT v.cells FROM measure.observation_version v
+            WHERE (v.tenant_id,v.batch_id,v.row_locator)=(o.tenant_id,o.batch_id,o.row_locator)
+            ORDER BY v.obs_version DESC LIMIT 1) latest ON true
         WHERE b.tenant_id=%s AND b.program_id=%s AND b.cohort_id=%s
           AND b.id=%s AND b.state='committed'
         ORDER BY o.row_locator
         """, (*key[:3], batch)).fetchall()
     if not rows or not rows[0][0]:
         raise PermissionError("committed_snapshot_unavailable")
-    destination, digest, validated = rows[0][:3]
+    return _resolve(*rows[0][:3], [row[3:] for row in rows], key=key, scope=scope, eligible=eligible,
+                    definitions=definitions, applicability=applicability)
+
+
+def _resolve(destination, digest, validated, rows, *, key, scope, eligible, definitions, applicability):
+    """Check a committed destination against its approved definitions and return the engine inputs."""
     encoded = dumps(destination, sort_keys=True, separators=(",", ":"), allow_nan=False)
     versions = definitions["versions"]
     validation = destination["validation"]
@@ -150,9 +182,7 @@ def _resolve_committed(db, batch, scope, roster, definitions, applicability):
                      "universal": approved_rule["universal"]}
         target_value = target_spec["value"]
     observations = _committed_observations(
-        [(cells, source_record_id, row_locator)
-         for _, _, _, cells, source_record_id, row_locator in rows],
-        validation=validation, instrument=instrument, eligible=eligible,
+        rows, validation=validation, instrument=instrument, eligible=eligible,
     )
     compatibility = (*key[:2], tuple(sorted((kind, ref["id"], ref["sha256"])
                                             for kind, ref in versions.items())))

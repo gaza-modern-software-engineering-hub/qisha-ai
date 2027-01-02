@@ -120,7 +120,7 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
         if verify_destination is not None and not _matches_destination(destination, digest, tenant, program, cohort):
-            raise Conflict
+            raise ValueError("destination_unverifiable")
         rows = [r[0] for r in db.execute("""
             SELECT cells FROM "import".source_record
             WHERE tenant_id=%s AND batch_id=%s ORDER BY row_locator
@@ -134,7 +134,9 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
     except PermissionError:
         # The validator refuses its persisted input; the actor's authority is intact.
         raise ValueError("validation input rejected") from None
-    failure = False
+    # The same rows give the same defect again, so the job fails without a retry.
+    if len(findings) != len(rows) or not snapshot:
+        raise ValueError("validation result incomplete")
     with db.transaction():
         tenant, item = _load(db, proof, job)
         batch, state, version, read, trailing, prior, actor, destination, digest, program, cohort, header_order = item
@@ -152,62 +154,55 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 verified = verify_destination(db, tenant, actor, destination)
             except PermissionError:
                 verified = None
-            failure = (not _matches_destination(destination, digest, tenant, program, cohort)
-                       or verified != destination)
-        if failure:
-            prior_result = Result(**prior["result"]) if state == "commit_pending" and prior else None
-            new = finish(Batch(state, version, prior_result, job), job, version, failed=True)
-            evidence = prior
-            result = None
-        else:
-            if len(findings) != len(rows) or not snapshot:
-                raise Conflict
+            if not _matches_destination(destination, digest, tenant, program, cohort) or verified != destination:
+                raise ValueError("destination_unverifiable")
+        try:
             result = reconcile(findings, read=read, trailing=trailing)
-            reasons = {"accepted": None, "duplicate_collapsed": "EX-DUP-IDENTICAL",
-                       "quarantined_conflict": "EX-CONFLICT-QUARANTINE"}
-            codes = [reasons.get(fate, finding.reason)
-                     for finding, fate in zip(findings, result.fates)]
-            if any(fate != "accepted" and not code
-                   for fate, code in zip(result.fates, codes)):
-                raise Conflict
-            evidence = {"result": asdict(result), "snapshot": snapshot, "reasons": codes}
-            if state == "validating":
-                # Refresh diagnostics: stale codes never survive revalidation.
-                db.execute('DELETE FROM "import".row_diagnostic '
-                           'WHERE tenant_id=%s AND batch_id=%s', (tenant, batch))
-                for diagnostic in diagnostic_rows(findings, result.fates, codes, rows, header_order):
-                    db.execute(
-                        'INSERT INTO "import".row_diagnostic (tenant_id,batch_id,row_locator,'
-                        'column_position,permitted_header,reason_code,fate) '
-                        'VALUES (%s,%s,%s,%s,%s,%s,%s)', (tenant, batch, *diagnostic))
-                new = finish(Batch(state, version, job=job), job, version, result)
+        except Conflict:
+            raise ValueError("validation result invalid") from None
+        reasons = {"accepted": None, "duplicate_collapsed": "EX-DUP-IDENTICAL",
+                   "quarantined_conflict": "EX-CONFLICT-QUARANTINE"}
+        codes = [reasons.get(fate, finding.reason)
+                 for finding, fate in zip(findings, result.fates)]
+        if any(fate != "accepted" and not code
+               for fate, code in zip(result.fates, codes)):
+            raise ValueError("reason missing")
+        evidence = {"result": asdict(result), "snapshot": snapshot, "reasons": codes}
+        if state == "validating":
+            # Refresh diagnostics: stale codes never survive revalidation.
+            db.execute('DELETE FROM "import".row_diagnostic '
+                       'WHERE tenant_id=%s AND batch_id=%s', (tenant, batch))
+            for diagnostic in diagnostic_rows(findings, result.fates, codes, rows, header_order):
+                db.execute(
+                    'INSERT INTO "import".row_diagnostic (tenant_id,batch_id,row_locator,'
+                    'column_position,permitted_header,reason_code,fate) '
+                    'VALUES (%s,%s,%s,%s,%s,%s,%s)', (tenant, batch, *diagnostic))
+            new = finish(Batch(state, version, job=job), job, version, result)
+            _record_statuses(db, tenant, batch, new.version, findings,
+                             result, codes, "validation")
+        elif state == "commit_pending" and prior:
+            stale = prior != loads(dumps(evidence, allow_nan=False))
+            # A validation performed before the quarantine migration may
+            # have conflict fates without the corresponding durable cases.
+            if not stale and "quarantined_conflict" in result.fates:
+                quarantined = db.execute("""
+                    SELECT count(*) FROM "import".quarantine_case_record
+                    WHERE tenant_id=%s AND batch_id=%s
+                """, (tenant, batch)).fetchone()[0]
+                stale = quarantined != result.fates.count("quarantined_conflict")
+            new = finish(Batch(state, version, Result(**prior["result"]), job),
+                         job, version, failed=stale)
+            if stale:
+                evidence = prior
+            if not stale:
                 _record_statuses(db, tenant, batch, new.version, findings,
-                                 result, codes, "validation")
-            elif state == "commit_pending" and prior:
-                stale = prior != loads(dumps(evidence, allow_nan=False))
-                # A validation performed before the quarantine migration may
-                # have conflict fates without the corresponding durable cases.
-                if not stale and "quarantined_conflict" in result.fates:
-                    quarantined = db.execute("""
-                        SELECT count(*) FROM "import".quarantine_case_record
-                        WHERE tenant_id=%s AND batch_id=%s
-                    """, (tenant, batch)).fetchone()[0]
-                    stale = quarantined != result.fates.count("quarantined_conflict")
-                new = finish(Batch(state, version, Result(**prior["result"]), job),
-                             job, version, failed=stale)
-                if stale:
-                    evidence = prior
-                if not stale:
-                    _record_statuses(db, tenant, batch, new.version, findings,
-                                     result, codes, "commit")
-            else:
-                raise Conflict
+                                 result, codes, "commit")
+        else:
+            raise Conflict
         changed = db.execute("""
             UPDATE "import".import_batch SET state=%s,version=%s,validation=%s
             WHERE tenant_id=%s AND id=%s AND version=%s AND job_id=%s
-        """, (new.state, new.version,
-              Jsonb(evidence) if evidence is not None else None,
-              tenant, batch, version, job))
+        """, (new.state, new.version, Jsonb(evidence), tenant, batch, version, job))
         if changed.rowcount != 1:
             raise Conflict
         if new.state == "committed":
@@ -219,4 +214,4 @@ def perform(db, proof, job, current, validate, ingest_committed, audit, *, verif
                 or current(db, tenant, actor, batch, state) is not True):
             raise PermissionError
         db.execute("SELECT app.complete_job(%s)", (job,))
-        return {new.state: len(rows)} if failure else dict(result.counts)
+        return dict(result.counts)

@@ -15,7 +15,7 @@ _FILE = (("Content-Disposition", 'attachment; filename="qisha_aggregate_SYNTHETI
 _REFUSALS = {"unauthenticated": (401, "unauthenticated"), "csrf_rejected": (403, "csrf_rejected"),
              "forbidden": (403, "forbidden"), "export_grant_required": (403, "forbidden"),
              "step_up_required": (403, "reauth_required"), "not_found": (404, "not_found"),
-             "report_withheld": (409, "state_conflict")}
+             "report_withheld": (409, "state_conflict"), "unavailable": (503, "unavailable")}
 
 
 def _deny(refusal):
@@ -31,13 +31,13 @@ def create_exports_app(*, open_application, session_policy, retry_after=None):
     """
     service = ExportService(open_application=open_application)
 
-    def limit_rate(environ, proof, route, action):
+    def limit_rate(environ, proof, route, action, policy_version, report_id=None):
         seconds = None if retry_after is None else retry_after(environ, route, None)
         if seconds is None:
             return
         if type(seconds) is not int or seconds < 1:
             raise ValueError("invalid delay from rate limiter")
-        refusal = service.limited(proof, action)
+        refusal = service.limited(proof, action, policy_version, report_id)
         if refusal != "rate_limited":
             _deny(refusal)
         raise _Refused(429, "rate_limited", (("Retry-After", str(seconds)),))
@@ -51,11 +51,11 @@ def create_exports_app(*, open_application, session_policy, retry_after=None):
             raise _Refused(405, "method_not_allowed")
         headers = {key[5:].replace("_", "-").lower(): value
                    for key, value in environ.items() if key.startswith("HTTP_")}
-        normalized, proof, csrf, _ = postgres_request_context(headers, session_policy)
+        normalized, proof, csrf, policy_version = postgres_request_context(headers, session_policy)
         if normalized is None or not proof:
             raise _Refused(401, "unauthenticated")
         limit_rate(environ, proof, (method, "/api/v1/reports/{id}/exports" if match else _HISTORY),
-                   "X" if match else "R")
+                   "X" if match else "R", policy_version, report_identifier(match.group(1)) if match else None)
         if not match:
             limit, cursor = _page(environ)
             refusal, listed = service.list(proof, limit=limit, after=cursor)

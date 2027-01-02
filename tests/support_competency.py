@@ -4,7 +4,7 @@ Neither fixture is an institutional standard, a seed or a default.
 """
 
 from copy import deepcopy
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 def _labelled(code, **fields):
@@ -239,3 +239,34 @@ def safety_ratings(*overrides, third=None):
     if third is not None:
         rows.append(rating("a9", values(third), additional=True))
     return rows
+
+
+class StaffRegistry:
+    """Binds accounts to people through the governed two-person command of the identity registry."""
+
+    def __init__(self, connect, tenant):
+        self.connect, self.tenant, self.seeded = connect, tenant, None
+
+    def _registry(self):
+        if self.seeded is None:
+            import test_s2_bl_006_postgres as baseline
+            import test_s2_bl_010_staff_identity_postgres as identity
+
+            owner = baseline.Bl006PostgresTests()
+            owner.tenant, owner.owner_proofs = UUID(str(self.tenant)), {}
+            owner.add_proof(owner.tenant, "postgres")
+            registry = identity.StaffIdentityPostgresTests()
+            registry.seed_registry(owner)
+            self.seeded = owner, registry
+        return self.seeded
+
+    def bind(self, account, person=None, operation=None):
+        known, person = person is not None, str(person or uuid4())
+        owner, registry = self._registry()
+        with self.connect() as sql:
+            owner.bind(sql)
+            prior = sql.execute("""SELECT id FROM int001_private.identity_staff_binding_event
+                WHERE account_id = %s ORDER BY revision DESC LIMIT 1""", (account,)).fetchone()
+            registry.change(sql, UUID(str(account)), UUID(person), operation or ("bind" if known else "provision"),
+                            prior[0] if prior else None)
+        return person

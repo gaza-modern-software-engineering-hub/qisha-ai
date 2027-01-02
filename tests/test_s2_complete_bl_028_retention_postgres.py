@@ -112,17 +112,18 @@ class RetentionSchedulePostgresTests(unittest.TestCase):
         self.propose(self.session())
         for role in READERS:
             with self.subTest(role=role):
-                actor = self.session(role, scoped=role != "OrgAdmin", step_up=False)
+                actor = self.session(role, step_up=False)
                 self.assertEqual(len(self.listed(actor)["data"]), 1)
                 self.assertEqual(self.denials(actor), [])
+                # R01 is read at institution scope; an assignment to one program does not carry it.
+                limited = self.session(role, scoped=True, step_up=False)
+                self.assertEqual(self.listed(limited), {"code": "forbidden"})
+                self.assertEqual(self.denials(limited), ["scope_denied"])
         for role in ("TrainingManager", "Trainer", "Trainee"):
             with self.subTest(role=role):
                 actor = self.session(role)
                 self.assertEqual(self.listed(actor), {"code": "forbidden"})
                 self.assertEqual(self.denials(actor), ["no_rule"])
-        limited = self.session(scoped=True)
-        self.assertEqual(self.listed(limited), {"code": "forbidden"})
-        self.assertEqual(self.denials(limited), ["scope_denied"])
 
     def test_database_and_canonical_policy_agree_on_who_may_propose(self):
         from qisha.modules.m01.contracts import Role

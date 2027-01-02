@@ -69,7 +69,8 @@ def _page(query):
     return limit, values.pop("cursor", None), values
 
 
-def create_results_app(*, open_application, session_policy):
+def create_results_app(*, open_application, session_policy, operation=None):
+    """operation(proof, id) gives the status of a run that the caller requested, or None."""
     service = ResultReleaseService(open_application=open_application)
 
     def dispatch(environ):
@@ -90,8 +91,20 @@ def create_results_app(*, open_application, session_policy):
             return service.runs(proof, limit=limit, after=cursor, filters=filters)
         if query:
             raise _Refused(422, "validation_failed")
-        read = service.metrics if metrics else service.run
-        return read(proof, run_id)
+        if metrics:
+            return service.metrics(proof, run_id)
+        try:
+            return service.run(proof, run_id)
+        except PermissionError as error:
+            requested = None
+            if operation is not None and str(error) == "result_unavailable":
+                try:
+                    requested = operation(proof, str(UUID(run_id)))
+                except ValueError:
+                    pass
+            if requested is None:
+                raise
+            return requested
 
     return problem_app(lambda environ: (200, dispatch(environ), ()),
                        "results_request_failed")

@@ -1,4 +1,4 @@
-"""Upgrade of a populated preceding schema with migrations 025 to 027, 041, 043 and 044."""
+"""Upgrade of a populated preceding schema with the review, action, correction and appeal migrations."""
 
 import gc
 import hashlib
@@ -28,7 +28,9 @@ MIGRATIONS = tuple(LOCAL / name for name in (
     "027_s2_bl_009_action_creation.sql", "041_m09_followup_commands.sql",
     "043_m08_generation_provenance.sql", "044_m09_review_cycle_transitions.sql",
     "056_m09_followup_application.sql", "057_m09_loop_application.sql",
-    "058_m11_decision_loop_report.sql",
+    "058_m11_decision_loop_report.sql", "065_m05_source_correction.sql", "066_m09_re_review.sql",
+    "067_m06_run_request.sql", "068_m10_appeals.sql", "069_m10_staff_identity.sql",
+    "073_m09_review_independence.sql",
 ))
 PREFLIGHT = LOCAL / "preflight_s2_bl_010_upgrade.sql"
 DATABASE = "qisha_f05_03_test"
@@ -221,6 +223,11 @@ class PopulatedUpgradeTests(unittest.TestCase):
         self.assertGreater(before["audit", "audit_event"][0], 0)
         psql("-1", "-v", "ON_ERROR_STOP=1", *(value for path in MIGRATIONS for value in ("-f", str(path))))
         after, current = self.contents(), self.privileges()
+        # 069 replaces this table with the staff registry, and only while it is empty.
+        retired = "competency", "person_binding"
+        self.assertEqual(before.pop(retired)[0], 0)
+        self.assertNotIn(retired, after)
+        granted = {name: value for name, value in granted.items() if ".".join(retired) not in name}
         # 058 adds one column to the stored reports and changes nothing else in them.
         table = "gov", "report_snapshot"
         self.assertEqual((before.pop(table)[0], after.pop(table)[0]), (1, 1))
@@ -238,7 +245,7 @@ class PopulatedUpgradeTests(unittest.TestCase):
                              "m08_link_no_feedback", "m09_coordinate",
                              "m09_decide_review", "m09_record_loop_event", "m09_create_action", "m09_action_scopes",
                              "m09_list_actions", "m09_read_action", "m09_recommendation_scopes",
-                             "m09_list_recommendations", "m09_read_recommendation")})
+                             "m09_list_recommendations", "m09_read_recommendation", "m09_read_undecided")})
         added = after.keys() - before.keys()
         # Only the approved reason catalogue arrives with rows. It is no history and no authority.
         self.assertEqual({table: after[table][0] for table in added if after[table][0]},

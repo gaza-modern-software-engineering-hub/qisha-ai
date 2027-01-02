@@ -1,5 +1,6 @@
 """Disposable loopback integration using the F05-03 identity check."""
 import os
+import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
@@ -568,15 +569,55 @@ class StorageTests(unittest.TestCase):
         self.refused(pg.ADMIN, insert % "NULL,1,'raw_score'", "23502")
         self.refused(pg.APP, insert % "'rejected',1,'raw_score'", "42501")
 
+    # What later migrations attach to the job table. Function bodies are indented, so they never match.
+    LATER = re.compile(r"^(?:CREATE (?:(TRIGGER) (\w+)[^;]*? ON (\S+)|(POLICY) (\w+) ON (\S+))|ALTER TABLE core\.job|"
+                       r"ALTER POLICY \w+ ON core\.job|GRANT [^;]*? ON core\.job)\b[^;]*;", re.MULTILINE)
+
+    def shape(self):
+        """Every trigger, policy, constraint, function and column of the schema, with who may use it."""
+        return self.db.rows(pg.ADMIN, """
+            WITH space AS (SELECT oid FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema')
+            SELECT jsonb_build_array('trigger', tgname, pg_get_triggerdef(t.oid)) FROM pg_trigger t
+                JOIN pg_class c ON c.oid = tgrelid WHERE NOT tgisinternal AND relnamespace IN (SELECT oid FROM space)
+            UNION ALL SELECT jsonb_build_array('policy', p) FROM pg_policies p
+            UNION ALL SELECT jsonb_build_array('constraint', conrelid::regclass, conname, pg_get_constraintdef(oid))
+                FROM pg_constraint WHERE connamespace IN (SELECT oid FROM space)
+            UNION ALL SELECT jsonb_build_array('function', oid::regprocedure,
+                md5(replace(pg_get_functiondef(oid), chr(13), '')),
+                (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(proacl) a))
+                FROM pg_proc WHERE pronamespace IN (SELECT oid FROM space) AND prokind = 'f'
+            UNION ALL SELECT jsonb_build_array('column', attrelid::regclass, attname, format_type(atttypid, atttypmod),
+                attnotnull, (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(attacl) a))
+                FROM pg_attribute JOIN pg_class c ON c.oid = attrelid
+                WHERE attnum > 0 AND NOT attisdropped AND relnamespace IN (SELECT oid FROM space)
+            ORDER BY 1""")
+
+    def assert_shape(self, expected):
+        changed = sorted(set(self.shape()) ^ set(expected))
+        if changed:
+            raise AssertionError("The upgrade changed the schema:\n" + "\n".join(changed)[:4000])
+
     def reapply(self, name, undo):
         """Return the populated schema to its previous shape, then upgrade it."""
         import psycopg
         from pathlib import Path
-        migration = Path(__file__).parents[1] / "infra/local" / name
+        folder = Path(__file__).parents[1] / "infra/local"
+        migration = folder / name
+        later = [found for table, source in (("recompute_request", "062_m06_observation_lineage.sql"),
+                                             ("run_request", "067_m06_run_request.sql"))
+                 if self.db.rows(pg.ADMIN, f"SELECT to_regclass('measure.{table}')") != [""]
+                 for found in self.LATER.finditer((folder / source).read_text(encoding="utf-8"))
+                 if re.search(r"core\.job\b|job_closed_here", found[0])]
         with psycopg.connect(host="127.0.0.1", port=self.db.port, dbname=pg.DATABASE,
                              user=pg.ADMIN, autocommit=True) as db, db.transaction():
+            for found in later:
+                kind, label, table = [part for part in found.groups() if part] or (None,) * 3
+                if kind:
+                    db.execute(f"DROP {kind} {label} ON {table}")
             db.execute(undo)
             db.execute(migration.read_text(encoding="utf-8"))
+            for found in later:
+                db.execute(found[0])
             self.assertEqual(db.execute("SELECT current_user::text").fetchone()[0], pg.ADMIN)
 
     def upgrade_diagnostics(self):
@@ -591,7 +632,9 @@ class StorageTests(unittest.TestCase):
 
     def test_migration_upgrades_populated_diagnostics(self):
         batch, counts = self.validated()
+        shape = self.shape()
         self.upgrade_diagnostics()
+        self.assert_shape(shape)
         # The order of a file staged before the upgrade is unknown, never guessed.
         self.assertEqual(self.store.read(self.scope, batch, "diagnostics"), [dict(
             row_locator=2, column_position=None, permitted_header=None,
@@ -710,7 +753,7 @@ class StorageTests(unittest.TestCase):
 
     def reap(self):
         """Handle one expired lease as the dispatcher login; return its outcome and warnings."""
-        result = self.db.query("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r")
+        result = self.db.query("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.tenant_id,e.job_id) r")
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip(), result.stderr
 
@@ -792,7 +835,7 @@ class StorageTests(unittest.TestCase):
         with self.connect() as db, db.transaction():
             self.authority(db, self.scope, "cancel")
             db.execute('SELECT 1 FROM "import".import_batch WHERE id=%s FOR UPDATE', (batch,))
-            self.db.rejected("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.job_id) r", "55P03")
+            self.db.rejected("qisha_dispatcher", "SELECT r.outcome FROM app.expired_jobs() e, LATERAL app.reap_expired_job(e.tenant_id,e.job_id) r", "55P03")
         self.assertEqual(self.job(job), "leased|2|3|")
         self.command(batch, "cancel", 3, key="cancel")
         self.assertEqual(self.job(job), "cancelled|2|3|")
@@ -802,6 +845,7 @@ class StorageTests(unittest.TestCase):
         batch, counts = self.validated()
         job = self.command(batch, "commit", 4, counts, "commit")
         self.lease(job)
+        shape = self.shape()
         self.reapply("054_m05_job_attempt_bound.sql", """
             DROP TRIGGER job_closed ON core.job;
             DROP TRIGGER job_outcome ON "import".import_batch;
@@ -826,6 +870,7 @@ class StorageTests(unittest.TestCase):
                     AND lease_digest IS NOT NULL AND lease_expires_at IS NOT NULL
                     AND ((state='succeeded') = (completed_xid IS NOT NULL))));
         """)
+        self.assert_shape(shape)
         self.assertEqual(self.job(job), "leased|0|3|")
         self.crash(job)
         self.work(job)

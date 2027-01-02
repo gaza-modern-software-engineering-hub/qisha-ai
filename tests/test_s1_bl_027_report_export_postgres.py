@@ -398,7 +398,8 @@ class ReportExportPostgresTests(unittest.TestCase):
                   FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
                  WHERE n.nspname IN ('app','m11_private') AND p.proname LIKE '%%export%%' AND %s""", True)
             self.assertEqual({row[0] for row in rows}, {
-                "m11_authorize_export", "m11_commit_export", "m11_list_exports", "refuse_export", "check_export_grant"})
+                "m11_authorize_export", "m11_commit_export", "m11_list_exports", "refuse_export", "refuse_report_export",
+                "check_export_grant"})
             for name, definer, config, owner, everyone, application in rows:
                 with self.subTest(name):
                     self.assertEqual((config, owner, everyone), (["search_path=pg_catalog"], "qisha_f05_03_owner", False))
@@ -505,24 +506,28 @@ class ReportExportPostgresTests(unittest.TestCase):
         def check(requests):
             from qisha.modules.m11 import release_postgres
             rows, reports = self._two_reports(requests)
-            broken, real = reports[0]["context"]["run_ref"], release_postgres.member_evidence
+            real = release_postgres.member_evidence
+            for hidden in (0, 1):
+                broken = reports[hidden]["context"]["run_ref"]
 
-            def evidence(request, row):
-                if request["run_id"] == broken:
-                    raise ValueError("release_evidence_mismatch")
-                return real(request, row)
+                def evidence(request, row):
+                    if request["run_id"] == broken:
+                        raise ValueError("release_evidence_mismatch")
+                    return real(request, row)
 
-            with mock.patch.object(release_postgres, "member_evidence", side_effect=evidence):
-                self.assertEqual(self.call("GET", "/reports/" + reports[0]["id"])[2], {"state": "withheld"})
-                for session in (self.proof, self.org_admin):
-                    self.assertEqual(self._history(session=session)[2], {**EMPTY, "data": rows[1:]})
-                    first = self._history(session=session, query="limit=1")[2]
-                    self.assertEqual((first["data"], first["page"]["has_more"]), ([], True))
-                    cursor = first["page"]["next_cursor"]
-                    # A position between the two rows that names neither.
-                    self.assertTrue(rows[0]["id"] < cursor < rows[1]["id"])
-                    self.assertEqual(self._history(session=session, query="limit=1&cursor=" + cursor)[2],
-                                     {**EMPTY, "data": rows[1:]})
+                with self.subTest(hidden=hidden), mock.patch.object(
+                        release_postgres, "member_evidence", side_effect=evidence):
+                    self.assertEqual(self.call("GET", "/reports/" + reports[hidden]["id"])[2], {"state": "withheld"})
+                    # Neither an empty page nor "there is more" says that another export exists.
+                    for session in (self.proof, self.org_admin):
+                        for query in ("limit=200", "limit=1"):
+                            self.assertEqual(self._history(session=session, query=query)[2],
+                                             {**EMPTY, "data": [rows[1 - hidden]]})
+                    # Too many reports that the ledger shows and the replay does not: a fault, not a page.
+                    with mock.patch("qisha.modules.m11.export_postgres._MAX_WITHHELD", 0, create=True), \
+                            self.assertLogs("qisha.modules.m11.export_postgres", "ERROR") as logs:
+                        self._refused(self._history(query="limit=200"), 503, "unavailable")
+                    self.assertNotIn(reports[hidden]["id"], str(logs.output))
 
         self._with_app(check, evidence={0: MIXED, 1: MIXED})
 
@@ -536,19 +541,20 @@ class ReportExportPostgresTests(unittest.TestCase):
             rows = self._history()[2]["data"]
             self.assertEqual((len(rows), rows), (5, sorted(rows, key=lambda row: row["id"])))
             self.assertEqual(self._source_events()[0], accesses + 2)
-            first = rows[0]["report_id"]
-            cut = next(index for index, row in enumerate(rows) if row["report_id"] != first)
-            with mock.patch("qisha.modules.m11.export_postgres._MAX_EXAMINED", 1):
-                page = self._history(query="limit=200")[2]
-            self.assertEqual(page, {"data": rows[:cut], "page": {
-                "has_more": True, "next_cursor": rows[cut - 1]["id"]}})
-            self.assertEqual(self._source_events()[0], accesses + 3)
-            seen, query = [], "limit=2"
-            while query:
-                page = self._history(query=query)[2]
-                seen += page["data"]
-                query = page["page"]["has_more"] and "limit=2&cursor=" + page["page"]["next_cursor"]
-            self.assertEqual(seen, rows)
+            for bound, limit in ((50, 2), (1, 200), (1, 1)):
+                with self.subTest(bound=bound, limit=limit), mock.patch(
+                        "qisha.modules.m11.export_postgres._MAX_EXAMINED", bound):
+                    seen, query = [], "limit=%d" % limit
+                    while query:
+                        before = self._source_events()[0]
+                        page = self._history(query=query)[2]
+                        self.assertLessEqual(self._source_events()[0] - before, 2)
+                        self.assertTrue(page["data"])
+                        seen += page["data"]
+                        self.assertEqual(page["page"]["next_cursor"],
+                                         seen[-1]["id"] if page["page"]["has_more"] else None)
+                        query = page["page"]["has_more"] and "limit=%d&cursor=%s" % (limit, seen[-1]["id"])
+                    self.assertEqual(seen, rows)
 
         self._with_app(check, evidence={0: MIXED, 1: MIXED})
 
@@ -590,6 +596,37 @@ class ReportExportPostgresTests(unittest.TestCase):
             self.assertEqual(self._history(session=self.org_admin)[2], {**EMPTY, "data": kept})
 
         self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_history_replays_no_report_that_the_ledger_already_hides(self):
+        def check(requests):
+            self._two_reports(requests)
+            accesses = self._source_events()[0]
+            self._admin("UPDATE core.cohort SET period=daterange(lower(period),upper(period)+1) "
+                        "WHERE tenant_id=%s AND id=%s", self.client.tenant_id, self.client.cohort_id)
+            self.assertEqual(self._history(query="limit=1")[2], EMPTY)
+            self.assertEqual(self._source_events()[0], accesses)
+
+        self._with_app(check, evidence={0: MIXED, 1: MIXED})
+
+    def test_a_refused_export_names_the_report_and_the_release_it_rests_on(self):
+        def check(requests):
+            report, grant = self._ready(requests)
+            release = str(self._admin("SELECT release_id FROM gov.report_snapshot WHERE id=%s", report["id"])[0][0])
+            unknown = str(uuid4())
+            self._revoke(grant)
+            self._refused(self._export(report, grant), 403, "forbidden", "export_grant_required")
+            self._refused(self._export({"id": unknown}, grant), 404, "not_found", "not_found")
+            self.limit = lambda route: 7
+            self._refused(self._export(report, grant), 429, "rate_limited", "rate_limited")
+            recorded = lambda reason: self._admin(
+                "SELECT jsonb_build_array(resource_id,reference,policy_version) FROM audit.audit_event WHERE "
+                "outcome='denied' AND resource_type='R23' AND reason_code=%s AND tenant_id=%s",
+                reason, self.client.tenant_id)[0][0]
+            self.assertEqual(recorded("export_grant_required"), [report["id"], release, "qisha-access-matrix-1.0.0"])
+            self.assertEqual(recorded("not_found"), [unknown, None, "qisha-access-matrix-1.0.0"])
+            self.assertEqual(recorded("rate_limited"), [report["id"], None, "qisha-access-matrix-1.0.0"])
+
+        self._with_app(check)
 
     def test_history_closes_with_the_duty(self):
         def check(requests):

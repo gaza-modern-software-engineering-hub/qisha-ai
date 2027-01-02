@@ -83,6 +83,13 @@ class PassportFixture:
         self.assertNotIn("code", answer)
         return self.session("Trainee", user=UUID(answer["user"]["id"]), program=program or self.program)
 
+    def activate(self, tenant=None):
+        """Positive evidence that the tenant is institutional, as the maintainer's activation leaves it."""
+        with self.fixture.connect() as db:
+            db.execute("SET LOCAL session_replication_role=replica")
+            db.execute("INSERT INTO defs.rubric_activation (tenant_id,rubric_id,content_sha256,authority_reference) "
+                       "VALUES (%s,%s,%s,'TEST-ONLY')", (tenant or self.tenant, uuid4(), "0" * 64))
+
     def read(self, actor):
         with self.application(actor.proof) as db:
             return db.execute(READ, (actor.proof,)).fetchone()[0]
@@ -280,6 +287,18 @@ class TraineeAccountPostgresTests(PassportFixture, unittest.TestCase):
 
         status, body = call(actor)
         self.assertEqual((status, body["trainee_pseudo_id"], body["projection"]), (200, pseudo, "P-OWN"))
+        # A tenant that nobody registered or activated stays labelled synthetic.
+        self.assertIs(body["meta"]["synthetic"], True)
+        self.activate(self.fixture.foreign)
+        self.assertIs(call(actor)[1]["meta"]["synthetic"], True)
+        self.activate()
+        self.assertIs(call(actor)[1]["meta"]["synthetic"], False)
+        # Both gates exclude each other; if both were ever recorded, the label stays on.
+        with self.fixture.connect() as db:
+            db.execute("SET LOCAL session_replication_role=replica")
+            db.execute("INSERT INTO defs.synthetic_tenant (tenant_id,registered_reference) VALUES (%s,'TEST-ONLY')",
+                       (self.tenant,))
+        self.assertIs(call(actor)[1]["meta"]["synthetic"], True)
         status, body = call(manager)
         self.assertEqual((status, body["code"]), (403, "forbidden"))
         self.assertEqual(self.denials(manager), [("R", "no_rule")])
@@ -628,6 +647,106 @@ class PassportDerivationPostgresTests(PassportFixture, unittest.TestCase):
                         self.assertEqual({**shown[dimension], "source_ref": None},
                                          {**before[dimension], "source_ref": None})
         self.with_runs(check)
+
+    def record_commit(self, batch, sequence, occasions, *, attributed=True, trainee):
+        """The record that the worker's commit writes, for a batch that a test copied."""
+        with self.fixture.connect() as db:
+            db.execute("SET LOCAL session_replication_role=replica")
+            for table in ("batch_commit_member", "batch_commit"):
+                db.execute(f'DELETE FROM "import".{table} WHERE batch_id=%s', (batch,))
+            db.execute('INSERT INTO "import".batch_commit VALUES (%s,%s,%s,%s,%s)',
+                       (self.tenant, batch, self.program, sequence, attributed))
+            db.execute('INSERT INTO "import".batch_commit_member VALUES (%s,%s,%s,%s)',
+                       (self.tenant, batch, str(trainee), occasions))
+
+    def test_the_commit_records_order_and_occasions(self):
+        def check(admin):
+            rows = self.query("""SELECT c.batch_id,c.attributed,m.trainee_id,m.occasions
+                FROM "import".batch_commit c JOIN "import".batch_commit_member m USING (tenant_id,batch_id)
+                JOIN measure.calculation_run r ON (r.tenant_id,r.batch_id)=(c.tenant_id,c.batch_id)
+                WHERE r.id=%s""", self.requests[0]["run_id"])
+            self.assertEqual({(row[1], row[2], tuple(row[3])) for row in rows}, set(zip(
+                (True,) * 3, map(str, self.members(0)), (("post",), ("pre",), ("post", "pre")))))
+            order = [self.query('SELECT c.commit_seq FROM "import".batch_commit c JOIN measure.calculation_run r '
+                                "ON (r.tenant_id,r.batch_id)=(c.tenant_id,c.batch_id) WHERE r.id=%s",
+                                request["run_id"])[0][0] for request in self.requests[:2]]
+            self.assertLess(*order)
+        self.with_runs(check, evidence={0: [(None, "85"), ("70", None), ("30", "80")]})
+
+    def test_only_a_recorded_pre_then_post_split_releases_the_later_batch(self):
+        def check(admin):
+            trainee = self.members(0)[0]
+            actor = self.trainee(admin, trainee)
+            alone = self.dimensions(actor)
+            self.assertEqual((alone["learning_improvement"]["reason_code"], alone["threshold_attainment"]["status"]),
+                             ("EX-MISSING-PRE", "attained"))
+            shown, = self.query('SELECT c.commit_seq FROM "import".batch_commit c JOIN measure.calculation_run r '
+                                "ON (r.tenant_id,r.batch_id)=(c.tenant_id,c.batch_id) WHERE r.id=%s",
+                                self.requests[0]["run_id"])[0]
+            before, after = shown - 1000, shown + 1000
+            batch = self.copy_batch(0, same_assessment=True)
+            # A batch without a commit record proves nothing.
+            self.assert_withheld(actor)
+            self.record_commit(batch, before, ["pre"], trainee=trainee)
+            self.assertEqual(self.dimensions(actor), alone)
+            for name, sequence, occasions, options in (
+                    ("post again", before, ["post"], {}), ("both", before, ["post", "pre"], {}),
+                    ("pre after post", after, ["pre"], {}), ("post later", after, ["post"], {}),
+                    ("unattributed row", before, ["pre"], {"attributed": False}),
+                    ("no row of the trainee", before, ["pre"], {"trainee": self.members(0)[1]})):
+                with self.subTest(name):
+                    self.record_commit(batch, sequence, occasions, **{"trainee": trainee, **options})
+                    self.assert_withheld(actor)
+            # Another occurrence, or another definition version, is not the same assessment.
+            self.record_commit(batch, before, ["pre"], trainee=trainee)
+            for path, value in (("{validation,occurrences,pre}", str(uuid4())), ("{versions,extra}", "x"),
+                                ("{scope,group_id}", str(uuid4()))):
+                with self.subTest(path), self.fixture.connect() as db:
+                    db.execute("SET LOCAL session_replication_role=replica")
+                    original, = db.execute('SELECT destination FROM "import".import_batch WHERE id=%s',
+                                           (batch,)).fetchone()
+                    db.execute('UPDATE "import".import_batch SET destination=jsonb_set(destination,%s,'
+                               "to_jsonb(%s::text)) WHERE id=%s", (path, value, batch))
+                    db.commit()
+                    self.assert_withheld(actor)
+                    db.execute("SET LOCAL session_replication_role=replica")
+                    db.execute('UPDATE "import".import_batch SET destination=%s::jsonb WHERE id=%s',
+                               (json.dumps(original), batch))
+            self.assertEqual(self.dimensions(actor), alone)
+            # One unexplained batch beside the recorded split withholds everything again.
+            self.copy_batch(0, same_assessment=True)
+            self.assert_withheld(actor)
+        self.with_runs(check, evidence={0: [(None, "85")] * 6})
+
+    def test_the_read_is_bounded_when_many_batches_bear_on_one_trainee(self):
+        from time import perf_counter
+
+        def check(admin):
+            trainee = self.members(0)[0]
+            actor = self.trainee(admin, trainee)
+            alone = self.dimensions(actor)
+
+            def fastest():
+                spent = []
+                for _ in range(3):
+                    start = perf_counter()
+                    record = self.dimensions(actor)
+                    spent.append(perf_counter() - start)
+                return record, min(spent)
+            _, one = fastest()
+            for number in range(199):
+                self.record_commit(self.copy_batch(0, same_assessment=True), -number - 1, ["pre"], trainee=trainee)
+            record, full = fastest()
+            print(f"passport read: 1 batch {one * 1000:.1f} ms, 200 batches {full * 1000:.1f} ms")
+            self.assertEqual(record, alone)
+            self.assertLess(full, 2)
+            self.record_commit(self.copy_batch(0, same_assessment=True), -500, ["pre"], trainee=trainee)
+            shown = self.dimensions(actor)
+            for name in DIMENSIONS[2:5]:
+                item = shown[name]
+                self.assertEqual((item["reason_code"], item["needs_re_review"], "value" in item, "source_ref" in item),
+                                 ("COMPARISON_LIMIT", False, False, False), name)
+        self.with_runs(check, evidence={0: [(None, "85")] * 6})
 
     def test_another_skill_or_another_trainees_batch_withholds_nothing(self):
         def check(admin):

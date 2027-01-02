@@ -54,7 +54,8 @@ def create_passport_app(*, open_application, session_policy):
             raise _Refused("unknown_parameter")
         # The transaction commits before a refusal is raised, so its audit event persists.
         with open_application(proof) as sql, sql.cursor(row_factory=tuple_row) as cursor:
-            record = cursor.execute("SELECT app.m10_own_passport(%s)", (proof,)).fetchone()[0]
+            record, synthetic = cursor.execute(
+                "SELECT app.m10_own_passport(%s), app.m10_synthetic_label()", (proof,)).fetchone()
         if "code" in record:
             raise _Refused(record["code"])
         if any([item["dimension"] for item in skill["dimensions"]] != _DIMENSIONS
@@ -64,7 +65,7 @@ def create_passport_app(*, open_application, session_policy):
             "trainee_pseudo_id": record["trainee_pseudo_id"], "program": record["program"],
             "not_a_certificate_notice": _NOTICE, "skills": record["skills"],
             "projection": "P-OWN", "download_available": False,
-            "meta": {"privacy_level": "L2", "synthetic": True, "request_id": request_id,
+            "meta": {"privacy_level": "L2", "synthetic": synthetic, "request_id": request_id,
                      "policy_version": policy_version}}
 
     def app(environ, start_response):

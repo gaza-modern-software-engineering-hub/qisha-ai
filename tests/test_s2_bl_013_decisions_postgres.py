@@ -3,7 +3,6 @@
 from io import BytesIO
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import threading
@@ -14,7 +13,7 @@ import support_competency as fixtures
 from qisha.modules.m15.catalogue import message_catalogue
 import test_s2_bl_013_rubric_postgres as rubric_tests
 
-POSTGRES = os.environ.get("QISHA_BL025_POSTGRES") == "1"
+POSTGRES = rubric_tests.POSTGRES
 if POSTGRES:
     import psycopg
     from qisha.modules.m01.contracts import Role
@@ -54,6 +53,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         self.addCleanup(self.h.doCleanups)
         self.h.setUp()
         self.close_environment()
+        self.persons = fixtures.StaffRegistry(self.h.fixture.connect, self.h.tenant_id)
         for identity in self.h.identities.values():
             self.bind_person(identity)
         self.trainer = self.h.trainer
@@ -77,10 +77,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
     # -- arrangement -------------------------------------------------------
 
     def bind_person(self, identity, person=None):
-        person = person or str(uuid4())
-        self.admin("INSERT INTO competency.person_binding VALUES (%s, %s, %s, 'PR50-TEST')",
-                   (self.h.tenant_id, identity.user_id, person))
-        return person
+        return self.persons.bind(identity.user_id, person)
 
     def person_id(self, name):
         return self.admin("SELECT competency.person_of(%s, %s)",
@@ -307,6 +304,33 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         status, _, body = self.decide(self.h.step_up(expert), ids=ids)
         self.assertEqual((status, body["code"]), (403, "separation_of_duties"), body)
 
+    def test_the_identity_registry_is_the_only_source_of_a_person(self):
+        """A binding corrected after the ratings still separates the duties of the person."""
+        self.assertIsNone(self.admin("SELECT to_regclass('competency.person_binding')")[0])
+        self.both_meet()
+        ids = self.current_ids()
+        # The Expert's account turns out to belong to the first assessor.
+        self.persons.bind(self.h.identities["reviewer"].user_id, self.person_id("assessor-1"), "correct")
+        status, _, body = self.decide(ids=ids)
+        self.assertEqual((status, body["code"]), (403, "separation_of_duties"), body)
+        # Revoking a binding leaves an unknown person, who can do nothing.
+        self.persons.bind(self.h.identities["assessor-3"].user_id, self.person_id("assessor-3"), "revoke")
+        status, _, body = self.score(self.third, "correctness", "4")
+        self.assertEqual((status, body["code"]), (403, "forbidden"), body)
+        self.assertEqual(self.admin("SELECT reason_code FROM audit.audit_event WHERE tenant_id = %s "
+                                    "ORDER BY occurred_at DESC LIMIT 1", (self.h.tenant_id,)), ("identity_unverified",))
+
+    def test_two_assessors_who_prove_to_be_one_person_give_no_decision(self):
+        self.both_meet()
+        ids = self.current_ids()
+        self.persons.bind(self.h.identities["assessor-2"].user_id, self.person_id("assessor-1"), "correct")
+        self.assertEqual(self.decide(ids=ids)[0], 409)
+        self.assertEqual(self.count("competency.decision"), 0)
+        self.assertEqual(self.score(self.second, "correctness", "4", occurrence=self.new_occurrence(
+            "OCC-2", "2026-12-02T08:00:00Z"))[0], 201)
+        self.assertEqual(self.score(self.first, "correctness", "4", occurrence=self.admin(
+            "SELECT occurrence_id::text FROM competency.assessor_score ORDER BY recorded_at DESC LIMIT 1")[0])[0], 403)
+
     def test_an_unbound_account_can_neither_score_nor_decide(self):
         self.both_meet()
         ids = self.current_ids()
@@ -360,7 +384,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         # Without a tenant binding the owning role itself sees nothing.
         with self.h.fixture.connect() as sql:
             sql.execute("SET ROLE qisha_f05_03_owner")
-            for table in ("assessor_score", "assessor_slot", "decision", "person_binding", "occurrence_order"):
+            for table in ("assessor_score", "assessor_slot", "decision", "occurrence_order"):
                 self.assertEqual(sql.execute(f"SELECT count(*) FROM competency.{table}").fetchone()[0], 0, table)
 
     def refusal(self, response):
@@ -607,7 +631,7 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
         self.assertEqual(status, 201, decision)
         tables = ("competency.assessor_score", "competency.assessor_slot", "competency.decision",
                   "competency.decision_score", "competency.receipt", "competency.occurrence_order",
-                  "competency.evidence_access", "competency.justification", "competency.person_binding")
+                  "competency.evidence_access", "competency.justification")
         for table in tables:
             with self.subTest(table):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
@@ -649,6 +673,8 @@ class CompetencyDecisionPostgresTests(unittest.TestCase):
 
 
 UNDO_053 = """
+    DROP FUNCTION app.m04_rubric_approver_independent(uuid, uuid);
+    DROP FUNCTION passport.batch_limit(), app.m10_synthetic_label();
     DROP FUNCTION passport.passport_dimension_v(uuid, uuid, uuid);
     ALTER FUNCTION passport.passport_dimension_measured(uuid, uuid, uuid) RENAME TO passport_dimension_v;
     SET LOCAL session_replication_role = replica;
@@ -675,16 +701,44 @@ class UpgradeFromMainTests(unittest.TestCase):
     draft, submit, approve, approved = Lifecycle.draft, Lifecycle.submit, Lifecycle.approve, Lifecycle.approved
     sources, register_synthetic = Lifecycle.sources, Lifecycle.register_synthetic
     authorize_environment, close_environment = Lifecycle.authorize_environment, Lifecycle.close_environment
-    setUpClass, setUp = Lifecycle.__dict__["setUpClass"], Lifecycle.setUp
+    setUpClass = Lifecycle.__dict__["setUpClass"]
+
+    def setUp(self):
+        """The test replaces storage that later suites use, so they get an untouched copy of the database."""
+        with rubric_tests.connect() as sql:
+            port = sql.info.port
+
+        def outside(*statements):
+            with psycopg.connect(host="127.0.0.1", port=port, dbname="postgres", user="postgres",
+                                 autocommit=True) as sql:
+                for statement in statements:
+                    sql.execute(statement)
+
+        outside("CREATE DATABASE qisha_bl013_original TEMPLATE qisha_f05_03_test")
+        self.addCleanup(
+            outside, "DROP DATABASE qisha_f05_03_test WITH (FORCE)",
+            "ALTER DATABASE qisha_bl013_original RENAME TO qisha_f05_03_test",
+            "REVOKE CONNECT, TEMPORARY ON DATABASE qisha_f05_03_test FROM PUBLIC",
+            "GRANT CONNECT ON DATABASE qisha_f05_03_test TO qisha_app, qisha_worker, qisha_int001_m01, qisha_dispatcher")
+        self.Lifecycle.setUp(self)
 
     def test_the_competency_migrations_apply_over_populated_definitions(self):
+        account = self.h.identities["me"].user_id
         sources = self.sources()
         local = Path(__file__).resolve().parents[1] / "infra" / "local"
         with self.h.fixture.connect() as sql:
             sql.execute(UNDO_053)
             for name in ("053_m10_competency.sql", "053_m10_competency_decisions.sql",
-                         "059_m10_passport_competency.sql"):
+                         "059_m10_passport_competency.sql", "064_m10_passport_lineage.sql"):
                 sql.execute((local / name).read_text(encoding="utf-8"))
+        successor = (local / "069_m10_staff_identity.sql").read_text(encoding="utf-8")
+        with self.h.fixture.connect() as sql:
+            sql.execute("INSERT INTO competency.person_binding VALUES (%s, %s, %s, 'PR50-TEST')",
+                        (self.h.tenant_id, account, uuid4()))
+            with self.assertRaisesRegex(psycopg.errors.RaiseException, "staff identity registry first"):
+                sql.execute(successor)
+        with self.h.fixture.connect() as sql:
+            sql.execute(successor)
         self.register_synthetic()
         identifier = self.approved("rubrics", "SYN-A", fixtures.fixture_a(*sources))[0]
         self.assertEqual(self.admin("SELECT competency.rubric_provenance(%s, %s)",

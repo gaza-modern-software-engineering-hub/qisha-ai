@@ -1,5 +1,6 @@
 """Keep the audit of a refused command after its domain writes roll back."""
 
+import logging
 from uuid import uuid4
 
 from psycopg import Error as DatabaseError
@@ -10,6 +11,8 @@ from qisha.modules.m12.ports import append_postgres_event
 
 from .policy import POLICY_VERSION
 from .postgres_authority import current_session
+
+_log = logging.getLogger(__name__)
 
 
 class Attempt:
@@ -39,7 +42,11 @@ def run_audited(connect, credentials, command, *, refused, resource_type, action
                     return command(sql, attempt)
             except refused as error:
                 refusal = error
-            except InsufficientPrivilege:
+            except InsufficientPrivilege as error:
+                # A guard raises its refusal itself. The server's own refusal means a missing grant or
+                # policy, which is a fault of the deployment and not of the caller.
+                if error.diag.source_function != "exec_stmt_raise":
+                    _log.error("qisha.storage.permission_fault resource=%s action=%s", resource_type, action)
                 refusal = refused(403, "forbidden")
                 refusal.reason = "storage_refused"
             known = refusal.status != 404

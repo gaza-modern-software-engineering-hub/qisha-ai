@@ -202,10 +202,16 @@ class DecisionLoopHttpTests(unittest.TestCase):
         self.assertEqual(status, 201, body)
         return body
 
-    def outcome(self, follow_up, body=None):
-        status, _, body = self.call("POST", f"/follow-ups/{follow_up['id']}/outcome",
-                                    body or {"outcome_run_id": self.later["run_id"]}, if_match='"1"')
-        self.assertEqual((status, body["version"]), (200, 2), body)
+    def outcome(self, follow_up, body=None, *, measured=True):
+        """Record an outcome. The later run was measured in three days, so it is dated after that unless told otherwise."""
+        status, _, answer = self.call("POST", f"/follow-ups/{follow_up['id']}/outcome",
+                                      body or {"outcome_run_id": self.later["run_id"]}, if_match='"1"')
+        self.assertEqual((status, answer["version"]), (200, 2), answer)
+        if body is None and measured:
+            with self.client.fixture.connect() as db, db.transaction():
+                db.execute("SET LOCAL session_replication_role = replica")
+                db.execute("UPDATE decision.follow_up_outcome SET recorded_at = recorded_at + interval '4 days' "
+                           "WHERE follow_up_id = %s", (follow_up["id"],))
 
     def reviewer_duty(self, *, held):
         """End or restore the only reviewer duty, without the session epoch that a revocation advances."""
@@ -255,6 +261,8 @@ class DecisionLoopHttpTests(unittest.TestCase):
             self.problem((401, "unauthenticated"), self.call("GET", path, session=None))
             self.problem((409, "idempotency_key_reused"), self.generate([self.seed_rule("R2", LOW)], key=key))
             self.draft()
+            # Generation assigns nobody: the platform holds no authority to choose a reviewer.
+            self.assertEqual(self.count("decision.review_assignment"), 0)
             self.assertEqual(self.query("""
                 SELECT g.requested_by::text, e.actor_role, r.evidence->>'observed', r.evidence->>'coverage_pct'
                 FROM decision.recommendation_generation g
@@ -288,6 +296,9 @@ class DecisionLoopHttpTests(unittest.TestCase):
 
             self.outcome(self.follow_up(action))
 
+            # Closing the loop is a review authority (R17): the manager who maintains its actions has none.
+            self.problem((404, "not_found"), self.event(
+                "close", '"2:1:0"', session=self.client.step_up(self.client.sign_in("manager"))))
             status, headers, closed = self.event("close", '"2:1:0"')
             self.assertEqual((status, headers["etag"], closed["event"], closed["decided_by_role"]),
                              (201, '"2:1:1"', "close", "ExpertApprover"), closed)
@@ -520,6 +531,9 @@ class DecisionLoopHttpTests(unittest.TestCase):
                                  (True, {"has_more": False, "next_cursor": None}))
                 self.assertEqual([entry["id"] for page in (first, second) for entry in page["data"]],
                                  sorted(entry["id"] for entry in self.listed(session=session)))
+            # The stored sentence on limits is evidence; a reader gets the released completeness figures.
+            self.assertNotIn("limitations", json.dumps(self.read()[2]))
+            self.assertNotIn("not in it", json.dumps(self.read()[2]))
             for query, found in (("state=draft", 2), ("state=pending_review", 0), ("state=accepted", 0),
                                  ("assigned_to=me", 0), ("cohort_id=" + self.baseline["cohort_id"], 2)):
                 self.assertEqual(len(self.listed(query)), found, query)

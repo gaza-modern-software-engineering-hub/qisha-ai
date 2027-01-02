@@ -107,6 +107,16 @@ class ModuleMapTests(unittest.TestCase):
                 self.assertTrue(entry["access"])
         self.assertEqual(storage["competency"]["owner"], "m10")
 
+    def test_every_physical_object_names_the_migration_that_makes_it(self):
+        root = Path(__file__).resolve().parents[1]
+        for entry in self.map["physical_storage"]:
+            with self.subTest(entry["identifier"]):
+                sql = (root / entry["migration"]).read_text(encoding="utf-8")
+                name = r'"?\."?'.join(map(re.escape, entry["identifier"].split(".")))
+                made = rf'CREATE\s+(OR\s+REPLACE\s+)?{entry["kind"]}\s+(IF\s+NOT\s+EXISTS\s+)?"?{name}\b'
+                renamed = rf'ALTER\s+{entry["kind"]}\s[^;]*\sRENAME\s+TO\s+{entry["identifier"].split(".")[-1]}\s*;'
+                self.assertRegex(sql, re.compile(f"{made}|{renamed}", re.IGNORECASE))
+
     def test_passport_migration_touches_only_declared_objects(self):
         import re
         name = "infra/local/050_m10_passport_derivation.sql"
@@ -146,6 +156,41 @@ class ModuleMapTests(unittest.TestCase):
                 self.assertEqual(set(listed), used - own)
                 for identifier, entry in listed.items():
                     self.assertEqual(entry["owner"], known.get(identifier))
+                    self.assertTrue(entry["access"])
+
+    def test_correction_lineage_sql_declares_every_cross_module_object(self):
+        owners = {record: module for module, entry in self.map["modules"].items()
+                  for record in entry["owned_logical_records"]}
+        known = owners | {entry["identifier"]: entry["owner"] for entry in self.map["physical_storage"]}
+        schemas = ("app|audit|competency|core|decision|defs|f05_03_private|gov|import|int001_private|m11_private|"
+                   "measure|measurement|passport")
+        root = Path(__file__).resolve().parents[1]
+        for name, consumer, private in (
+                ("062_m06_observation_lineage", "m06", ("measure.", "app.m06_")),
+                ("063_m05_batch_commit_record", "m05", ("import.",)),
+                ("064_m10_passport_lineage", "m10", ("passport.", "competency.", "app.m10_")),
+                ("065_m05_source_correction", "m05", ("import.", "app.m05_")),
+                ("066_m09_re_review", "m09", ("decision.", "app.m09_")),
+                ("067_m06_run_request", "m06", ("measure.", "app.m06_")),
+                ("068_m10_appeals", "m10", ("passport.", "competency.", "app.m10_")),
+                ("069_m10_staff_identity", "m10", ("competency.",)),
+                ("070_m14_retention_scope", "m14", ("gov.retention_schedule", "app.m14_")),
+                ("071_m11_export_history", "m11", ("m11_private.", "app.m11_")),
+                ("073_m09_review_independence", "m09", ("decision.",))):
+            with self.subTest(name):
+                name = f"infra/local/{name}.sql"
+                sql = self.checker.sql_text((root / name).read_text(encoding="utf-8"))
+                used = {".".join(found) for found in re.findall(
+                    r'(?<![\w.])"?(' + schemas + r')"?\.([a-z_][a-z_0-9]*)', sql)}
+                own = {item for item in used if known.get(item, consumer if item.startswith(private) else None) == consumer}
+                exception, = [entry for entry in self.map["cross_module_sql_exceptions"]
+                              if (entry["consumer"], entry["migration"]) == (consumer, name)]
+                self.assertEqual(exception["decision"], "QISHA-ENG-CROSS-MODULE-SQL-005")
+                listed = {entry["identifier"]: entry for entry in exception["objects"]}
+                # The checker rejects a use without a declaration; none is declared that is not used.
+                self.assertLessEqual(set(listed), used - own)
+                for identifier, entry in listed.items():
+                    self.assertEqual(entry["owner"], known.get(identifier), identifier)
                     self.assertTrue(entry["access"])
 
     def test_public_interface_policy_matches_checker(self):

@@ -184,6 +184,8 @@ class CalculationRun:
     state: str = field(default="current", compare=False)
     stale_reason: str | None = field(default=None, compare=False)
     _successor: tuple[str, bool] | None = field(default=None, compare=False, repr=False)
+    # Not stored: the last correction of the batch that the inputs were read with, 0 for none.
+    observation_revision: int = field(default=0, compare=False)
 
     @classmethod
     def create(cls, *, snapshot):

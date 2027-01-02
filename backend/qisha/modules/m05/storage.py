@@ -474,7 +474,7 @@ class Store:
                     WHERE c.tenant_id=%s AND c.actor=%s AND c.job_id=%s
                       AND b.program_id=%s AND b.cohort_id=%s
                 """, (tenant, actor, job, scope["program_id"], scope["cohort_id"])).fetchone()
-                if not row or row[1] is None:
+                if not row:
                     raise _Denied((tenant, actor), action)
                 self._check(db, scope, action, (tenant, actor))
                 batch, kind, state, attempts, bound, outcome = row

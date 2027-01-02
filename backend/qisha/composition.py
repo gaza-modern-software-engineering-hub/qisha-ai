@@ -1,13 +1,16 @@
 """Composition for local QISHA fixtures and the integrated L2 authority profile."""
 
 import json
+import logging
+import os
 import re
 import secrets
+import sys
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Callable
 
-from qisha.modules.m00.ports import run_job_worker
+from qisha.modules.m00.ports import handle_by_type, run_job_worker
 from qisha.modules.m01.contracts import RequestProof, Role, SessionCheck
 from qisha.modules.m01.ports import check_postgres_authority_binding, create_postgres_session_service
 from qisha.modules.m02.ports import (
@@ -19,7 +22,7 @@ from qisha.modules.m02.ports import (
 from qisha.modules.m03.ports import (
     create_postgres_roster_routes, create_postgres_staff_reader, create_postgres_staff_routes, create_sqlite_program_store,
 )
-from qisha.modules.m05.ports import create_import_profile
+from qisha.modules.m05.ports import create_corrections_app, create_import_profile
 from qisha.modules.m04.ports import create_postgres_definitions_routes
 from qisha.modules.m08.ports import (
     create_postgres_feedback_command, generate_drafts, generation_requester, link_feedback,
@@ -91,15 +94,59 @@ def create_postgres_import_profile(**bindings):
     return create_import_profile(**bindings)
 
 
-def run_import_worker(*, open_dispatcher, open_worker, run_worker, worker_current, **options):
-    """Process accepted imports until SIGINT or SIGTERM; the leased job finishes first.
+def run_import_worker(*, open_dispatcher, open_worker, run_worker=None, worker_current=None, **options):
+    """Process imports, recomputations and requested runs until SIGINT or SIGTERM; the leased job finishes first.
 
-    ``run_worker`` is the third value of ``create_postgres_import_profile``. Both
-    connection factories return autocommit connections on their own login. No
-    entry point in this repository calls this yet; a deployment binder must.
+    ``run_worker`` is the third value of ``create_postgres_import_profile``.
+    Without it the process leaves import jobs for a process that has it. Both
+    connection factories return autocommit connections on their own login.
     """
-    run_job_worker(open_dispatcher, open_worker,
-                   lambda db, proof, job: run_worker(db, proof, job, worker_current), **options)
+    from qisha.modules.m06.ports import perform_recompute, perform_run
+
+    handlers = {"calc.recompute_stale": perform_recompute, "calc.run": perform_run}
+    if run_worker is not None:
+        def perform_import(db, proof, job):
+            return run_worker(db, proof, job, worker_current)
+
+        handlers.update({"import.validate": perform_import, "import.commit": perform_import})
+    run_job_worker(open_dispatcher, open_worker, handle_by_type(handlers), types=handlers, **options)
+
+
+def worker_main(environment, *, bind_imports=None):
+    """Run the job process, ``python -m qisha.composition``; return its exit status.
+
+    ``QISHA_DISPATCHER_DSN`` and ``QISHA_WORKER_DSN`` are the libpq connection
+    strings of the two logins; keep a password in a libpq password file. An
+    import is judged with the assessment context that an institution approved,
+    so a deployment passes ``bind_imports()``, which returns ``(run_worker,
+    worker_current)``. Without it the process performs calculations only.
+    """
+    names = ("QISHA_DISPATCHER_DSN", "QISHA_WORKER_DSN")
+    missing = [name for name in names if not environment.get(name, "").strip()]
+    if missing:
+        print("missing settings: " + ", ".join(missing), file=sys.stderr)
+        return 2
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    # Named here, because the driver's own message quotes a part of the text, which may be a secret.
+    for name in names:
+        try:
+            conninfo_to_dict(environment[name])
+        except psycopg.Error:
+            print("unreadable settings: " + name, file=sys.stderr)
+            return 2
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    run_worker, worker_current = bind_imports() if bind_imports else (None, None)
+    logging.getLogger(__name__).info("qisha.worker.started imports=%s", "bound" if run_worker else "left")
+
+    def opener(name):
+        return lambda: psycopg.connect(environment[name], autocommit=True, connect_timeout=10)
+
+    run_import_worker(open_dispatcher=opener(names[0]), open_worker=opener(names[1]),
+                      run_worker=run_worker, worker_current=worker_current)
+    return 0
 
 
 def create_postgres_definitions_profile(*, application_dsn, open_application, session_policy, **options):
@@ -109,11 +156,14 @@ def create_postgres_definitions_profile(*, application_dsn, open_application, se
         staff_reader=create_postgres_staff_reader, **options)
 
 _DEFINITIONS = "/api/v1/definitions/"
+_RUNS = "/api/v1/calculation-runs"
 _MAX_DEFINITION_BODY = 192 * 1024  # 128 KiB of content plus its envelope
 _DEFINITION_TITLES = {400: "Invalid request", 413: "Request too large"}
 
 
 _COMPETENCY = re.compile(r"/api/v1/(assessor-scores|competency-decisions(/[^/]+)?)")
+_CORRECTIONS = re.compile(r"/api/v1/corrections(/[^/]+(/(approve|reject))?)?")
+_APPEALS = re.compile(r"/api/v1/(me/appeals|appeals(/[^/]+(/(decision|escalate))?)?)")
 
 
 def create_postgres_competency_app(**bindings):
@@ -235,7 +285,8 @@ _DECISIONS = re.compile(
 
 def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, locale_app=None, retention_app=None,
                reports_app=None, passport_app=None, exports_app=None, definitions_app=None, competency_app=None,
-               followups_app=None, decisions_app=None, jobs_app=None,
+               followups_app=None, decisions_app=None, jobs_app=None, corrections_app=None, runs_app=None,
+               appeals_app=None,
                allowed_origins=(), retry_after=None):
     """Bind the W04 session routes to M01 and retain the import transport.
 
@@ -288,13 +339,20 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 allowed += ", Idempotency-Key, If-Match"
             elif competency_app is not None and _COMPETENCY.fullmatch(path):
                 allowed += ", Idempotency-Key"
+            elif (corrections_app is not None and _CORRECTIONS.fullmatch(path)
+                  or appeals_app is not None and _APPEALS.fullmatch(path)):
+                allowed += ", Idempotency-Key, If-Match"
+            elif runs_app is not None and path == _RUNS:
+                allowed += ", Idempotency-Key"
             return respond(204, extra=[("Access-Control-Allow-Methods", "GET, POST, PATCH"),
                                        ("Access-Control-Allow-Headers", allowed)])
         if route is None:
             mounted = None
             reports = path == "/api/v1/reports" or path.startswith("/api/v1/reports/")
             exports = exports_app is not None and _EXPORTS.fullmatch(path) is not None
-            if path == "/api/v1/calculation-runs" or path.startswith("/api/v1/calculation-runs/"):
+            if path == _RUNS and method == "POST" and runs_app is not None:
+                mounted = runs_app
+            elif path == _RUNS or path.startswith(_RUNS + "/"):
                 mounted = results_app
             elif exports:
                 mounted = exports_app
@@ -304,6 +362,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                 mounted = definitions_app
             elif _COMPETENCY.fullmatch(path):
                 mounted = competency_app
+            elif _CORRECTIONS.fullmatch(path):
+                mounted = corrections_app
+            elif _APPEALS.fullmatch(path):
+                mounted = appeals_app
             elif path in ("/api/v1/i18n/catalog", "/api/v1/me/preferences"):
                 mounted = locale_app
             elif _FOLLOW_UPS.fullmatch(path):
@@ -320,9 +382,10 @@ def create_app(*, sessions, import_app=None, audit_app=None, results_app=None, l
                               ("Access-Control-Allow-Credentials", "true")]
                     if exports:
                         extra.append(("Access-Control-Expose-Headers", "Content-Disposition"))
-                    elif reports:
+                    elif reports or mounted is runs_app:
                         extra.append(("Access-Control-Expose-Headers", "Idempotent-Replayed"))
-                    elif mounted in (followups_app, decisions_app):
+                    elif mounted in (followups_app, decisions_app) or _CORRECTIONS.fullmatch(path) \
+                            or _APPEALS.fullmatch(path):
                         extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
                     elif path.startswith(_DEFINITIONS):
                         extra.append(("Access-Control-Expose-Headers", "ETag, Idempotent-Replayed"))
@@ -524,6 +587,17 @@ def create_postgres_decisions_app(*, open_application, session_policy):
         generate=generate_drafts, link_feedback=link_feedback, authorize=_loop_authority())
 
 
+def create_postgres_corrections_app(*, open_application, session_policy):
+    """API-I-14 to API-I-18. Every write answers 503 until an approved reason catalogue is recorded."""
+    return create_corrections_app(open_application=open_application, session_policy=session_policy)
+
+
+def create_postgres_appeals_app(*, open_application, session_policy):
+    """API-PP-05 to API-PP-10. Every write answers 503 until an approved reason catalogue is recorded."""
+    from qisha.modules.m10.ports import create_appeals_app
+    return create_appeals_app(open_application=open_application, session_policy=session_policy)
+
+
 def create_postgres_generation_jobs_app(*, open_application, session_policy):
     """The caller's own C-01 jobs for API-M-10."""
     return create_generation_jobs_app(
@@ -610,8 +684,19 @@ def create_postgres_aggregate_app(*,open_application,session_policy):
 
 def create_postgres_results_app(*,open_application,session_policy):
     """Calculation-run reads; disclosure is decided by the M11 release ledger."""
+    from qisha.modules.m06.ports import create_run_operation
     from qisha.modules.m11.ports import create_results_app
-    return create_results_app(open_application=open_application,session_policy=session_policy)
+    return create_results_app(open_application=open_application,session_policy=session_policy,
+                              operation=create_run_operation(open_application=open_application))
+
+
+def create_postgres_runs_app(*, open_application, session_policy):
+    """API-M-01. A run that exists already is shown as its release allows."""
+    from qisha.modules.m06.ports import create_runs_app
+    from qisha.modules.m11.ports import create_result_release_service
+    return create_runs_app(open_application=open_application,
+                           request_context=lambda headers: postgres_request_context(headers, session_policy)[:3],
+                           read_run=create_result_release_service(open_application=open_application).run)
 
 
 def create_postgres_reports_app(*,open_application,session_policy):
@@ -670,3 +755,7 @@ def create_metrics_profile(*,service,resolve_principal,permit,proof_key):
     from qisha.modules.m06.ports import create_metrics_app
     return create_metrics_app(service,resolve_principal=resolve_principal,permit=permit,
                               proof_key=proof_key,disclosure_proof=None)
+
+
+if __name__ == "__main__":
+    sys.exit(worker_main(os.environ))

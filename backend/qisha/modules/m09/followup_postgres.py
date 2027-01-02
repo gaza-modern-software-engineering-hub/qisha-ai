@@ -259,9 +259,12 @@ class FollowUpPostgres:
             label, catalogue = "no_data", list(ABSENCE_CATALOGUE)
         else:
             definitions, result, measured = self._evidence(sql, credentials, opened["run"])
-            # The baseline cannot be its own follow-up.
-            label = "inconclusive" if run_id == declared["baseline_run_id"] or not declared[
-                "comparable"] else measured_label(
+            # The comparison uses the run that stands for the baseline today (W04-05 section 14.5).
+            if declared["standing_baseline"] is None:
+                raise ReviewError(409, "state_conflict")
+            # The baseline cannot be its own follow-up, recomputed or not.
+            label = "inconclusive" if run_id in (declared["baseline_run_id"], declared[
+                "standing_baseline"]) or not declared["comparable"] else measured_label(
                 baseline=declared["definitions"], outcome=definitions, value=result.get(declared["metric_code"]),
                 measured=measured, start=date.fromisoformat(declared["start"]),
                 end=date.fromisoformat(declared["end"]))

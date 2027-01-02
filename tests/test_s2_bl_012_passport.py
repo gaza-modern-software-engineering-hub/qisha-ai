@@ -26,8 +26,8 @@ RECORD = {
 class FakeSql:
     """Records the single statement a request sends and returns a canned answer."""
 
-    def __init__(self, answer):
-        self.answer, self.calls = answer, []
+    def __init__(self, answer, synthetic=True):
+        self.answer, self.synthetic, self.calls = answer, synthetic, []
 
     @contextmanager
     def cursor(self, **_):
@@ -40,14 +40,14 @@ class FakeSql:
     def fetchone(self):
         if isinstance(self.answer, Exception):
             raise self.answer
-        return (self.answer,)
+        return (self.answer, self.synthetic)
 
 
 class PassportRouteTests(unittest.TestCase):
     def call(self, answer=RECORD, *, method="GET", query="", path=PATH, language="en",
-             cookie="synthetic-session"):
+             cookie="synthetic-session", synthetic=True):
         from qisha.modules.m10.ports import create_passport_app
-        self.sql, self.committed, captured = FakeSql(answer), [], {}
+        self.sql, self.committed, captured = FakeSql(answer, synthetic), [], {}
 
         @contextmanager
         def opened(proof):
@@ -79,12 +79,15 @@ class PassportRouteTests(unittest.TestCase):
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertNotIn("content-disposition", headers)
         self.assertEqual(self.call(language="ar-SA")[1]["content-language"], "ar")
+        # The label is the database's: false is shown only when it says so.
+        self.assertIs(self.call(synthetic=False)[2]["meta"]["synthetic"], False)
 
     def test_the_principal_is_the_only_input(self):
         self.call()
         (statement, values), = self.sql.calls
         self.assertEqual((statement, values),
-                         ("SELECT app.m10_own_passport(%s)", ("synthetic-session",)))
+                         ("SELECT app.m10_own_passport(%s), app.m10_synthetic_label()",
+                          ("synthetic-session",)))
         for query in ("program_id=x", "trainee_in_program_id=x", "format=pdf"):
             with self.subTest(query=query):
                 status, _, body = self.call(query=query)

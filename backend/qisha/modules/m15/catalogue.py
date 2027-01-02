@@ -26,6 +26,7 @@ _TERMS = {
                "غير متاح: لا دليل بعدي صالح مرتبط بهدف"),
     "NO_APPROVED_TARGET": ("Unavailable: no approved target", "غير متاح: لا هدف معتمد"),
     "CALCULATION_FAILED": ("Unavailable: calculation failed", "غير متاح: تعذر الحساب"),
+    "COMPARISON_LIMIT": ("Unavailable: too many imports to compare", "غير متاح: عدد الاستيرادات أكبر من حد المقارنة"),
     "NO_VALID_ITEM": _INSUFFICIENT,
     "INSUFFICIENT_COVERAGE": _INSUFFICIENT,
     "NO_APPROVED_MAPPING": _INSUFFICIENT,

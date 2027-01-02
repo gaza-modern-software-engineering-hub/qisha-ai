@@ -13,3 +13,10 @@ def create_competency_app(**bindings):
     from .competency_http import create_competency_app as create
 
     return create(**bindings)
+
+
+def create_appeals_app(**bindings):
+    """API-PP-05 to API-PP-10 on the current session."""
+    from .appeals_http import create_appeals_app as create
+
+    return create(**bindings)
